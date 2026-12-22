@@ -52,7 +52,7 @@ impl Social {
         let unread = model.unread.get(&f.id).copied().unwrap_or(0);
         let champion_id: i64 = f.lol("championId").parse().unwrap_or(0);
         let state = match model.champion_name(champion_id) {
-            c if state == "游戏中" && !c.is_empty() => format!("{state} · {c}"),
+            c if state == "游戏中" && !c.is_empty() => format!("{state}，{c}"),
             _ => state.to_string(),
         };
         let invited = model.lobby.as_ref().is_some_and(|l| {
@@ -85,7 +85,7 @@ impl Social {
                             .rounded_full()
                             .border_2()
                             .border_color(ink1())
-                            .bg(if free { celadon() } else { ochre() }),
+                            .bg(if free { ally() } else { warn() }),
                     )
                 },
             ))
@@ -108,16 +108,16 @@ impl Social {
                         .h(px(18.))
                         .px(px(5.))
                         .rounded_full()
-                        .bg(cinnabar())
+                        .bg(foe())
                         .text_size(px(11.))
-                        .text_color(paper_hi())
+                        .text_color(snow_hi())
                         .child(unread.to_string()),
                 )
             })
             .when(can_invite, |d| {
                 let click = (!model.ops.busy(OpKey::Invite(summoner))).then(|| self.act(Intent::InviteFriend(summoner)));
                 d.child(div().invisible().group_hover("friend", |s| s.visible()).child(
-                    button(("invite", summoner as u64), "邀请", Tone::Paper, click).h(px(24.)).px(px(9.)).text_size(size::TINY),
+                    button(("invite", summoner as u64), "邀请", Tone::Gold, click).h(px(24.)).px(px(9.)).text_size(size::TINY),
                 ))
             })
             .on_click(cx.listener(move |this, _, _, cx| this.open(id.clone(), cx)))
@@ -147,11 +147,11 @@ impl Social {
                         .rounded(RADIUS)
                         .bg(ink2())
                         .border_1()
-                        .border_color(alpha(ochre(), 0.6))
+                        .border_color(alpha(warn(), 0.6))
                         .child(
                             col()
                                 .gap(px(2.))
-                                .child(display(name, px(18.)).truncate())
+                                .child(bold(name, px(18.)).truncate())
                                 .child(note(format!("邀请你一起玩{}", text::queue(i.game_config.queue_id)))),
                         )
                         .child(
@@ -161,7 +161,7 @@ impl Social {
                                     button(
                                         gpui::SharedString::from(format!("yes-{}", i.invitation_id)),
                                         "加入",
-                                        Tone::Paper,
+                                        Tone::Gold,
                                         answer(true).filter(|_| i.can_accept_invitation),
                                     )
                                     .flex_1(),
@@ -218,7 +218,7 @@ impl Render for Social {
                 .rounded(RADIUS)
                 .bg(ink0())
                 .child(
-                    row().child(display(name, px(18.)).flex_1().truncate()).child(
+                    row().child(bold(name, px(18.)).flex_1().truncate()).child(
                         button("close-chat", "收起", Tone::Quiet, Some(Box::new(cx.listener(|this, _, _, cx| this.close(cx)))))
                             .h(px(24.))
                             .px(px(8.))
@@ -231,16 +231,12 @@ impl Render for Social {
             .w(px(WIDTH))
             .h_full()
             .flex_none()
-            .bg(ink1())
+            .bg(glass())
             .p(px(12.))
             .gap(px(10.))
             .children(self.invites(cx))
             .child(
-                row()
-                    .px(px(8.))
-                    .pt(px(4.))
-                    .child(display("好友", px(19.)).flex_1())
-                    .child(note(format!("{online_count} 人在线"))),
+                row().px(px(8.)).pt(px(4.)).child(bold("好友", px(19.)).flex_1()).child(note(format!("{online_count} 人在线"))),
             )
             .child(
                 row()
@@ -252,6 +248,7 @@ impl Render for Social {
                     .text_size(px(13.))
                     .child(self.filter.clone()),
             )
+            .when(model.friends.is_empty(), |d| d.child(note("这里会列出好友，在线的排在前面").px(px(8.))))
             .child(col().id("friends").flex_1().min_h_0().overflow_y_scroll().children(online).when(hidden > 0, |d| {
                 d.child(
                     div()

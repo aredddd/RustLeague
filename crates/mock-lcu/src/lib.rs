@@ -277,6 +277,10 @@ async fn serve(shared: Arc<Shared>, mut req: Request<Incoming>) -> Result<Respon
 
     let (method, path) = (req.method().to_string(), req.uri().path().to_string());
     if method == "GET" {
+        let broken = shared.world.lock().unwrap().script.broken;
+        if !broken.is_empty() && path.contains(broken) {
+            return Ok(reply(500, &json!({ "message": "模拟的读取失败" })));
+        }
         if path.starts_with("/lol-game-data/assets/") && !path.ends_with(".json") {
             let real = shared.world.lock().unwrap().script.real_art;
             let found = if real { ddragon::image(&path).await } else { ddragon::Found::Offline };

@@ -1,7 +1,12 @@
 //! 外壳：顶栏、按阶段切换屏幕、浮层与提示。
 
+use std::time::Duration;
+
 use flow::{Intent, OpKey, Phase, Section, UxMode, goods::Load, model::ToastKind};
-use gpui::{AnyElement, Context, Entity, IntoElement, Render, StyleRefinement, Window, WindowControlArea, div, prelude::*, px};
+use gpui::{
+    Animation, AnimationExt, AnyElement, Context, Entity, IntoElement, Render, StyleRefinement, Window, WindowControlArea, div,
+    prelude::*, px,
+};
 
 use crate::{
     after::After,
@@ -14,6 +19,7 @@ use crate::{
     ready::ReadyCheck,
     shop::ShopView,
     social::Social,
+    stage::Stage,
     store::Store,
     text,
     theme::*,
@@ -44,6 +50,7 @@ pub struct Root {
     store: Entity<Store>,
     pub champ: Entity<ChampSelect>,
     clock: Entity<Countdown>,
+    stage: Entity<Stage>,
     pub social: Entity<Social>,
     lobby: Entity<LobbyView>,
     history: Entity<History>,
@@ -74,6 +81,7 @@ impl Root {
         Self {
             champ: cx.new(|cx| ChampSelect::new(store.clone(), cx)),
             clock: cx.new(|cx| Countdown::new(store.clone(), cx)),
+            stage: cx.new(|cx| Stage::new(store.clone(), cx)),
             social: cx.new(|cx| Social::new(store.clone(), cx)),
             lobby: cx.new(|cx| LobbyView::new(store.clone(), cx)),
             history: cx.new(|cx| History::new(store.clone(), cx)),
@@ -93,6 +101,10 @@ impl Root {
             self.store.update(cx, |s, cx| s.release_thumbs(cx));
         }
         self.tab = tab;
+        self.stage.update(cx, |s, cx| {
+            s.quiet = tab != Tab::Lobby;
+            cx.notify();
+        });
         if let Some(section) = tab.section() {
             self.store.update(cx, |s, cx| s.act(Intent::Load(section), cx));
         }
@@ -116,12 +128,14 @@ impl Root {
                 // 顶栏是拖动区，可点的东西必须挡住它，否则 Windows 上点击会变成拖窗口
                 .occlude()
                 .h_full()
-                .px(px(14.))
+                .px(px(13.))
                 .relative()
                 .cursor_pointer()
-                .child(display(label, px(18.)).text_color(if on { paper_hi() } else { mist() }))
-                .hover(|s| s.opacity(0.8))
-                .when(on, |d| d.child(div().absolute().left(px(14.)).right(px(14.)).bottom_0().h(px(2.)).bg(paper())))
+                .text_size(px(15.))
+                .text_color(if on { snow_hi() } else { fog() })
+                .hover(|s| s.text_color(snow_hi()))
+                .child(label)
+                .when(on, |d| d.child(div().absolute().left(px(13.)).right(px(13.)).bottom_0().h(px(2.)).bg(gold())))
                 .on_click(cx.listener(move |this, _, _, cx| this.show(which, cx)))
         };
         let official = matches!(model.ux.mode, UxMode::Official | UxMode::GaveUp);
@@ -137,23 +151,23 @@ impl Root {
         row()
             .h(TOP_BAR)
             .flex_none()
-            .bg(ink0())
+            .bg(alpha(ink0(), 0.55))
             .window_control_area(WindowControlArea::Drag)
-            .when(cfg!(target_os = "macos") && !window.is_fullscreen(), |d| d.pl(px(84.)))
-            .when(!cfg!(target_os = "macos"), |d| d.pl(PAD))
-            .child(display("轻端", px(21.)).text_color(paper_hi()).pr(px(18.)))
+            // 和下面各页的左边对齐；只有 Mac 预览时要给系统的三个圆点让位
+            .pl(if cfg!(target_os = "macos") && !cfg!(feature = "shots") && !window.is_fullscreen() { px(84.) } else { EDGE })
+            .child(loud("RustLeague", px(20.)).text_color(gold()).pr(px(20.)))
             .when(tabs, |d| {
                 d.child(tab("大厅", Tab::Lobby))
                     .child(tab("战绩", Tab::History))
                     .child(tab("战利品", Tab::Loot))
                     .child(tab("任务", Tab::Missions).when(model.goods.claimable() > 0, |d| {
-                        d.child(div().absolute().top(px(13.)).right(px(7.)).size(px(6.)).rounded_full().bg(ochre()))
+                        d.child(div().absolute().top(px(13.)).right(px(7.)).size(px(6.)).rounded_full().bg(warn()))
                     }))
                     .child(tab("商城", Tab::Shop))
             })
             .child(div().flex_1())
             .when(model.connected && model.ux.yielded, |d| {
-                d.child(note("官方界面又自己弹出来了，这会儿不再动它，两边都能操作").text_color(ochre()).pr(px(16.)))
+                d.child(note("官方界面又自己弹出来了，这会儿不再动它，两边都能操作").text_color(warn()).pr(px(16.)))
             })
             .children(model.me.as_ref().filter(|_| model.connected).map(|m| {
                 let rank = model.ranked.queues.iter().find(|r| r.queue_type == "RANKED_SOLO_5x5");
@@ -161,12 +175,18 @@ impl Root {
                     .gap(px(10.))
                     .pr(px(16.))
                     .text_size(px(13.))
-                    .child(m.name().to_string())
-                    .children(rank.map(|r| note(format!("{} {}", text::rank(&r.tier, &r.division), r.league_points))))
+                    .child(div().max_w(px(180.)).truncate().child(m.name().to_string()))
+                    .children(rank.map(|r| {
+                        row().gap(px(5.)).child(crest(self.store.read(cx), &r.tier, px(24.))).child(note(format!(
+                            "{} {}",
+                            text::rank(&r.tier, &r.division),
+                            r.league_points
+                        )))
+                    }))
             }))
             .when(official && model.connected, |d| {
                 let label = if model.ux.mode == UxMode::Official { "关掉官方界面" } else { "再试着关掉官方界面" };
-                d.child(button("take-over", label, Tone::Paper, Some(self.act(Intent::TakeOver))).h(px(30.)).mr(px(8.)).occlude())
+                d.child(button("take-over", label, Tone::Gold, Some(self.act(Intent::TakeOver))).h(px(30.)).mr(px(8.)).occlude())
             })
             .child(hand_back)
             .child(div().w(px(12.)))
@@ -179,7 +199,7 @@ impl Root {
         let now = steps.iter().position(|s| !s.1).unwrap_or(steps.len());
         let (title, detail) = match now {
             _ if model.ux_unreadable && !model.connected => {
-                ("权限不够", "客户端是以管理员身份运行的，轻端也要用管理员身份才能连上它")
+                ("权限不够", "客户端是以管理员身份运行的，RustLeague 也要用管理员身份才能连上它")
             }
             0 if model.ever_connected => ("客户端已退出", "重新用 WeGame 启动后会自动连上"),
             0 => ("等你打开游戏", "用 WeGame 照常启动英雄联盟并登录，这里会自动接上"),
@@ -190,24 +210,36 @@ impl Root {
             row().pt(px(20.)).child(hero_button(
                 "elevate",
                 "以管理员身份重新打开",
-                Tone::Paper,
+                Tone::Gold,
                 crate::elevate::available()
                     .then(|| Box::new(|_: &_, _: &mut _, cx: &mut gpui::App| crate::elevate::relaunch(cx)) as Click),
             ))
         });
         col()
             .size_full()
-            .justify_center()
-            .px(px(96.))
-            .gap(px(14.))
-            .child(display(title, px(72.)).text_color(paper_hi()))
+            .relative()
+            .overflow_hidden()
+            .justify_end()
+            .px(EDGE)
+            .pb(px(72.))
+            .gap(px(10.))
+            // 这时还没有任何美术可用，用字标本身当画面
+            .child(
+                loud("RustLeague", px(264.))
+                    .absolute()
+                    .right(EDGE)
+                    .top(px(20.))
+                    .whitespace_nowrap()
+                    .text_color(alpha(gold(), 0.07)),
+            )
+            .child(loud(title, px(84.)).text_color(snow_hi()))
             .child(div().text_size(size::LEAD).text_color(fog()).child(detail))
             .children(elevate)
-            .child(row().pt(px(44.)).gap(px(28.)).children(steps.iter().enumerate().map(|(i, (label, done))| {
+            .child(row().pt(px(36.)).gap(px(20.)).children(steps.iter().enumerate().map(|(i, (label, done))| {
                 let tint = if *done {
-                    celadon()
+                    ally()
                 } else if i == now {
-                    paper()
+                    gold()
                 } else {
                     mist()
                 };
@@ -239,14 +271,28 @@ impl Root {
                         .shadow_lg()
                         .occlude()
                         .cursor_pointer()
-                        .bg(if bad { cinnabar() } else { paper() })
-                        .text_color(if bad { paper_hi() } else { ink0() })
+                        .bg(ink2())
+                        .border_l_4()
+                        .border_color(if bad { foe() } else { ally() })
+                        .text_color(snow_hi())
                         .child(t.text.clone())
                         .on_click(dismiss),
                 ),
             )
         }))
     }
+}
+
+/// 切页时盖一层很快散掉的暗幕。页面本身是缓存的，给它加透明度会让缓存失效，盖一层就不会。
+fn veil(id: impl Into<gpui::ElementId>) -> impl IntoElement {
+    div().absolute().inset_0().with_animation(id, Animation::new(Duration::from_millis(160)).with_max_fps(60.), |d, t| {
+        d.bg(alpha(ink0(), 0.7 * (1. - t)))
+    })
+}
+
+/// 缓存整块画面：别处在动的时候，它不用跟着重画。
+fn still<V: Render>(view: Entity<V>) -> impl IntoElement {
+    view.cached(StyleRefinement::default().size_full())
 }
 
 /// Windows 自绘标题栏按钮。图形用两三条线拼出来，不依赖图标字体。
@@ -265,7 +311,7 @@ fn window_buttons(window: &Window) -> Vec<AnyElement> {
             .h_full()
             .justify_center()
             .text_color(fog())
-            .hover(move |s| if close { s.bg(cinnabar()).text_color(paper_hi()) } else { s.bg(ink2()).text_color(paper()) })
+            .hover(move |s| if close { s.bg(foe()).text_color(snow_hi()) } else { s.bg(ink2()).text_color(snow()) })
             .child(inner)
             .into_any_element()
     };
@@ -303,7 +349,17 @@ impl Render for Root {
             _ if selecting => div()
                 .relative()
                 .size_full()
-                .child(self.champ.clone().cached(StyleRefinement::default().size_full()))
+                .child(still(self.champ.clone()))
+                .children(self.champ.read(cx).grid_place(window, cx).map(|at| {
+                    div()
+                        .absolute()
+                        .left(at.origin.x)
+                        .top(at.origin.y)
+                        .w(at.size.width)
+                        .h(at.size.height)
+                        .child(still(self.champ.read(cx).grid.clone()))
+                }))
+                .children(self.champ.read(cx).runes.clone())
                 .child(
                     div()
                         .absolute()
@@ -317,27 +373,36 @@ impl Render for Root {
                         .child(self.clock.clone()),
                 )
                 .into_any_element(),
-            _ if busy => self.after.clone().into_any_element(),
+            _ if busy => still(self.after.clone()).into_any_element(),
             _ => div()
                 .flex()
                 .size_full()
-                .child(div().flex_1().min_w_0().h_full().map(|d| match self.tab {
-                    Tab::Lobby => d.child(self.lobby.clone()),
-                    Tab::History => d.child(self.history.clone()),
-                    Tab::Loot => d.child(self.loot.clone()),
-                    Tab::Missions => d.child(self.missions.clone()),
-                    Tab::Shop => d.child(self.shop.clone()),
-                }))
-                .child(self.social.clone())
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .map(|d| match self.tab {
+                            Tab::Lobby => d.child(still(self.lobby.clone())),
+                            Tab::History => d.child(still(self.history.clone())),
+                            Tab::Loot => d.child(still(self.loot.clone())),
+                            Tab::Missions => d.child(still(self.missions.clone())),
+                            Tab::Shop => d.child(still(self.shop.clone())),
+                        })
+                        .child(veil(("tab", self.tab as usize))),
+                )
+                .child(self.social.clone().cached(StyleRefinement::default().w(px(crate::social::WIDTH)).h_full().flex_none()))
                 .into_any_element(),
         };
         col()
             .size_full()
             .relative()
             .bg(ink0())
-            .text_color(paper())
+            .text_color(snow())
             .font_family(BODY)
             .text_size(size::BODY)
+            .child(div().absolute().inset_0().child(self.stage.clone()))
             .child(self.top_bar(home, window, cx))
             .child(div().flex_1().min_h_0().child(body))
             .when(live && self.store.read(cx).model.deal.is_some(), |d| d.child(self.deal.clone()))

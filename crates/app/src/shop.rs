@@ -156,11 +156,11 @@ impl ShopView {
             .w(px(width))
             .p(px(4.))
             .gap(px(5.))
-            .rounded(px(10.))
+            .rounded(px(6.))
             .border_2()
-            .border_color(alpha(paper(), if picked { 1. } else { 0. }))
+            .border_color(alpha(gold(), if picked { 1. } else { 0. }))
             .cursor_pointer()
-            .hover(|s| s.bg(ink1()))
+            .hover(|s| s.bg(ink2()))
             .child(
                 pic(self.picture(c, cx), &c.name, side, RADIUS_S)
                     .when(owned, |d| d.child(div().absolute().inset_0().rounded(RADIUS_S).bg(alpha(ink0(), 0.45))))
@@ -173,7 +173,7 @@ impl ShopView {
                                 .px(px(6.))
                                 .py(px(1.))
                                 .rounded(px(4.))
-                                .bg(ochre())
+                                .bg(warn())
                                 .text_size(px(11.))
                                 .text_color(ink0())
                                 .child("限时折扣"),
@@ -181,15 +181,10 @@ impl ShopView {
                     }),
             )
             .child(
-                div()
-                    .w(side)
-                    .truncate()
-                    .text_size(px(13.))
-                    .text_color(if owned { mist() } else { paper() })
-                    .child(c.name.clone()),
+                div().w(side).truncate().text_size(px(13.)).text_color(if owned { mist() } else { snow() }).child(c.name.clone()),
             )
             .child(if owned {
-                note("已拥有").text_color(celadon())
+                note("已拥有").text_color(ally())
             } else {
                 row().gap(px(8.)).children(prices.iter().map(|(currency, now, full)| cost(currency, *now, *full, 15.)))
             })
@@ -224,8 +219,8 @@ impl ShopView {
             let kind = DealKind::Buy { kind: c.inventory_type.clone(), id: c.item_id, currency: currency.into() };
             let click = (!owned && !short && have.is_some() && need.is_none()).then(|| self.act(Intent::Prepare(kind)));
             let left = match have {
-                None => note("读不到余额").text_color(ochre()),
-                Some(h) if h < now => note(format!("还差 {} {}", grouped(now - h), money(currency))).text_color(cinnabar_hi()),
+                None => note("读不到余额").text_color(warn()),
+                Some(h) if h < now => note(format!("还差 {} {}", grouped(now - h), money(currency))).text_color(foe_hi()),
                 Some(h) => note(format!("买后剩 {}", grouped(h - now))),
             };
             row()
@@ -257,10 +252,10 @@ impl ShopView {
                 .flex_1()
                 .px(px(20.))
                 .gap(px(6.))
-                .child(display(c.name.clone(), px(24.)).text_color(paper_hi()))
+                .child(bold(c.name.clone(), px(24.)).text_color(snow_hi()))
                 .child(match (&need, owned) {
-                    (_, true) => note("已拥有").text_color(celadon()),
-                    (Some(need), _) => note(need.clone()).text_color(ochre()),
+                    (_, true) => note("已拥有").text_color(ally()),
+                    (Some(need), _) => note(need.clone()).text_color(warn()),
                     _ => note("还没有"),
                 })
                 .child(div().h(px(6.)))
@@ -286,7 +281,7 @@ fn cost(currency: &str, now: i64, full: i64, size: f32) -> Div {
     row()
         .gap(px(5.))
         .items_baseline()
-        .child(display(grouped(now), px(size)).text_color(if currency == "IP" { rgb_blue() } else { ochre() }))
+        .child(bold(grouped(now), px(size)).text_color(if currency == "IP" { essence() } else { warn() }))
         .when(now < full, |d| d.child(note(grouped(full)).line_through().text_color(mist())))
         .child(note(if currency == "IP" { "蓝萃" } else { "点券" }).text_color(mist()))
 }
@@ -298,7 +293,7 @@ impl Render for ShopView {
         let goods = &store.model.goods;
         let wealth = ["IP", "RP"].map(|c| {
             let text = goods.balance(c).map_or("—".to_string(), grouped);
-            col().child(note(money(c))).child(display(text, px(24.)).text_color(if c == "IP" { rgb_blue() } else { ochre() }))
+            col().child(note(money(c))).child(bold(text, px(24.)).text_color(if c == "IP" { essence() } else { warn() }))
         });
         let shelves = SHELVES.map(|(s, label, _)| {
             chip(label, label, self.filter.shelf == s, Box::new(cx.listener(move |this, _, _, cx| this.open(s, cx))))
@@ -362,10 +357,7 @@ impl Render for ShopView {
             .into_any_element(),
         };
         let line = || div().w(px(1.)).h(px(18.)).mx(px(8.)).bg(ink3());
-        col()
-            .size_full()
-            .p(px(28.))
-            .gap(px(18.))
+        page()
             .child(
                 row().gap(px(44.)).children(wealth).child(div().flex_1()).child(
                     row()

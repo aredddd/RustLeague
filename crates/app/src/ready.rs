@@ -3,9 +3,18 @@
 use std::time::Duration;
 
 use flow::{Intent, OpState};
-use gpui::{Animation, AnimationExt, Context, Entity, IntoElement, Render, SharedString, Window, div, prelude::*, px, relative};
+use gpui::{
+    Animation, AnimationExt, Context, Entity, IntoElement, Render, SharedString, Window, div, ease_out_quint, prelude::*, px,
+    relative,
+};
 
-use crate::{store::Store, text, theme::*, widgets::*};
+use crate::{
+    art,
+    store::{Look, Store},
+    text,
+    theme::*,
+    widgets::*,
+};
 
 /// 官方没有公开确认时长，这里按常见的 12 秒画进度；到点不会禁用按钮，以后台为准。
 const WINDOW_MS: f32 = 12_000.;
@@ -40,11 +49,11 @@ impl Render for ReadyCheck {
         let left = (WINDOW_MS - passed).max(1.);
         let state = model.ops.state(model.ready_key());
         let (title, tint) = match (ready.player_response.as_str(), state) {
-            ("Accepted", _) => ("已接受，等其他人", celadon()),
+            ("Accepted", _) => ("已接受，等其他人", ally()),
             ("Declined", _) => ("已拒绝", mist()),
-            (_, Some(OpState::InFlight { .. })) => ("正在发送…", paper()),
-            (_, Some(OpState::Checking { .. })) => ("没收到结果，正在核对…", ochre()),
-            _ => ("找到对局", paper_hi()),
+            (_, Some(OpState::InFlight { .. })) => ("正在发送…", snow()),
+            (_, Some(OpState::Checking { .. })) => ("没收到结果，正在核对…", warn()),
+            _ => ("找到对局", snow_hi()),
         };
         let open = ready.player_response == "None"
             && !matches!(state, Some(OpState::InFlight { .. } | OpState::Checking { .. } | OpState::Done));
@@ -53,33 +62,61 @@ impl Render for ReadyCheck {
             Animation::new(Duration::from_millis(left as u64)).with_max_fps(60.),
             move |d, t| d.w(relative((left / WINDOW_MS * (1. - t)).clamp(0., 1.))),
         );
+        let config = model.lobby.as_ref().map(|l| &l.game_config);
+        let paths = config.map(|c| art::mode(c.queue_id, &c.game_mode, c.map_id)).unwrap_or_else(|| art::mode(0, "", 11));
+        let art = match store.poster(&paths) {
+            Look::Ready(image) => Some(image),
+            _ => None,
+        };
         div()
             .absolute()
             .inset_0()
             .occlude()
-            .bg(alpha(ink0(), 0.92))
+            .bg(alpha(ink0(), 0.86))
             .flex()
             .flex_col()
-            .items_center()
             .justify_center()
-            .child(enter(
-                "ready",
-                col()
-                    .items_center()
-                    .gap(px(18.))
-                    .child(div().text_size(size::LEAD).text_color(fog()).child(queue))
-                    .child(display(title, px(88.)).text_color(tint))
-                    .child(row().justify_center().w(px(560.)).h(px(4.)).rounded_full().bg(ink2()).child(bar))
-                    .child(row().pt(px(26.)).gap(px(16.)).h(px(98.)).when(open, |d| {
-                        d.child(
-                            hero_button("accept", "接受对局", Tone::Paper, Some(self.act(Intent::Accept)))
-                                .h(px(72.))
-                                .px(px(72.))
-                                .text_size(px(32.)),
-                        )
-                        .child(hero_button("decline", "拒绝", Tone::Quiet, Some(self.act(Intent::Decline))).h(px(72.)))
-                    })),
-            ))
+            .child(
+                // 横贯窗口的一条画面，从中线向上下展开
+                div()
+                    .relative()
+                    .w_full()
+                    .overflow_hidden()
+                    .border_t_2()
+                    .border_b_2()
+                    .border_color(alpha(gold(), if open { 0.9 } else { 0.3 }))
+                    .bg(ink1())
+                    .children(art.map(cover))
+                    .child(div().absolute().inset_0().bg(alpha(ink0(), 0.28)))
+                    .child(fade_up(ink0(), 0., 0.7))
+                    .child(
+                        col()
+                            .absolute()
+                            .inset_0()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(16.))
+                            .child(bold(queue, px(18.)))
+                            .child(loud(title, px(104.)).text_color(tint))
+                            .child(row().justify_center().w(px(560.)).h(px(4.)).rounded_full().bg(alpha(fog(), 0.25)).child(bar))
+                            .child(row().pt(px(18.)).gap(px(16.)).h(px(100.)).when(open, |d| {
+                                d.child(
+                                    hero_button("accept", "接受对局", Tone::Gold, Some(self.act(Intent::Accept)))
+                                        .w(px(320.))
+                                        .h(px(80.))
+                                        .text_size(px(38.)),
+                                )
+                                .child(
+                                    hero_button("decline", "拒绝", Tone::Quiet, Some(self.act(Intent::Decline)))
+                                        .w(px(150.))
+                                        .h(px(80.)),
+                                )
+                            })),
+                    )
+                    .with_animation("ready", Animation::new(Duration::from_millis(280)).with_easing(ease_out_quint()), |d, t| {
+                        d.h(px(440. * t))
+                    }),
+            )
             .into_any_element()
     }
 }

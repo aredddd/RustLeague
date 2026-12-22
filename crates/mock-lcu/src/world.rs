@@ -27,11 +27,25 @@ pub struct Script {
     pub busy: bool,
     /// 像真后台一样，在就位确认、选人、选人末尾和对局结束时自己把官方界面放出来
     pub native: bool,
+    /// 个人主页背景皮肤，0 表示没设置过
+    pub backdrop: i64,
+    /// 路径里含有这段文字的读取一律失败，空表示都正常
+    pub broken: &'static str,
 }
 
 impl Default for Script {
     fn default() -> Self {
-        Self { speed: 1.0, dodges: 1, rebounds: 1, social: true, real_art: true, busy: false, native: true }
+        Self {
+            speed: 1.0,
+            dodges: 1,
+            rebounds: 1,
+            social: true,
+            real_art: true,
+            busy: false,
+            native: true,
+            backdrop: 412000,
+            broken: "",
+        }
     }
 }
 
@@ -177,6 +191,10 @@ impl World {
         let me = data::friend_summoner(ME).expect("自己一定存在");
         world.res.insert("/lol-gameflow/v1/gameflow-phase".into(), json!("None"));
         world.res.insert("/lol-summoner/v1/current-summoner".into(), me);
+        world.res.insert(
+            "/lol-summoner/v1/current-summoner/summoner-profile".into(),
+            json!({ "backgroundSkinId": world.script.backdrop, "backgroundSkinAugments": "" }),
+        );
         world.res.insert("/lol-chat/v1/me".into(), json!({ "id": format!("{ME}@hn10.pvp.net"), "pid": format!("{ME}@hn10.pvp.net"), "summonerId": ME, "gameName": "渡口听雨", "availability": "chat", "statusMessage": "" }));
         world.res.insert("/lol-chat/v1/friends".into(), Value::Array(data::friends()));
         world.res.insert("/lol-chat/v1/conversations".into(), json!([]));
@@ -1355,6 +1373,29 @@ impl World {
                 self.shelf.drain("CURRENCY_champion");
                 self.push_shelf(shelf::LOOT);
                 self.push_shelf("/lol-inventory/v1/wallet");
+            }
+            // 五人满员，其中有很长的名字和没选位置的人
+            "crowd" => {
+                for id in [2001, 2002, 2003, 2005] {
+                    self.join(id);
+                }
+                if let Some(mut lobby) = self.res.get("/lol-lobby/v2/lobby").cloned() {
+                    lobby["members"][2]["firstPositionPreference"] = json!("UNSELECTED");
+                    lobby["members"][2]["secondPositionPreference"] = json!("UNSELECTED");
+                    lobby["members"][3]["summonerId"] = json!(9999);
+                    lobby["members"][3]["summonerName"] = json!("名字特别特别长的一位召唤师同学");
+                    self.set("/lol-lobby/v2/lobby", lobby);
+                }
+            }
+            // 新号：没定级、没战绩、没好友、没设过背景
+            "fresh" => {
+                self.set("/lol-ranked/v1/current-ranked-stats", json!({ "queues": [] }));
+                self.set("/lol-chat/v1/friends", json!([]));
+                self.set(
+                    "/lol-match-history/v1/products/lol/current-summoner/matches",
+                    json!({ "games": { "gameCount": 0, "games": [] } }),
+                );
+                self.set("/lol-summoner/v1/current-summoner/summoner-profile", json!({ "backgroundSkinId": 0 }));
             }
             "no-quote" => self.shelf.no_quote = true,
             _ => {}

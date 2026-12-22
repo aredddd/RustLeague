@@ -32,7 +32,7 @@ pub fn png(path: &str) -> Vec<u8> {
         .collect();
     let key = if lower.contains("champion-") { format!("champion{digits}") } else { lower.clone() };
     let (w, h) = match () {
-        _ if lower.contains("splash") => (1280, 720),
+        _ if lower.contains("splash") && !lower.contains("_tile_") => (1280, 720),
         _ if lower.contains("tile") => (380, 380),
         _ if lower.contains("champion-icons") => (120, 120),
         _ => (64, 64),

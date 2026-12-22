@@ -5,7 +5,7 @@
 use std::{
     fs::File,
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::Instant,
 };
@@ -13,19 +13,36 @@ use std::{
 static LOG: OnceLock<(Mutex<File>, Instant)> = OnceLock::new();
 
 pub fn path() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
-    base.join("qingduan").join("log.txt")
+    home().join("RustLeague").join("log.txt")
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from)
+}
+
+/// 用户选过“官方界面只收起不关闭”的标记文件。
+pub const KEEP: &str = "keep-official-ui";
+
+/// 0.2 及以前目录叫 qingduan。第一次用新名字启动时把设置带过来，旧目录原样留着。
+/// 只在新目录还不存在时做，否则用户后来关掉的设置会被旧文件改回去。
+fn adopt(base: &Path) {
+    let new = base.join("RustLeague");
+    if new.exists() || std::fs::create_dir_all(&new).is_err() {
+        return;
+    }
+    if base.join("qingduan").join(KEEP).exists() {
+        let _ = File::create(new.join(KEEP));
+    }
 }
 
 /// 每次启动重新开始写，上一次的留作 log.old.txt。
 pub fn start() {
+    adopt(&home());
     let path = path();
-    let Some(dir) = path.parent() else { return };
-    let _ = std::fs::create_dir_all(dir);
     let _ = std::fs::rename(&path, path.with_file_name("log.old.txt"));
     if let Ok(file) = File::create(&path) {
         let _ = LOG.set((Mutex::new(file), Instant::now()));
-        line(format_args!("轻端 {} 启动，系统 {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS));
+        line(format_args!("RustLeague {} 启动，系统 {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS));
     }
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -60,6 +77,21 @@ pub fn mask(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_settings_come_along_once() {
+        let base = std::env::temp_dir().join(format!("rustleague-adopt-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("qingduan")).unwrap();
+        File::create(base.join("qingduan").join(KEEP)).unwrap();
+        adopt(&base);
+        let new = base.join("RustLeague").join(KEEP);
+        assert!(new.exists() && base.join("qingduan").join(KEEP).exists());
+        // 用户在新版里关掉以后，再启动不会被旧文件改回来
+        std::fs::remove_file(&new).unwrap();
+        adopt(&base);
+        assert!(!new.exists());
+        std::fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn masks_people_but_keeps_actions() {

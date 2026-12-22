@@ -14,7 +14,7 @@ use crate::diag;
 
 /// 超过两帧（60 赫兹）就算看得见的卡顿。
 const SLOW: Duration = Duration::from_millis(34);
-/// 倒计时每秒画 15 次，隔这么久没画就是停住了。
+/// 倒计时每秒画 10 次，隔这么久没画就是停住了。
 const STALL: Duration = Duration::from_millis(300);
 
 thread_local! {

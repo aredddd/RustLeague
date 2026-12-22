@@ -62,6 +62,8 @@ pub enum Load {
 pub struct Art {
     pub name: String,
     pub image: String,
+    /// 皮肤的大幅原画，其他物品为空
+    pub splash: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -301,7 +303,7 @@ impl Model {
         match u {
             slim::SKINS | slim::LOOT | slim::WARDS | slim::EMOTES => {
                 for a in parse_list::<ArtEntry>(list(data)) {
-                    g.art.insert(a.key, Art { name: a.name, image: a.image });
+                    g.art.insert(a.key, Art { name: a.name, image: a.image, splash: a.splash });
                 }
             }
             uri::LOOT if fetched || g.opened(Section::Loot) => {
@@ -454,7 +456,10 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(loot_image(&g, "CHEST_96"), "/lol-game-data/assets/ASSETS/Loot/chest_96.png");
-        g.art.insert("loot:CHEST_96".into(), Art { name: "荣誉魔法引擎".into(), image: "/lol-game-data/assets/x.png".into() });
+        g.art.insert(
+            "loot:CHEST_96".into(),
+            Art { name: "荣誉魔法引擎".into(), image: "/lol-game-data/assets/x.png".into(), ..Default::default() },
+        );
         assert_eq!(loot_image(&g, "CHEST_96"), "/lol-game-data/assets/x.png");
         assert_eq!(loot_name(&g, "CHEST_96"), "荣誉魔法引擎");
     }

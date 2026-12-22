@@ -3,12 +3,13 @@
 use std::{sync::Arc, time::Duration};
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, ClickEvent, Div, ElementId, FontWeight, IntoElement, ObjectFit, Pixels,
-    RenderImage, Rgba, SharedString, Stateful, Window, div, ease_out_quint, img, linear_color_stop, linear_gradient, prelude::*,
-    px, relative, rgb,
+    Animation, AnimationExt, AnyElement, App, ClickEvent, Div, ElementId, FontWeight, IntoElement, ObjectFit, PathBuilder,
+    Pixels, RenderImage, Rgba, SharedString, Stateful, Window, canvas, div, ease_out_quint, img, linear_color_stop,
+    linear_gradient, point, prelude::*, px, relative, rgb,
 };
 
 use crate::{
+    art,
     store::{Look, Store},
     theme::*,
 };
@@ -21,9 +22,14 @@ pub fn col() -> Div {
     div().flex().flex_col()
 }
 
-/// 显示字体，用于标题、英雄名和数字。
-pub fn display(text: impl Into<SharedString>, size: Pixels) -> Div {
-    div().font_family(DISPLAY).text_size(size).line_height(relative(1.15)).child(text.into())
+/// 标题、名字、数字：正文字体加粗。
+pub fn bold(text: impl Into<SharedString>, size: Pixels) -> Div {
+    div().font_weight(FontWeight::SEMIBOLD).text_size(size).line_height(relative(1.25)).child(text.into())
+}
+
+/// 斜体大字，一屏最多出现一两处。用在哪些地方见 docs/design.md。
+pub fn loud(text: impl Into<SharedString>, size: Pixels) -> Div {
+    div().font_family(LOUD).text_size(size).line_height(relative(1.1)).child(text.into())
 }
 
 pub fn note(text: impl Into<SharedString>) -> Div {
@@ -31,14 +37,14 @@ pub fn note(text: impl Into<SharedString>) -> Div {
 }
 
 pub fn panel() -> Div {
-    div().bg(ink1()).rounded(RADIUS)
+    div().bg(glass()).rounded(RADIUS)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
-    /// 主操作：纸色实底
-    Paper,
-    /// 危险操作：朱砂实底
+    /// 主操作：金色实底
+    Gold,
+    /// 危险操作：红色实底
     Danger,
     /// 次要：描边
     Outline,
@@ -62,17 +68,20 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, tone: To
         .whitespace_nowrap()
         .child(label.into());
     let base = match (tone, on) {
-        (Tone::Paper, true) => base.bg(paper()).text_color(ink0()).hover(|s| s.bg(paper_hi())).active(|s| s.opacity(0.8)),
-        (Tone::Danger, true) => {
-            base.bg(cinnabar()).text_color(paper_hi()).hover(|s| s.bg(cinnabar_hi())).active(|s| s.opacity(0.8))
-        }
+        (Tone::Gold, true) => base
+            .bg(gold())
+            .text_color(gold_ink())
+            .font_weight(FontWeight::SEMIBOLD)
+            .hover(|s| s.bg(gold_hi()))
+            .active(|s| s.opacity(0.8)),
+        (Tone::Danger, true) => base.bg(foe()).text_color(snow_hi()).hover(|s| s.bg(foe_hi())).active(|s| s.opacity(0.8)),
         (Tone::Outline, true) => base
             .border_1()
-            .border_color(ink3())
-            .text_color(paper())
-            .hover(|s| s.bg(ink2()).border_color(mist()))
+            .border_color(alpha(fog(), 0.35))
+            .text_color(snow())
+            .hover(|s| s.bg(ink2()).border_color(fog()))
             .active(|s| s.opacity(0.8)),
-        (Tone::Quiet, true) => base.text_color(fog()).hover(|s| s.bg(ink2()).text_color(paper())),
+        (Tone::Quiet, true) => base.text_color(fog()).hover(|s| s.bg(ink2()).text_color(snow())),
         (Tone::Quiet, false) => base.text_color(mist()),
         (_, false) => base.bg(ink2()).text_color(mist()),
     };
@@ -82,9 +91,59 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, tone: To
     }
 }
 
-/// 大号主按钮，用显示字体。
+/// 斜切的实底，和斜体大字同一个倾角。只给一屏里最重要的那个按钮用。
+fn slab(from: Rgba, to: Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let lean = b.size.height * 0.2;
+            let mut path = PathBuilder::fill();
+            path.move_to(point(b.left() + lean, b.top()));
+            path.line_to(point(b.right(), b.top()));
+            path.line_to(point(b.right() - lean, b.bottom()));
+            path.line_to(point(b.left(), b.bottom()));
+            path.close();
+            if let Ok(path) = path.build() {
+                window.paint_path(path, linear_gradient(180., linear_color_stop(from, 0.), linear_color_stop(to, 1.)));
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// 一屏只有一个的大按钮：开始匹配、锁定、接受对局。
 pub fn hero_button(id: impl Into<ElementId>, label: impl Into<SharedString>, tone: Tone, click: Option<Click>) -> Stateful<Div> {
-    button(id, label, tone, click).h(px(56.)).px(px(34.)).rounded(RADIUS).font_family(DISPLAY).text_size(px(23.))
+    let (from, to, bright, text) = match (tone, click.is_some()) {
+        (_, false) => (ink2(), ink2(), ink2(), mist()),
+        (Tone::Danger, _) => (foe(), rgb(0xb8323d), foe_hi(), snow_hi()),
+        (Tone::Gold, _) => (gold_hi(), rgb(0xdfa93e), rgb(0xffe6a6), gold_ink()),
+        _ => (ink3(), ink2(), rgb(0x4a5d6b), snow()),
+    };
+    let on = click.is_some();
+    div()
+        .id(id.into())
+        .group("hero")
+        .relative()
+        .flex_none()
+        .h(px(60.))
+        .px(px(40.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .whitespace_nowrap()
+        .font_family(LOUD)
+        .text_size(px(27.))
+        .text_color(text)
+        .child(slab(from, to))
+        .when(on, |d| {
+            d.child(div().absolute().inset_0().invisible().group_hover("hero", |s| s.visible()).child(slab(bright, from)))
+        })
+        .child(div().relative().child(label.into()))
+        .map(|d| match click {
+            Some(f) => d.cursor_pointer().active(|s| s.opacity(0.8)).on_click(f),
+            None => d.cursor_default(),
+        })
 }
 
 /// 可选中的小标签。
@@ -101,9 +160,9 @@ pub fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool, 
         .map(
             |d| {
                 if on {
-                    d.bg(paper()).text_color(ink0())
+                    d.bg(ink3()).text_color(snow_hi())
                 } else {
-                    d.text_color(fog()).hover(|s| s.bg(ink2()).text_color(paper()))
+                    d.text_color(fog()).hover(|s| s.bg(ink2()).text_color(snow()))
                 }
             },
         )
@@ -136,7 +195,7 @@ pub fn stone(label: &str, side: Pixels, color: Rgba) -> Div {
             .border(px((f32::from(side) / 42.).clamp(1., 2.5)))
             .border_color(alpha(color, 0.45))
             .text_color(alpha(color, 0.9))
-            .font_family(DISPLAY)
+            .font_family(LOUD)
             .text_size(ring * 0.5)
             .line_height(relative(1.))
             .child(letter),
@@ -159,7 +218,7 @@ pub fn cover(image: Arc<RenderImage>) -> gpui::Img {
 
 /// 铺满容器一侧的立绘：图片自己带圆角（父级裁剪只裁直角），再向另一侧淡出到底色。
 /// `dim` 是额外压暗的程度，用来表示“只是预选”。
-pub fn art(image: Arc<RenderImage>, bg: Rgba, width: Pixels, right: bool, dim: f32) -> Div {
+pub fn wing(image: Arc<RenderImage>, bg: Rgba, width: Pixels, right: bool, dim: f32) -> Div {
     let picture = cover(image);
     let picture = if right { picture.rounded_r(RADIUS) } else { picture.rounded_l(RADIUS) };
     div()
@@ -209,43 +268,133 @@ pub fn champion(store: &Store, id: i64, size: Pixels) -> Div {
         return tile(None, size, RADIUS_S);
     }
     let path = store.model.champions.get(&id).map_or("", |c| &c.square_portrait_path);
-    pic(store.look(path), store.model.champion_name(id), size, RADIUS_S)
+    let look = store.look(path);
+    let ready = matches!(look, Look::Ready(_));
+    // 头像不透明，图到了就不用再垫底色：一屏近百个，少画一层是一层
+    pic(look, store.model.champion_name(id), size, RADIUS_S).when(ready, |d| d.bg(gpui::transparent_black()))
 }
 
-/// 段位徽记。客户端没有稳定的公开取图路径（见 docs/feasibility.md），先试官方图，取不到就用同色棋子。
-pub fn emblem(store: &Store, tier: &str, side: Pixels) -> Div {
-    let tint = rgb(match tier {
-        "IRON" => 0x8b8583,
-        "BRONZE" => 0xb07a56,
-        "SILVER" => 0xa9b4bc,
-        "GOLD" => 0xd9ab55,
-        "PLATINUM" => 0x6fb7b0,
-        "EMERALD" => 0x5bbd84,
-        "DIAMOND" => 0x86a4e0,
-        "MASTER" => 0xb583d6,
-        "GRANDMASTER" => 0xdc6a5b,
-        "CHALLENGER" => 0xe9d08c,
-        _ => 0x6c6a66,
-    });
-    // 徽记取段位名里最有辨识度的那个字
-    let letter = crate::text::tier(tier).chars().nth(2).map(String::from).unwrap_or_default();
-    let path = match tier {
-        "" | "NONE" => String::new(),
-        t => format!("/fe/lol-static-assets/images/ranked-emblem/emblem-{}.png", t.to_lowercase()),
+/// 段位色，也用作没有徽章时的占位。
+pub fn tier_color(tier: &str) -> Rgba {
+    rgb(match tier {
+        "IRON" => 0x9a908c,
+        "BRONZE" => 0xc08256,
+        "SILVER" => 0xb4c3ce,
+        "GOLD" => 0xe6b75a,
+        "PLATINUM" => 0x62c4bd,
+        "EMERALD" => 0x3fce8a,
+        "DIAMOND" => 0x86a4f0,
+        "MASTER" => 0xc07be6,
+        "GRANDMASTER" => 0xe8605c,
+        "CHALLENGER" => 0xf3dc94,
+        _ => 0x74828f,
+    })
+}
+
+/// 段位徽章：客户端自带的真图；取不到时画一枚同色的盾牌轮廓。
+pub fn crest(store: &Store, tier: &str, side: Pixels) -> Div {
+    let base = div().relative().size(side).flex_none();
+    // 图里主体只占中间一块，放大后裁掉四周的空白
+    let part = |i: Arc<RenderImage>, w: f32, h: f32, x: f32, y: f32| {
+        div().size_full().overflow_hidden().child(img(i).absolute().left(side * x).top(side * y).w(side * w).h(side * h))
     };
-    match store.look(&path) {
-        // 官方图是 1280×720，徽记只占正中一小块，放大后裁出来
-        Look::Ready(i) => {
-            let (w, h) = (side * 4.0, side * 2.25);
-            div()
-                .relative()
-                .size(side)
-                .flex_none()
-                .overflow_hidden()
-                .child(img(i).absolute().left((side - w) * 0.5).top((side - h) * 0.5).w(w).h(h).object_fit(ObjectFit::Contain))
-        }
-        _ => stone(&letter, side, tint),
+    let blank = || shield(tier_color(tier)).size_full();
+    // 二十来像素时真图只剩一团暗色，用同色的盾牌轮廓更认得出
+    if side < px(30.) {
+        return base.child(blank());
     }
+    match art::crest(tier) {
+        art::Crest::Mask(path) => match store.look(&path) {
+            Look::Ready(i) => base.child(part(i, 1.36, 1.55, -0.18, -0.36)),
+            Look::Loading => base,
+            Look::Missing => base.child(blank()),
+        },
+        art::Crest::None => base.child(blank()),
+    }
+}
+
+/// 自己画的段位盾：翡翠没有现成的图，未定级和取不到图时也用它。左亮右暗两个面，中间一枚菱形。
+fn shield(color: Rgba) -> gpui::Canvas<()> {
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let at = |x: f32, y: f32| point(b.left() + b.size.width * x, b.top() + b.size.height * y);
+            let mut face = |points: &[(f32, f32)], from: gpui::Hsla, to: gpui::Hsla| {
+                let mut p = PathBuilder::fill();
+                p.move_to(at(points[0].0, points[0].1));
+                points[1..].iter().for_each(|&(x, y)| p.line_to(at(x, y)));
+                p.close();
+                if let Ok(p) = p.build() {
+                    window.paint_path(p, linear_gradient(180., linear_color_stop(from, 0.), linear_color_stop(to, 1.)));
+                }
+            };
+            let full = alpha(color, 1.);
+            let dark = gpui::Hsla { l: full.l * 0.45, ..full };
+            let deep = gpui::Hsla { l: full.l * 0.2, s: full.s * 0.7, ..full };
+            // 两翼
+            face(&[(0.02, 0.2), (0.24, 0.32), (0.26, 0.66), (0.12, 0.5)], full, dark);
+            face(&[(0.98, 0.2), (0.76, 0.32), (0.74, 0.66), (0.88, 0.5)], dark, deep);
+            // 盾身：外沿、内面
+            face(&[(0.5, 0.06), (0.18, 0.2), (0.22, 0.68), (0.5, 0.96)], full, dark);
+            face(&[(0.5, 0.06), (0.82, 0.2), (0.78, 0.68), (0.5, 0.96)], dark, dark);
+            face(&[(0.5, 0.15), (0.26, 0.26), (0.29, 0.64), (0.5, 0.86)], dark, deep);
+            face(&[(0.5, 0.15), (0.74, 0.26), (0.71, 0.64), (0.5, 0.86)], deep, deep);
+            // 菱形
+            face(&[(0.5, 0.28), (0.36, 0.48), (0.5, 0.7)], gpui::Hsla { l: (full.l * 1.35).min(0.92), ..full }, full);
+            face(&[(0.5, 0.28), (0.64, 0.48), (0.5, 0.7)], full, dark);
+        },
+    )
+}
+
+/// 分路图标：一张小小的峡谷示意图，亮起来的那条线就是你要去的地方。
+/// 客户端自带的分路图标在 `/fe/` 下，用接口取不到，所以自己画，也不去仿它的样子。
+pub fn lane(position: &str, side: Pixels, on: Rgba) -> impl IntoElement {
+    let position = position.to_ascii_uppercase();
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let at = |x: f32, y: f32| point(b.left() + b.size.width * x, b.top() + b.size.height * y);
+            let width = b.size.width / 20.;
+            let mut line = |points: &[(f32, f32)], color: gpui::Hsla, w: f32| {
+                let mut p = PathBuilder::stroke(width * w);
+                p.move_to(at(points[0].0, points[0].1));
+                points[1..].iter().for_each(|&(x, y)| p.line_to(at(x, y)));
+                if let Ok(p) = p.build() {
+                    window.paint_path(p, color);
+                }
+            };
+            let top: &[(f32, f32)] = &[(0.12, 0.72), (0.12, 0.12), (0.72, 0.12)];
+            let mid: &[(f32, f32)] = &[(0.2, 0.8), (0.8, 0.2)];
+            let bottom: &[(f32, f32)] = &[(0.28, 0.88), (0.88, 0.88), (0.88, 0.28)];
+            let all = position == "FILL";
+            let faint = alpha(on, on.a * 0.3);
+            for (name, points) in [("TOP", top), ("MIDDLE", mid), ("BOTTOM", bottom)] {
+                let mine = all || position == name;
+                line(points, if mine { on.into() } else { faint }, if mine { 3.4 } else { 1.4 });
+            }
+            let mut dot = |x: f32, y: f32, r: f32| {
+                let mut p = PathBuilder::fill();
+                p.move_to(at(x, y - r));
+                p.line_to(at(x + r, y));
+                p.line_to(at(x, y + r));
+                p.line_to(at(x - r, y));
+                p.close();
+                if let Ok(p) = p.build() {
+                    window.paint_path(p, on);
+                }
+            };
+            match position.as_str() {
+                "JUNGLE" => {
+                    dot(0.36, 0.36, 0.15);
+                    dot(0.64, 0.64, 0.15);
+                }
+                "UTILITY" => dot(0.76, 0.76, 0.2),
+                _ => {}
+            }
+        },
+    )
+    .size(side)
+    .flex_none()
 }
 
 /// 入场：轻微上移加淡入，180 毫秒，只播一次。
@@ -258,9 +407,14 @@ pub fn enter(id: impl Into<ElementId>, element: Div) -> AnyElement {
         .into_any_element()
 }
 
+/// 数据页统一的外框：左边和顶栏对齐。
+pub fn page() -> Div {
+    col().size_full().px(EDGE).pt(px(24.)).pb(px(20.)).gap(px(18.))
+}
+
 /// 左侧网格放几列、每张多宽：窗口宽减去好友栏、右侧详情和边距，余下的平分，不留空条。
 pub fn grid(window: &Window, side: f32, least: f32) -> (usize, f32) {
-    let room = f32::from(window.viewport_size().width) - crate::social::WIDTH - side - 28. * 2. - 20.;
+    let room = f32::from(window.viewport_size().width) - crate::social::WIDTH - side - f32::from(EDGE) * 2. - 20.;
     let columns = (((room + 8.) / (least + 8.)) as usize).max(2);
     (columns, (room + 8.) / columns as f32 - 8.)
 }
@@ -269,7 +423,7 @@ pub fn grid(window: &Window, side: f32, least: f32) -> (usize, f32) {
 pub fn failed(why: &str, retry: Click) -> AnyElement {
     col()
         .gap(px(10.))
-        .child(div().text_color(cinnabar_hi()).child("读取失败"))
+        .child(div().text_color(foe_hi()).child("读取失败"))
         .child(note(why.to_string()))
         .child(row().child(button("reload", "再试一次", Tone::Outline, Some(retry))))
         .into_any_element()

@@ -94,5 +94,5 @@ impl Drop for Rig {
 }
 
 pub fn fast(speed: f64) -> Script {
-    Script { speed, dodges: 0, rebounds: 0, social: false, real_art: false, busy: false, native: false }
+    Script { speed, dodges: 0, rebounds: 0, social: false, real_art: false, busy: false, native: false, ..Script::default() }
 }

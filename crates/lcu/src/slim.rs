@@ -36,6 +36,8 @@ struct Skin {
     #[serde(deserialize_with = "soft")]
     tile_path: String,
     #[serde(deserialize_with = "soft")]
+    splash_path: String,
+    #[serde(deserialize_with = "soft")]
     chroma_path: String,
     #[serde(deserialize_with = "soft")]
     chromas: Vec<Skin>,
@@ -133,6 +135,7 @@ pub fn reduce(uri: &str, bytes: &[u8]) -> Option<Value> {
                     key: format!("{kind}:{}", r.id),
                     name: if r.name.is_empty() { r.description } else { r.name },
                     image: if r.image.is_empty() { r.image_path } else { r.image },
+                    splash: String::new(),
                 }
             };
             let mut all: Vec<ArtEntry> = rows(&file.items).into_iter().map(named("loot")).collect();
@@ -147,6 +150,7 @@ pub fn reduce(uri: &str, bytes: &[u8]) -> Option<Value> {
                 key: format!("{}:{}", if uri == WARDS { "ward" } else { "emote" }, p.id),
                 name: p.name,
                 image: if uri == WARDS { p.ward_image_path } else { p.inventory_icon },
+                splash: String::new(),
             })
             .collect(),
         _ => return None,
@@ -159,9 +163,10 @@ pub fn reduce(uri: &str, bytes: &[u8]) -> Option<Value> {
 }
 
 fn skin(s: Skin) -> Vec<ArtEntry> {
-    let entry = |id: i64, name: String, image: String| ArtEntry { key: format!("skin:{id}"), name, image };
-    let mut all: Vec<ArtEntry> = s.chromas.into_iter().map(|c| entry(c.id, c.name, c.chroma_path)).collect();
-    all.push(entry(s.id, s.name, s.tile_path));
+    let entry = |id: i64, name, image, splash| ArtEntry { key: format!("skin:{id}"), name, image, splash };
+    let mut all: Vec<ArtEntry> =
+        s.chromas.into_iter().map(|c| entry(c.id, c.name, c.chroma_path, s.splash_path.clone())).collect();
+    all.push(entry(s.id, s.name, s.tile_path, s.splash_path));
     all
 }
 

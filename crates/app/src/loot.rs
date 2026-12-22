@@ -126,8 +126,8 @@ impl LootView {
         let picked = self.selected.as_ref() == Some(&l.loot_id) || self.extra.contains(&l.loot_id);
         let id = l.loot_id.clone();
         let state = match l.redeemable_status.as_str() {
-            "ALREADY_OWNED" => Some(("已拥有", celadon())),
-            "CHAMPION_NOT_OWNED" => Some(("缺英雄", ochre())),
+            "ALREADY_OWNED" => Some(("已拥有", ally())),
+            "CHAMPION_NOT_OWNED" => Some(("缺英雄", warn())),
             _ => None,
         };
         let side = px(width - 12.);
@@ -136,11 +136,11 @@ impl LootView {
             .w(px(width))
             .p(px(4.))
             .gap(px(6.))
-            .rounded(px(10.))
+            .rounded(px(6.))
             .border_2()
-            .border_color(alpha(paper(), if picked { 1. } else { 0. }))
+            .border_color(alpha(gold(), if picked { 1. } else { 0. }))
             .cursor_pointer()
-            .hover(|s| s.bg(ink1()))
+            .hover(|s| s.bg(ink2()))
             .child(
                 pic(store.thumb(&loot_image(goods, &l.loot_id)), &letter(l, &name), side, RADIUS_S)
                     .when(l.count > 1, |d| {
@@ -152,7 +152,7 @@ impl LootView {
                                 .px(px(7.))
                                 .rounded(px(4.))
                                 .bg(alpha(ink0(), 0.85))
-                                .child(display(grouped(l.count), px(15.))),
+                                .child(bold(grouped(l.count), px(15.))),
                         )
                     })
                     .children(state.map(|(text, tint)| {
@@ -169,7 +169,7 @@ impl LootView {
                             .child(text)
                     })),
             )
-            .child(div().w(side).truncate().text_size(px(13.)).text_color(if picked { paper_hi() } else { fog() }).child(name))
+            .child(div().w(side).truncate().text_size(px(13.)).text_color(if picked { snow_hi() } else { fog() }).child(name))
             .on_click(cx.listener(move |this, _, _, cx| this.select(id.clone(), cx)))
             .into_any_element()
     }
@@ -224,8 +224,8 @@ impl LootView {
             button(SharedString::from(r.recipe_name.clone()), format!("{verb}…"), Tone::Outline, click)
         };
         let detail = match (&gain, reroll && self.rerolling) {
-            (Some((name, n)), _) => Some((format!("得到 {} {name}", grouped(*n)), celadon())),
-            (_, true) => Some((format!("在左边再点 {} 件同类碎片", r.slots.len() - 1 - self.extra.len()), ochre())),
+            (Some((name, n)), _) => Some((format!("得到 {} {name}", grouped(*n)), ally())),
+            (_, true) => Some((format!("在左边再点 {} 件同类碎片", r.slots.len() - 1 - self.extra.len()), warn())),
             _ if r.kind == "OPEN" && costs.is_empty() => Some(("不需要钥匙".into(), fog())),
             _ => None,
         };
@@ -240,11 +240,11 @@ impl LootView {
                         .flex_1()
                         .min_w_0()
                         .gap(px(3.))
-                        .child(display(title, px(17.)))
+                        .child(bold(title, px(17.)))
                         .children(detail.map(|(t, tint)| note(t).text_color(tint)))
                         .children(costs.into_iter().map(|(name, need, have)| {
                             let text = format!("需要 {} {name}（现有 {}）", grouped(need), grouped(have));
-                            note(text).text_color(if have < need { cinnabar_hi() } else { fog() })
+                            note(text).text_color(if have < need { foe_hi() } else { fog() })
                         })),
                 )
                 .child(button)
@@ -306,7 +306,7 @@ impl LootView {
                     .px(px(20.))
                     .pb(px(16.))
                     .gap(px(4.))
-                    .child(display(name, px(24.)).text_color(paper_hi()))
+                    .child(bold(name, px(24.)).text_color(snow_hi()))
                     .child(row().justify_between().child(note(sub)).child(note(format!("数量 {}", grouped(l.count)))))
                     .child(div().h(px(8.)))
                     .children(actions)
@@ -347,7 +347,7 @@ impl Render for LootView {
                     )
                     .bg(alpha(ink0(), 0.)),
                 )
-                .child(col().child(note(loot_name(goods, id))).child(display(grouped(goods.stock(id)), px(24.))))
+                .child(col().child(note(loot_name(goods, id))).child(bold(grouped(goods.stock(id)), px(24.))))
         });
         let (columns, width) = grid(window, SIDE, CARD);
         let body = match goods.load(Section::Loot) {
@@ -380,20 +380,8 @@ impl Render for LootView {
                 })),
             )
         });
-        col()
-            .size_full()
-            .p(px(28.))
-            .gap(px(20.))
-            .child(row().gap(px(44.)).children(wealth))
-            .child(row().gap(px(4.)).children(filters))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .gap(PAD)
-                    .child(div().flex_1().min_w_0().h_full().child(body))
-                    .child(self.side(cx)),
-            )
+        page().child(row().gap(px(44.)).children(wealth)).child(row().gap(px(4.)).children(filters)).child(
+            div().flex().flex_1().min_h_0().gap(PAD).child(div().flex_1().min_w_0().h_full().child(body)).child(self.side(cx)),
+        )
     }
 }

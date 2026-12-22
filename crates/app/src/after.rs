@@ -23,10 +23,11 @@ impl After {
     fn message(&self, title: &'static str, detail: &'static str, action: Option<gpui::AnyElement>) -> gpui::Div {
         col()
             .size_full()
-            .justify_center()
-            .px(px(96.))
-            .gap(px(14.))
-            .child(display(title, px(72.)).text_color(paper_hi()))
+            .justify_end()
+            .px(EDGE)
+            .pb(px(72.))
+            .gap(px(10.))
+            .child(loud(title, px(84.)).text_color(snow_hi()))
             .child(div().text_size(size::LEAD).text_color(fog()).child(detail))
             .children(action.map(|a| row().pt(px(20.)).child(a)))
     }
@@ -41,12 +42,8 @@ impl Render for After {
             Phase::GameStart => return self.message("正在进入游戏", "游戏窗口马上出现", None),
             Phase::InGame => return self.message("对局进行中", "这里已停止刷新，打完会自动回来", None),
             Phase::Reconnect => {
-                let b = hero_button(
-                    "reconnect",
-                    "重新连接",
-                    Tone::Paper,
-                    free(OpKey::Reconnect).then(|| self.act(Intent::Reconnect)),
-                );
+                let b =
+                    hero_button("reconnect", "重新连接", Tone::Gold, free(OpKey::Reconnect).then(|| self.act(Intent::Reconnect)));
                 return self.message("对局还在继续", "你和游戏断开了", Some(b.into_any_element()));
             }
             Phase::Failed => {
@@ -55,14 +52,14 @@ impl Render for After {
             Phase::WaitingForStats => return self.message("正在等待结算", "通常几秒就好", None),
             _ => {}
         }
-        let again = hero_button("again", "再来一局", Tone::Paper, free(OpKey::PlayAgain).then(|| self.act(Intent::PlayAgain)));
+        let again = hero_button("again", "再来一局", Tone::Gold, free(OpKey::PlayAgain).then(|| self.act(Intent::PlayAgain)));
         let skip = model.honor_step.as_ref().map(|_| {
             row()
                 .gap(px(14.))
                 .px(px(18.))
                 .h(px(56.))
                 .rounded(RADIUS)
-                .bg(ink1())
+                .bg(glass())
                 .child(div().flex_1().text_color(fog()).child("点赞环节暂时要在官方界面完成，也可以直接跳过"))
                 .child(button("skip", "跳过点赞", Tone::Outline, free(OpKey::SkipHonor).then(|| self.act(Intent::SkipHonor))))
         });
@@ -76,78 +73,55 @@ impl Render for After {
         let won = sides.iter().any(|s| s.ours && s.won);
         let (verdict, tint) = match () {
             _ if eog.game_ended_in_early_surrender => ("重开", mist()),
-            _ if won => ("胜利", celadon()),
-            _ => ("失败", cinnabar()),
+            _ if won => ("胜利", ally()),
+            _ => ("失败", foe()),
         };
         let me = sides.iter().flat_map(|s| &s.lines).find(|l| l.me);
-        let art = me.and_then(|m| store.champion_tile(m.champion, 0));
+        let tier = model.lp_change.as_ref().map(|l| l.tier.clone());
         let lp = model.lp_change.as_ref().filter(|l| l.game_id == 0 || l.game_id == eog.game_id).map(|l| {
             let up = l.league_points_delta >= 0;
             col()
-                .items_end()
                 .gap(px(2.))
                 .child(
-                    display(format!("{}{} 胜点", if up { "+" } else { "−" }, l.league_points_delta.abs()), px(40.))
-                        .text_color(if up { celadon() } else { cinnabar() }),
+                    bold(format!("{}{} 胜点", if up { "+" } else { "−" }, l.league_points_delta.abs()), px(40.))
+                        .text_color(if up { ally() } else { foe() }),
                 )
-                .child(note(format!("{} · {} 胜点", text::rank(&l.tier, &l.division), l.league_points)))
+                .child(div().child(format!("{}，{} 胜点", text::rank(&l.tier, &l.division), l.league_points)))
         });
         col()
             .size_full()
             .child(
-                div()
-                    .relative()
-                    .h(px(150.))
+                // 结果直接压在自己英雄的原画上
+                row()
                     .flex_none()
-                    .bg(ink1())
-                    .children(art.map(|a| {
-                        div()
-                            .absolute()
-                            .right_0()
-                            .top_0()
-                            .bottom_0()
-                            .w(px(620.))
-                            .overflow_hidden()
-                            .child(cover(a).opacity(0.45))
-                            .child(div().absolute().inset_0().bg(gpui::linear_gradient(
-                                90.,
-                                gpui::linear_color_stop(ink1(), 0.0),
-                                gpui::linear_color_stop(alpha(ink1(), 0.0), 1.0),
-                            )))
+                    .h(px(190.))
+                    .px(EDGE)
+                    .gap(px(36.))
+                    .child(loud(verdict, px(120.)).text_color(tint))
+                    .children(me.map(|m| {
+                        col().gap(px(2.)).child(bold(format!("{} / {} / {}", m.kda[0], m.kda[1], m.kda[2]), px(34.))).child(
+                            div().child(format!(
+                                "{}，{}",
+                                store.model.champion_name(m.champion),
+                                text::clock(eog.game_length as u64)
+                            )),
+                        )
                     }))
-                    .child(
+                    .child(div().flex_1())
+                    .children(lp.map(|l| {
                         row()
-                            .relative()
-                            .size_full()
-                            .px(px(36.))
-                            .gap(px(32.))
-                            .child(display(verdict, px(84.)).text_color(tint))
-                            .children(me.map(|m| {
-                                col()
-                                    .gap(px(4.))
-                                    .child(display(format!("{} / {} / {}", m.kda[0], m.kda[1], m.kda[2]), px(32.)))
-                                    .child(note(format!(
-                                        "{} · {}",
-                                        store.model.champion_name(m.champion),
-                                        text::clock(eog.game_length as u64)
-                                    )))
-                            }))
-                            .child(div().flex_1())
-                            .children(lp),
-                    ),
+                            .gap(px(16.))
+                            .p(px(16.))
+                            .pr(px(24.))
+                            .rounded(RADIUS)
+                            .bg(glass())
+                            .children(tier.map(|t| crest(store, &t, px(76.))))
+                            .child(l)
+                    })),
             )
+            .child(div().id("eog").flex_1().min_h_0().overflow_y_scroll().px(EDGE).child(score::table(store, &sides, false)))
             .child(
-                div()
-                    .id("eog")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(36.))
-                    .py(px(18.))
-                    .child(score::table(store, &sides, false)),
-            )
-            .child(
-                col().flex_none().px(px(36.)).pt(px(14.)).pb(px(24.)).gap(px(12.)).children(skip).child(
+                col().flex_none().px(EDGE).pt(px(14.)).pb(px(22.)).gap(px(12.)).children(skip).child(
                     row()
                         .justify_end()
                         .gap(px(12.))

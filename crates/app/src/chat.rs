@@ -92,10 +92,10 @@ impl Render for ChatBox {
                             .flex_none()
                             .max_w(px(110.))
                             .truncate()
-                            .text_color(if mine { paper() } else { celadon() })
+                            .text_color(if mine { snow() } else { ally() })
                             .child(if mine { "我".into() } else { name(m.from_summoner_id) }),
                     )
-                    .child(div().flex_1().min_w_0().text_color(if mine { paper() } else { fog() }).child(m.body.clone()))
+                    .child(div().flex_1().min_w_0().text_color(if mine { snow() } else { fog() }).child(m.body.clone()))
             })
             .collect();
         if lines.len() != self.seen {

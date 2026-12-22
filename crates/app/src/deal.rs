@@ -31,7 +31,7 @@ impl DealView {
             .gap(px(12.))
             .child(pic(store.thumb(&line.image), &line.name, px(46.), RADIUS_S))
             .child(div().flex_1().min_w_0().line_clamp(2).child(line.name.clone()))
-            .child(display(format!("{sign}{}", grouped(line.amount)), px(20.)).text_color(tint))
+            .child(bold(format!("{sign}{}", grouped(line.amount)), px(20.)).text_color(tint))
     }
 
     fn column(&self, title: &'static str, lines: Vec<Div>, more: usize, extra: Option<&String>) -> Div {
@@ -48,8 +48,8 @@ impl DealView {
     fn sheet(&self, quote: &Quote, cx: &Context<Self>) -> Div {
         let lines =
             |list: &[Line], sign: &str, tint| list.iter().take(SHOWN).map(|l| self.line(l, sign, tint, cx)).collect::<Vec<_>>();
-        let spend = lines(&quote.spend, "−", cinnabar_hi());
-        let gain = lines(&quote.gain, "+", celadon());
+        let spend = lines(&quote.spend, "−", foe_hi());
+        let gain = lines(&quote.gain, "+", ally());
         col()
             .gap(px(22.))
             .child(
@@ -65,7 +65,7 @@ impl DealView {
             .when(!quote.balances.is_empty(), |d| {
                 d.child(col().gap(px(7.)).p(px(14.)).rounded(RADIUS_S).bg(ink0()).children(quote.balances.iter().map(balance)))
             })
-            .children(quote.warning.as_ref().map(|w| div().text_color(ochre()).child(w.clone())))
+            .children(quote.warning.as_ref().map(|w| div().text_color(warn()).child(w.clone())))
     }
 }
 
@@ -74,9 +74,9 @@ fn balance(b: &Balance) -> Div {
     row()
         .gap(px(10.))
         .child(div().flex_1().min_w_0().truncate().text_color(fog()).child(format!("{} {shown}", b.name)))
-        .child(display(grouped(b.before), px(17.)).text_color(fog()))
+        .child(bold(grouped(b.before), px(17.)).text_color(fog()))
         .child(div().text_color(mist()).child("→"))
-        .child(display(grouped(b.after), px(17.)).text_color(paper_hi()))
+        .child(bold(grouped(b.after), px(17.)).text_color(snow_hi()))
 }
 
 /// 做完就少掉东西、而且拿不回来的，用危险色。
@@ -90,7 +90,7 @@ impl Render for DealView {
         let Some(deal) = &store.model.deal else { return div().into_any_element() };
         let verb = deal.quote.as_ref().map_or("执行", |q| q.verb);
         let title = deal.quote.as_ref().map_or("正在核对最新数据".to_string(), |q| q.title.clone());
-        let tone = if destroys(deal) { Tone::Danger } else { Tone::Paper };
+        let tone = if destroys(deal) { Tone::Danger } else { Tone::Gold };
         let sheet = || deal.quote.as_ref().map(|q| self.sheet(q, cx).into_any_element());
         let close = |label: &'static str, tone| hero_button("deal-close", label, tone, Some(self.act(Intent::CloseDeal)));
         let message = |text: String, tint| Some(div().text_size(size::LEAD).text_color(tint).child(text).into_any_element());
@@ -117,26 +117,28 @@ impl Render for DealView {
             }
             Step::Checking { .. } => (
                 "没收到回复，正在核对".into(),
-                message("正在读取最新库存判断刚才那次有没有生效。不会自动重发。".into(), ochre()),
+                message("正在读取最新库存判断刚才那次有没有生效。不会自动重发。".into(), warn()),
                 title,
                 vec![hero_button("deal-go", "核对中…", tone, None)],
             ),
             Step::Done(got) => {
                 let body = if got.is_empty() {
-                    message("核对过了，刚才那次已经生效。".into(), celadon())
+                    message("核对过了，刚才那次已经生效。".into(), ally())
                 } else {
-                    let lines = got.iter().take(SHOWN).map(|l| self.line(l, "+", celadon(), cx)).collect();
+                    let lines = got.iter().take(SHOWN).map(|l| self.line(l, "+", ally(), cx)).collect();
                     Some(self.column("得到", lines, got.len().saturating_sub(SHOWN), None).into_any_element())
                 };
-                (format!("{verb}完成"), body, String::new(), vec![close("好", Tone::Paper)])
+                (format!("{verb}完成"), body, String::new(), vec![close("好", Tone::Gold)])
             }
             Step::Failed(why) => {
-                ("没有执行".into(), message(why.clone(), cinnabar_hi()), String::new(), vec![close("知道了", Tone::Outline)])
+                ("没有执行".into(), message(why.clone(), foe_hi()), String::new(), vec![close("知道了", Tone::Outline)])
             }
             Step::Unsure(why) => {
-                ("请留意结果".into(), message(why.clone(), ochre()), String::new(), vec![close("知道了", Tone::Outline)])
+                ("请留意结果".into(), message(why.clone(), warn()), String::new(), vec![close("知道了", Tone::Outline)])
             }
         };
+        // 顶边的颜色和确认按钮一致：红边就是会毁掉东西
+        let edge = if tone == Tone::Danger { foe() } else { gold() };
         div()
             .absolute()
             .inset_0()
@@ -152,12 +154,12 @@ impl Render for DealView {
                     .max_h(px(720.))
                     .p(px(30.))
                     .gap(px(24.))
-                    .rounded(px(12.))
+                    .rounded(RADIUS)
                     .bg(ink1())
-                    .border_1()
-                    .border_color(ink3())
+                    .border_t_2()
+                    .border_color(edge)
                     .shadow_lg()
-                    .child(display(title, px(30.)).text_color(paper_hi()).line_clamp(2))
+                    .child(bold(title, px(30.)).text_color(snow_hi()).line_clamp(2))
                     .child(div().id("deal-body").flex_1().min_h_0().overflow_y_scroll().children(body))
                     .child(row().gap(px(12.)).child(div().flex_1().min_w_0().child(note(hint))).children(buttons)),
             ))

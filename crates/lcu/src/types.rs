@@ -543,7 +543,7 @@ lcu_types! {
     ValidationError { id: String }
 
     /// 图标与名称索引的一条，见 [`crate::slim`]
-    ArtEntry { key: String, name: String, image: String }
+    ArtEntry { key: String, name: String, image: String, splash: String }
 }
 
 impl ParticipantStats {

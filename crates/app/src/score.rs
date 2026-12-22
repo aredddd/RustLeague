@@ -112,20 +112,20 @@ pub fn thousands(n: i64) -> String {
 /// `compact`：窄处使用，各列收窄但仍逐列对齐。
 pub fn table(store: &Store, sides: &[Side], compact: bool) -> impl IntoElement {
     let top = sides.iter().flat_map(|s| &s.lines).map(|l| l.damage).max().unwrap_or(1).max(1);
-    col().gap(px(18.)).children(sides.iter().map(|side| {
+    col().max_w(px(1360.)).gap(px(18.)).children(sides.iter().map(|side| {
         let total = side.lines.iter().fold([0; 3], |t, l| [t[0] + l.kda[0], t[1] + l.kda[1], t[2] + l.kda[2]]);
         let gold: i64 = side.lines.iter().map(|l| l.gold).sum();
-        let tint = if side.ours { celadon() } else { cinnabar() };
+        let tint = if side.ours { ally() } else { foe() };
         col()
-            .gap(px(4.))
+            .gap(px(3.))
             .child(
                 row()
-                    .h(px(26.))
+                    .h(px(28.))
                     .gap(GAP)
-                    .child(display(if side.ours { "己方" } else { "敌方" }, px(17.)).text_color(tint))
+                    .child(bold(if side.ours { "己方" } else { "敌方" }, px(17.)).text_color(tint))
                     .child(note(if side.won { "胜" } else { "负" }))
                     .child(div().flex_1())
-                    .child(note(format!("击杀 {} · 经济 {}", total[0], thousands(gold)))),
+                    .child(note(format!("{} 击杀，{} 经济", total[0], thousands(gold)))),
             )
             .children(side.lines.iter().map(|l| line(store, l, tint, top, compact)))
     }))
@@ -139,7 +139,7 @@ fn line(store: &Store, l: &Line, tint: Rgba, top: i64, compact: bool) -> impl In
         .px(px(10.))
         .gap(pick(8., 12.))
         .rounded(RADIUS_S)
-        .bg(if l.me { ink2() } else { ink1() })
+        .bg(if l.me { alpha(tint, 0.24) } else { alpha(ink0(), 0.8) })
         .child(
             div().relative().child(champion(store, l.champion, px(34.))).child(
                 div()
@@ -159,8 +159,10 @@ fn line(store: &Store, l: &Line, tint: Rgba, top: i64, compact: bool) -> impl In
             col()
                 .flex_1()
                 .min_w(pick(60., 96.))
-                .max_w(px(240.))
-                .child(div().truncate().text_size(px(13.)).text_color(if l.me { paper() } else { fog() }).child(l.name.clone()))
+                .max_w(px(340.))
+                .child(
+                    div().truncate().text_size(px(13.)).text_color(if l.me { snow_hi() } else { snow() }).child(l.name.clone()),
+                )
                 .child(note(store.model.champion_name(l.champion).to_string()).text_color(mist()).truncate()),
         )
         .child(
@@ -168,7 +170,10 @@ fn line(store: &Store, l: &Line, tint: Rgba, top: i64, compact: bool) -> impl In
                 .flex_none()
                 .w(pick(76., 84.))
                 .items_center()
-                .child(display(format!("{} / {} / {}", l.kda[0], l.kda[1], l.kda[2]), px(16.)))
+                .child(
+                    bold(format!("{} / {} / {}", l.kda[0], l.kda[1], l.kda[2]), px(if compact { 14. } else { 16. }))
+                        .whitespace_nowrap(),
+                )
                 .child(note(kda_ratio(l.kda)).text_size(px(11.)).text_color(mist())),
         )
         .child(
@@ -182,7 +187,7 @@ fn line(store: &Store, l: &Line, tint: Rgba, top: i64, compact: bool) -> impl In
                         .h(px(4.))
                         .rounded_full()
                         .bg(ink3())
-                        .child(div().h_full().rounded_full().bg(if l.me { paper() } else { tint }).w(relative(bar))),
+                        .child(div().h_full().rounded_full().bg(tint).w(relative(bar))),
                 ),
         )
         .child(

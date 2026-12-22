@@ -4,14 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "英雄联盟国服客户端的原生替代界面"
+description = "RustLeague，英雄联盟国服客户端的原生替代界面"
 
 [lib]
 name = "app"
 path = "src/lib.rs"
 
 [[bin]]
-name = "lol-client"
+name = "RustLeague"
 path = "src/main.rs"
 
 [features]

@@ -31,13 +31,26 @@ enum Picture {
     Retry,
 }
 
+struct Thumb {
+    picture: Picture,
+    used: u64,
+    side: u32,
+}
+
 pub struct Store {
     pub model: Model,
     engine: Engine,
     start: Instant,
+    /// 选人时鼠标停在哪个英雄上，只影响背景画面
+    pub preview: Option<i64>,
+    peeking: Option<Task<()>>,
+    /// 小图每到一批或整体清空就加一，缓存着的格子靠它知道要重画
+    icons: i64,
     pictures: RefCell<HashMap<String, Picture>>,
-    /// 商城、战利品网格用的缩略图，按最近使用淘汰
-    thumbs: RefCell<HashMap<String, (Picture, u64)>>,
+    /// 网格缩略图和模式海报，解码时就缩小，按最近使用淘汰
+    thumbs: RefCell<HashMap<String, Thumb>>,
+    /// 背景正在用的两张，不能淘汰
+    pinned: RefCell<[String; 2]>,
     clock: Cell<u64>,
     /// 大图按使用先后淘汰，避免内存只涨不落
     large: VecDeque<String>,
@@ -54,6 +67,8 @@ const LARGE_PIXELS: u32 = 600 * 400;
 const LARGE_KEEP: usize = 5;
 /// 缩略图边长。真图是 380 见方，全尺寸解码一屏就要几十兆。
 const THUMB_SIDE: u32 = 240;
+/// 模式海报的边长
+const POSTER_SIDE: u32 = 860;
 const THUMB_KEEP: usize = 160;
 
 /// 取图结果：没有图时界面要画占位，正在取时只留底色，免得闪一下。
@@ -101,6 +116,10 @@ impl Store {
             model: Model::default(),
             engine,
             start: Instant::now(),
+            preview: None,
+            peeking: None,
+            icons: 0,
+            pinned: RefCell::default(),
             pictures: RefCell::default(),
             thumbs: RefCell::default(),
             clock: Cell::new(0),
@@ -135,8 +154,9 @@ impl Store {
                 EngineEvent::Asset { path, result } => self.decode(path, result, cx),
                 event => {
                     if matches!(event, EngineEvent::Connected { .. }) {
+                        self.icons += 1;
                         self.pictures.borrow_mut().retain(|_, p| !matches!(p, Picture::Retry));
-                        self.thumbs.borrow_mut().retain(|_, p| !matches!(p.0, Picture::Retry));
+                        self.thumbs.borrow_mut().retain(|_, p| !matches!(p.picture, Picture::Retry));
                     }
                     let (phase, ux, yielded) = (self.model.phase, self.model.ux.mode, self.model.ux.yielded);
                     let effects = self.model.on_event(event, self.now(), Self::epoch_ms());
@@ -166,6 +186,9 @@ impl Store {
                     }
                     if self.model.ux.mode != ux {
                         diag::line(format_args!("界面归属 {ux:?} -> {:?}", self.model.ux.mode));
+                    }
+                    if self.model.board.is_none() {
+                        self.preview = None;
                     }
                     self.run(effects, cx);
                 }
@@ -282,17 +305,39 @@ impl Store {
 
     /// 网格里的小图，解码时就缩小。
     pub fn thumb(&self, path: &str) -> Look {
+        self.small(path, THUMB_SIDE)
+    }
+
+    /// 模式海报：依次尝试几张图。
+    pub fn poster(&self, paths: &[String]) -> Look {
+        for path in paths {
+            let look = self.small(path, POSTER_SIDE);
+            if !matches!(look, Look::Missing) {
+                return look;
+            }
+        }
+        Look::Missing
+    }
+
+    /// 背景换画时调用：这张和上一张都还要画。
+    pub fn pin(&self, path: String) {
+        let mut pinned = self.pinned.borrow_mut();
+        pinned.swap(0, 1);
+        pinned[0] = path;
+    }
+
+    fn small(&self, path: &str, side: u32) -> Look {
         if path.is_empty() {
             return Look::Missing;
         }
         let tick = self.clock.get() + 1;
         self.clock.set(tick);
         let mut thumbs = self.thumbs.borrow_mut();
-        if let Some((picture, used)) = thumbs.get_mut(path) {
-            *used = tick;
-            return Look::from(&*picture);
+        if let Some(thumb) = thumbs.get_mut(path) {
+            thumb.used = tick;
+            return Look::from(&thumb.picture);
         }
-        thumbs.insert(path.into(), (Picture::Loading, tick));
+        thumbs.insert(path.into(), Thumb { picture: Picture::Loading, used: tick, side });
         self.engine.send(Command::Asset { path: path.into() });
         Look::Loading
     }
@@ -306,22 +351,23 @@ impl Store {
 
     pub fn pictures_pending(&self) -> usize {
         self.pictures.borrow().values().filter(|p| matches!(p, Picture::Loading)).count()
-            + self.thumbs.borrow().values().filter(|p| matches!(p.0, Picture::Loading)).count()
+            + self.thumbs.borrow().values().filter(|p| matches!(p.picture, Picture::Loading)).count()
     }
 
     fn decode(&mut self, path: String, result: Result<impl AsRef<[u8]> + Send + 'static, HttpError>, cx: &mut Context<Self>) {
         // 同一张图可能大小两种都在等，先回来的这份两边一起用
         let full = matches!(self.pictures.borrow().get(&path), Some(Picture::Loading));
-        let thumb = matches!(self.thumbs.borrow().get(&path), Some((Picture::Loading, _)));
+        let thumb = self.thumbs.borrow().get(&path).filter(|t| matches!(t.picture, Picture::Loading)).map(|t| t.side);
         let bytes = match result {
             Ok(bytes) => bytes,
             Err(e) => {
+                self.icons += 1;
                 let state = || if matches!(e, HttpError::Status { .. }) { Picture::Missing } else { Picture::Retry };
                 if full {
                     self.pictures.borrow_mut().insert(path.clone(), state());
                 }
-                if let Some(slot) = self.thumbs.borrow_mut().get_mut(&path).filter(|_| thumb) {
-                    slot.0 = state();
+                if let Some(slot) = self.thumbs.borrow_mut().get_mut(&path).filter(|_| thumb.is_some()) {
+                    slot.picture = state();
                 }
                 self.repaint_soon(cx);
                 return;
@@ -336,9 +382,8 @@ impl Store {
                     pixels.pixels_mut().for_each(|p| p.0.swap(0, 2));
                     (pixels.width() * pixels.height(), Arc::new(RenderImage::new(smallvec![Frame::new(pixels)])))
                 };
-                let small = thumb.then(|| {
-                    let big = decoded.width().max(decoded.height()) > THUMB_SIDE;
-                    let side = THUMB_SIDE;
+                let small = thumb.map(|side| {
+                    let big = decoded.width().max(decoded.height()) > side;
                     ready(if big { decoded.resize(side, side, image::imageops::FilterType::Triangle) } else { decoded.clone() }).1
                 });
                 Some((full.then(|| ready(decoded)), small))
@@ -348,7 +393,7 @@ impl Store {
             let done = work.await;
             let _ = this.update(cx, |this, cx| {
                 let (big, small) = done.unwrap_or_default();
-                if thumb {
+                if thumb.is_some() {
                     this.keep_thumb(&path, small, cx);
                 }
                 if full {
@@ -383,14 +428,20 @@ impl Store {
             Some((pixels, image)) => {
                 if pixels >= LARGE_PIXELS {
                     self.large.push_back(path.clone());
+                } else {
+                    self.icons += 1;
                 }
                 Picture::Ready(image)
             }
-            None => Picture::Missing,
+            None => {
+                self.icons += 1;
+                Picture::Missing
+            }
         };
         self.pictures.borrow_mut().insert(path, state);
         while self.large.len() > LARGE_KEEP {
-            if let Some(old) = self.large.pop_front()
+            let Some(at) = self.large.iter().position(|p| !self.pinned.borrow().contains(p)) else { break };
+            if let Some(old) = self.large.remove(at)
                 && let Some(Picture::Ready(image)) = self.pictures.borrow_mut().remove(&old)
             {
                 drop_image(image, cx);
@@ -403,26 +454,43 @@ impl Store {
         self.repaint_soon(cx);
         let mut thumbs = self.thumbs.borrow_mut();
         if let Some(slot) = thumbs.get_mut(path) {
-            slot.0 = image.map_or(Picture::Missing, Picture::Ready);
+            slot.picture = image.map_or(Picture::Missing, Picture::Ready);
         }
-        let ready = thumbs.values().filter(|t| matches!(t.0, Picture::Ready(_))).count();
+        let ready = thumbs.values().filter(|t| matches!(t.picture, Picture::Ready(_))).count();
         if ready > THUMB_KEEP {
             // 一次多清一些，免得每来一张就排一次序
             let mut old: Vec<(u64, String)> =
-                thumbs.iter().filter(|(_, t)| matches!(t.0, Picture::Ready(_))).map(|(k, t)| (t.1, k.clone())).collect();
+                thumbs.iter().filter(|(_, t)| matches!(t.picture, Picture::Ready(_))).map(|(k, t)| (t.used, k.clone())).collect();
             old.sort_unstable();
             for (_, key) in old.into_iter().take(THUMB_KEEP / 4) {
-                if let Some((Picture::Ready(image), _)) = thumbs.remove(&key) {
+                if let Some(Thumb { picture: Picture::Ready(image), .. }) = thumbs.remove(&key) {
                     drop_image(image, cx);
                 }
             }
         }
     }
 
+    pub fn icons_epoch(&self) -> i64 {
+        self.icons
+    }
+
+    /// 鼠标在某个英雄上停住，背景换成它；移开恢复。停够一小会儿才换，扫过一排时不跟着闪。
+    pub fn peek(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
+        self.peeking = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(140)).await;
+            let _ = this.update(cx, |s, cx| {
+                if s.preview != id {
+                    s.preview = id;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     /// 离开网格页时调用。
     pub fn release_thumbs(&mut self, cx: &mut Context<Self>) {
-        for (picture, _) in std::mem::take(&mut *self.thumbs.borrow_mut()).into_values() {
-            if let Picture::Ready(image) = picture {
+        for thumb in std::mem::take(&mut *self.thumbs.borrow_mut()).into_values() {
+            if let Picture::Ready(image) = thumb.picture {
                 drop_image(image, cx);
             }
         }
@@ -430,6 +498,7 @@ impl Store {
 
     /// 进游戏前调用：把所有图片还给系统。
     pub fn release_pictures(&mut self, cx: &mut Context<Self>) {
+        self.icons += 1;
         self.large.clear();
         self.release_thumbs(cx);
         let all = std::mem::take(&mut *self.pictures.borrow_mut());

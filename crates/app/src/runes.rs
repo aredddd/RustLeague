@@ -88,7 +88,7 @@ impl RuneEditor {
                 .when(on, |d| d.bg(ink3()))
                 .when(!on, |d| d.opacity(0.55).hover(|s| s.opacity(1.)))
                 .child(div().size(px(20.)).children(store.picture(&s.icon_path).map(|i| gpui::img(i).size_full())))
-                .when(on, |d| d.child(display(s.name.clone(), px(16.))))
+                .when(on, |d| d.child(bold(s.name.clone(), px(16.))))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.edit(cx, |d, styles| if secondary { d.set_sub(styles, id) } else { d.set_primary(styles, id) })
                 }))
@@ -119,7 +119,7 @@ impl RuneEditor {
                         .p(px(3.))
                         .rounded_full()
                         .border_2()
-                        .border_color(alpha(paper(), if on { 1. } else { 0. }))
+                        .border_color(alpha(gold(), if on { 1. } else { 0. }))
                         .when(!on, |d| d.opacity(0.38).hover(|s| s.opacity(0.85)))
                         .child(perk(store, id, px(size)).rounded_full()),
                 )
@@ -170,10 +170,10 @@ impl Render for RuneEditor {
 
         let head = row()
             .gap(GAP)
-            .child(display(if page_id > 0 { "编辑符文页" } else { "新建符文页" }, size::TITLE))
+            .child(bold(if page_id > 0 { "编辑符文页" } else { "新建符文页" }, size::TITLE))
             .child(row().w(px(260.)).h(px(34.)).px(px(12.)).rounded(RADIUS_S).bg(ink2()).child(self.name.clone()))
             .child(div().flex_1())
-            .when(left > 0, |r| r.child(note(format!("还差 {left} 个没选")).text_color(ochre())))
+            .when(left > 0, |r| r.child(note(format!("还差 {left} 个没选")).text_color(warn())))
             .when(deletable, |r| {
                 r.child(button(
                     "delete",
@@ -189,7 +189,7 @@ impl Render for RuneEditor {
             .child(button(
                 "save",
                 if self.saving { "正在保存…" } else { "保存并使用" },
-                Tone::Paper,
+                Tone::Gold,
                 (complete && !self.saving).then(|| Box::new(cx.listener(|this, _, _, cx| this.save(cx))) as Click),
             ));
 
@@ -213,26 +213,36 @@ impl Render for RuneEditor {
                 self.perks("shard", i, r, 24., move |p| p == chosen, cx)
             }));
 
-        div().absolute().inset_0().flex().items_center().justify_center().bg(alpha(ink0(), 0.78)).occlude().child(enter(
-            "rune-editor",
-            col()
-                .w(px(980.))
-                .p(px(28.))
-                .gap(px(22.))
-                .rounded(px(12.))
-                .bg(ink1())
-                .border_1()
-                .border_color(ink3())
-                .child(head)
-                .child(div().flex().gap(px(48.)).child(main_col).child(second_col))
-                .child(row().h(px(48.)).gap(px(14.)).items_start().children(hint.map(|(name, text)| {
-                    row()
-                        .items_start()
-                        .gap(px(14.))
-                        .child(display(name, px(17.)).flex_none())
-                        .child(div().flex_1().text_size(px(13.)).line_height(px(20.)).text_color(fog()).child(text))
-                }))),
-        ))
+        // 让出倒计时那一行，改符文时也要看得见还剩几秒
+        div()
+            .absolute()
+            .inset_0()
+            .pt(crate::champ::HEAD)
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(alpha(ink0(), 0.78))
+            .occlude()
+            .child(enter(
+                "rune-editor",
+                col()
+                    .w(px(980.))
+                    .p(px(28.))
+                    .gap(px(22.))
+                    .rounded(RADIUS)
+                    .bg(ink1())
+                    .border_t_2()
+                    .border_color(gold())
+                    .child(head)
+                    .child(div().flex().gap(px(48.)).child(main_col).child(second_col))
+                    .child(row().h(px(48.)).gap(px(14.)).items_start().children(hint.map(|(name, text)| {
+                        row()
+                            .items_start()
+                            .gap(px(14.))
+                            .child(bold(name, px(17.)).flex_none())
+                            .child(div().flex_1().text_size(px(13.)).line_height(px(20.)).text_color(fog()).child(text))
+                    }))),
+            ))
     }
 }
 

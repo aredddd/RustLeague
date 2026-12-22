@@ -84,13 +84,13 @@ impl MissionsView {
             .p(px(5.))
             .rounded(RADIUS_S)
             .border_1()
-            .border_color(if on { paper() } else { ink3() })
+            .border_color(if on { gold() } else { ink3() })
             .when(on, |d| d.bg(ink2()))
             .cursor_pointer()
             .hover(|s| s.bg(ink2()))
             .child(pic(self.store.read(cx).thumb(image), &name, px(40.), px(4.)))
-            .child(div().text_color(if on { paper_hi() } else { fog() }).child(name))
-            .when(amount > 1, |d| d.child(display(grouped(amount), px(16.))))
+            .child(div().text_color(if on { snow_hi() } else { fog() }).child(name))
+            .when(amount > 1, |d| d.child(bold(grouped(amount), px(16.))))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(&owner_id, &pick_id, max, cx)))
     }
 
@@ -112,12 +112,12 @@ impl MissionsView {
             .flex_col()
             .gap(px(12.))
             .border_l_2()
-            .border_color(ochre())
+            .border_color(warn())
             .child(
                 row()
                     .gap(px(12.))
-                    .child(div().flex_1().min_w_0().truncate().child(display(title, px(19.))))
-                    .child(note(if ready { String::new() } else { format!("先选 {max} 份") }).text_color(ochre()))
+                    .child(div().flex_1().min_w_0().truncate().child(bold(title, px(19.))))
+                    .child(note(if ready { String::new() } else { format!("先选 {max} 份") }).text_color(warn()))
                     .child(button(
                         SharedString::from(format!("claim-{owner}")),
                         "领取…",
@@ -159,7 +159,7 @@ impl MissionsView {
         self.claim(&g.info.id, title, max, choices.collect(), move |picks| DealKind::Grant { id: id.clone(), picks })
     }
 
-    fn mission(&self, m: &Mission, cx: &Context<Self>) -> Div {
+    fn mission(&self, m: &Mission, narrow: bool, cx: &Context<Self>) -> Div {
         let store = self.store.read(cx);
         let done = m.status == "COMPLETED";
         let progress = m.objectives.first().map(|o| &o.progress);
@@ -168,12 +168,17 @@ impl MissionsView {
         let reward = m.rewards.first().map(|r| {
             let name = clean(&r.description);
             let image = if r.icon_url.is_empty() { &r.small_icon_url } else { &r.icon_url };
-            row().w(px(168.)).flex_none().gap(px(9.)).child(pic(store.thumb(image), &name, px(34.), px(4.))).child(
-                col()
-                    .min_w_0()
-                    .child(div().truncate().text_size(px(13.)).text_color(fog()).child(name))
-                    .child(display(format!("×{}", grouped(r.quantity.max(1))), px(14.))),
-            )
+            row()
+                .w(px(if narrow { 122. } else { 168. }))
+                .flex_none()
+                .gap(px(9.))
+                .child(pic(store.thumb(image), &name, px(34.), px(4.)))
+                .child(
+                    col()
+                        .min_w_0()
+                        .child(div().truncate().text_size(px(13.)).text_color(fog()).child(name))
+                        .child(bold(format!("×{}", grouped(r.quantity.max(1))), px(14.))),
+                )
         });
         row()
             .gap(px(18.))
@@ -181,27 +186,27 @@ impl MissionsView {
             .h(px(72.))
             .flex_none()
             .rounded(RADIUS_S)
-            .bg(ink1())
+            .bg(alpha(ink1(), 0.85))
             .when(done, |d| d.opacity(0.55))
             .child(
                 col()
                     .flex_1()
                     .min_w_0()
                     .gap(px(3.))
-                    .child(display(clean(&m.title), px(17.)).truncate())
+                    .child(bold(clean(&m.title), px(17.)).truncate())
                     .child(note(text).truncate()),
             )
-            .child(col().w(px(120.)).flex_none().gap(px(6.)).map(|d| {
+            .child(col().w(px(if narrow { 134. } else { 156. })).flex_none().gap(px(6.)).map(|d| {
                 if done {
-                    d.child(note("已完成").text_color(celadon()))
+                    d.child(note("已完成").text_color(ally()))
                 } else {
                     d.child(
                         row()
                             .justify_between()
-                            .child(display(format!("{} / {}", grouped(at), grouped(total)), px(15.)))
+                            .child(bold(format!("{} / {}", grouped(at), grouped(total)), px(15.)))
                             .child(note(left(m.end_time as f64)).text_color(mist())),
                     )
-                    .child(meter(at as f32 / total.max(1) as f32, paper()))
+                    .child(meter(at as f32 / total.max(1) as f32, ally()))
                 }
             }))
             .children(reward)
@@ -211,7 +216,7 @@ impl MissionsView {
         let name = clean(&r.reward_name);
         let (label, tint) = match r.state.as_str() {
             "Selected" => ("已领", mist()),
-            "Unselected" => ("可领", ochre()),
+            "Unselected" => ("可领", warn()),
             "Locked" => ("需通行证", mist()),
             _ => ("", mist()),
         };
@@ -222,7 +227,7 @@ impl MissionsView {
             .child(
                 col()
                     .min_w_0()
-                    .child(div().truncate().text_size(px(13.)).text_color(if faded { mist() } else { paper() }).child(name))
+                    .child(div().truncate().text_size(px(13.)).text_color(if faded { mist() } else { snow() }).child(name))
                     .child(note(label).text_size(px(11.)).text_color(tint)),
             )
     }
@@ -238,7 +243,7 @@ impl MissionsView {
             .min_h(px(52.))
             .py(px(6.))
             .gap(px(12.))
-            .child(display(item.threshold.clone(), px(18.)).w(px(30.)).text_color(if level <= now { paper() } else { mist() }))
+            .child(bold(item.threshold.clone(), px(18.)).w(px(30.)).text_color(if level <= now { snow() } else { mist() }))
             .child(cell(free))
             .child(cell(paid))
     }
@@ -306,9 +311,9 @@ impl MissionsView {
                                 .flex_1()
                                 .min_w_0()
                                 .gap(px(3.))
-                                .child(display(clean(&info.event_name), px(24.)).text_color(paper_hi()))
+                                .child(bold(clean(&info.event_name), px(24.)).text_color(snow_hi()))
                                 .child(note(format!(
-                                    "{} · {}",
+                                    "{}，{}",
                                     ends.map(left).unwrap_or_default(),
                                     if info.is_pass_purchased { "已有通行证" } else { "没有通行证" }
                                 ))),
@@ -316,17 +321,15 @@ impl MissionsView {
                         .child(button(
                             "claim-all",
                             if ready > 0 { format!("全部领取 {ready}…") } else { "没有可领的".into() },
-                            if ready > 0 { Tone::Paper } else { Tone::Quiet },
+                            if ready > 0 { Tone::Gold } else { Tone::Quiet },
                             claim,
                         )),
                 )
                 .child(
                     row()
                         .gap(px(12.))
-                        .child(display(format!("{} 级", xp.current_level), px(18.)))
-                        .child(
-                            div().flex_1().child(meter(xp.current_level_xp as f32 / xp.total_level_xp.max(1) as f32, celadon())),
-                        )
+                        .child(bold(format!("{} 级", xp.current_level), px(18.)))
+                        .child(div().flex_1().child(meter(xp.current_level_xp as f32 / xp.total_level_xp.max(1) as f32, ally())))
                         .child(note(format!("{} / {}", grouped(xp.current_level_xp), grouped(xp.total_level_xp)))),
                 ),
         )
@@ -364,7 +367,8 @@ fn left(end_ms: f64) -> String {
 }
 
 impl Render for MissionsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let narrow = window.viewport_size().width < px(1400.);
         let goods = &self.store.read(cx).model.goods;
         let body = match goods.load(Section::Missions) {
             Load::Idle | Load::Loading => note("正在读取任务…").into_any_element(),
@@ -380,17 +384,17 @@ impl Render for MissionsView {
                 // 快到期、快完成的在前
                 open.sort_by_key(|m| (m.end_time / 86_400_000, m.sequence));
                 let done: Vec<&Mission> = goods.missions.iter().filter(|m| m.status == "COMPLETED").take(10).collect();
-                let head = |text: String| display(text, px(20.)).text_color(fog()).pt(px(10.));
+                let head = |text: String| bold(text, px(20.)).text_color(fog()).pt(px(10.));
                 col()
                     .gap(px(8.))
                     .when(!claims.is_empty(), |d| {
-                        d.child(head(format!("待领取 {}", claims.len())).pt_0().text_color(ochre())).children(claims)
+                        d.child(head(format!("待领取 {}", claims.len())).pt_0().text_color(warn())).children(claims)
                     })
                     .child(head(format!("进行中 {}", open.len())))
-                    .children(open.iter().map(|m| self.mission(m, cx)))
+                    .children(open.iter().map(|m| self.mission(m, narrow, cx)))
                     .when(open.is_empty(), |d| d.child(note("没有进行中的任务")))
                     .when(!done.is_empty(), |d| {
-                        d.child(head("最近完成".into())).children(done.iter().map(|m| self.mission(m, cx)))
+                        d.child(head("最近完成".into())).children(done.iter().map(|m| self.mission(m, narrow, cx)))
                     })
                     .into_any_element()
             }
@@ -398,9 +402,11 @@ impl Render for MissionsView {
         div()
             .flex()
             .size_full()
-            .p(px(28.))
+            .px(EDGE)
+            .pt(px(24.))
+            .pb(px(20.))
             .gap(PAD)
             .child(div().id("missions").flex_1().min_w_0().h_full().overflow_y_scroll().child(body))
-            .child(self.pass(cx))
+            .child(self.pass(cx).w(px(if narrow { 372. } else { 420. })))
     }
 }

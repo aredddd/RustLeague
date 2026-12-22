@@ -56,10 +56,11 @@ impl History {
                 .rounded(RADIUS_S)
                 .cursor_pointer()
                 .overflow_hidden()
-                .when(on, |d| d.bg(ink2()))
-                .when(!on, |d| d.hover(|s| s.bg(ink1())))
-                .child(div().w(px(3.)).h(px(40.)).rounded_full().bg(tint))
-                .child(champion(store, me.champion_id, px(42.)))
+                .relative()
+                .bg(if on { ink2().into() } else { alpha(ink1(), 0.8) })
+                .when(!on, |d| d.hover(|s| s.bg(ink2())))
+                .child(div().w(px(4.)).h_full().bg(tint))
+                .child(champion(store, me.champion_id, px(46.)))
                 .child(
                     col()
                         .flex_1()
@@ -67,12 +68,12 @@ impl History {
                         .child(
                             row()
                                 .gap(px(8.))
-                                .child(display(label, px(17.)).text_color(tint))
+                                .child(bold(label, px(17.)).text_color(tint))
                                 .child(note(text::queue(game.queue_id))),
                         )
                         .child(
                             note(format!(
-                                "{} · {}",
+                                "{}，{}",
                                 text::ago(game.game_creation, Store::epoch_ms() as i64),
                                 text::clock(game.game_duration as u64)
                             ))
@@ -83,7 +84,7 @@ impl History {
                     col()
                         .items_end()
                         .gap(px(2.))
-                        .child(display(format!("{} / {} / {}", s.kills, s.deaths, s.assists), px(17.)))
+                        .child(bold(format!("{} / {} / {}", s.kills, s.deaths, s.assists), px(17.)))
                         .child(note(format!("KDA {}", score::kda_ratio([s.kills, s.deaths, s.assists]))).text_color(mist())),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| this.select(id, cx))),
@@ -96,8 +97,8 @@ fn verdict(game: &Game) -> Option<(&'static str, gpui::Rgba)> {
     let s = &game.participants.first()?.stats;
     Some(match () {
         _ if s.game_ended_in_early_surrender => ("重开", mist()),
-        _ if s.win => ("胜利", celadon()),
-        _ => ("失败", cinnabar()),
+        _ if s.win => ("胜利", ally()),
+        _ => ("失败", foe()),
     })
 }
 
@@ -118,7 +119,7 @@ impl Render for History {
                 Some(r) => {
                     let games = (r.wins + r.losses).max(1);
                     let record = if r.wins + r.losses > 0 {
-                        format!(" · {} 胜 {} 负 · 胜率 {}%", r.wins, r.losses, r.wins * 100 / games)
+                        format!("，{} 胜 {} 负，胜率 {}%", r.wins, r.losses, r.wins * 100 / games)
                     } else {
                         String::new()
                     };
@@ -128,15 +129,15 @@ impl Render for History {
             };
             row()
                 .gap(px(12.))
-                .child(emblem(store, r.map_or("", |r| &r.tier), px(64.)))
-                .child(col().gap(px(3.)).child(note(label)).child(display(rank, px(28.))).child(note(detail)))
+                .child(crest(store, r.map_or("", |r| &r.tier), px(84.)))
+                .child(col().gap(px(3.)).child(note(label)).child(bold(rank, px(28.))).child(note(detail)))
         });
         let recent = (!counted.is_empty()).then(|| {
             col()
                 .gap(px(3.))
                 .items_end()
                 .child(note(format!("最近 {} 局", counted.len())))
-                .child(display(format!("{wins} 胜 {} 负", counted.len() - wins), px(28.)))
+                .child(bold(format!("{wins} 胜 {} 负", counted.len() - wins), px(28.)))
                 .child(note(format!("KDA {}", score::kda_ratio(sum))))
         });
         let detail = self.selected.and_then(|id| model.games.get(&id));
@@ -151,7 +152,7 @@ impl Render for History {
         let list = match (&model.history, &model.history_error) {
             (_, Some(e)) => col()
                 .gap(px(10.))
-                .child(div().text_color(cinnabar_hi()).child("战绩读取失败"))
+                .child(div().text_color(foe_hi()).child("战绩读取失败"))
                 .child(note(e.clone()))
                 .child(row().child(button(
                     "retry",
@@ -161,14 +162,18 @@ impl Render for History {
                 )))
                 .into_any_element(),
             (None, _) => note("正在读取战绩…").into_any_element(),
-            (Some(h), _) if h.is_empty() => note("还没有对局记录").into_any_element(),
+            (Some(h), _) if h.is_empty() => {
+                col().gap(px(4.)).child(bold("还没有对局记录", px(18.))).child(note("打完一局后会出现在这里")).into_any_element()
+            }
             (Some(h), _) => col().gap(px(4.)).children(h.iter().filter_map(|g| self.entry(g, cx))).into_any_element(),
         };
         col()
             .size_full()
-            .p(px(28.))
-            .gap(px(22.))
-            .child(row().items_start().gap(px(48.)).children(ranks).child(div().flex_1()).children(recent))
+            .px(EDGE)
+            .pt(px(20.))
+            .pb(px(20.))
+            .gap(px(18.))
+            .child(row().flex_none().gap(px(44.)).children(ranks).child(div().flex_1()).children(recent))
             .child(
                 div()
                     .flex()

@@ -9,7 +9,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use app::{frames, root::Root, store::Store};
+use app::{
+    frames,
+    root::{Root, Tab},
+    store::Store,
+};
 use gpui::{AppContext, HeadlessAppContext, px, size};
 use lcu::{Engine, discover::DirSource, engine::EngineConfig};
 use mock_lcu::{Mock, Script};
@@ -34,15 +38,46 @@ fn main() -> anyhow::Result<()> {
     });
     let store = cx.update(|cx| cx.new(|cx| Store::new(engine, events, cx)));
     let s = store.clone();
-    let _window = cx.open_window(size(px(1440.), px(900.)), move |_, cx| cx.new(|cx| Root::new(s, cx)))?;
+    let window = cx.open_window(size(px(1440.), px(900.)), move |_, cx| cx.new(|cx| Root::new(s, cx)))?;
     frames::collect();
     run(&mut cx, 3.0);
     println!("图片：{}", if real_art { "真图" } else { "自绘占位图（同尺寸）" });
     println!("{:<18}{:>6}{:>9}{:>9}{:>9}{:>9}{:>12}", "场景", "绘制", "中位", "95分位", "最慢", ">16.7ms", "主线程占用");
     report("大厅静止", &run(&mut cx, 2.0));
+    // 来回切页，每半秒一次
+    let tabs = [Tab::Loot, Tab::History, Tab::Missions, Tab::Lobby];
+    let mut flips = Run { seconds: 4., frames: vec![], busy: 0., worst: Default::default() };
+    for i in 0..8 {
+        cx.update(|cx| window.update(cx, |r, _, cx| r.show(tabs[i % 4], cx)))?;
+        let part = run(&mut cx, 0.5);
+        flips.busy += part.busy;
+        flips.frames.extend(part.frames);
+        if part.worst.0 > flips.worst.0 {
+            flips.worst = part.worst;
+        }
+    }
+    report("连续切页", &flips);
     mock.jump("planning", false);
     report("进选人头 3 秒", &run(&mut cx, 3.0));
     report("选人中（稳定后）", &run(&mut cx, 6.0));
+    // 鼠标扫过格子，每 0.4 秒换一张全屏原画
+    let mut sweep = Run { seconds: 4., frames: vec![], busy: 0., worst: Default::default() };
+    for i in 0..10usize {
+        cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                s.preview = Some([103, 64, 157, 222, 412, 86, 99, 11, 25, 53][i]);
+                cx.notify();
+            })
+        });
+        let part = run(&mut cx, 0.4);
+        sweep.busy += part.busy;
+        sweep.frames.extend(part.frames);
+        if part.worst.0 > sweep.worst.0 {
+            sweep.worst = part.worst;
+        }
+    }
+    report("连续悬停换原画", &sweep);
+    cx.update(|cx| store.update(cx, |s, _| s.preview = None));
     mock.jump("final", false);
     report("锁定后换皮肤界面", &run(&mut cx, 5.0));
     cx.update(|cx| store.read(cx).shutdown());

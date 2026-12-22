@@ -13,7 +13,7 @@ fn main() {
             app::watchdog::FLAG => return app::watchdog::run(),
             "--mock" => mock = Some(args.next().map_or("mock-run".into(), PathBuf::from)),
             _ => {
-                println!("用法：lol-client [--mock <模拟后台的目录>]");
+                println!("用法：RustLeague [--mock <模拟后台的目录>]");
                 return;
             }
         }

@@ -22,6 +22,8 @@ use crate::{
 pub mod uri {
     pub const PHASE: &str = "/lol-gameflow/v1/gameflow-phase";
     pub const ME: &str = "/lol-summoner/v1/current-summoner";
+    /// 玩家自己选的个人主页背景皮肤，大厅拿它当画面
+    pub const PROFILE: &str = "/lol-summoner/v1/current-summoner/summoner-profile";
     pub const LOBBY: &str = "/lol-lobby/v2/lobby";
     pub const INVITES: &str = "/lol-lobby/v2/received-invitations";
     pub const SEARCH: &str = "/lol-matchmaking/v1/search";
@@ -252,6 +254,8 @@ pub struct Model {
     /// 这次选人已经到了末尾。会话会先于阶段消失，不能只看会话
     late: bool,
     pub me: Option<Summoner>,
+    /// 个人主页背景皮肤编号，没设置过或读不到时为 0
+    pub backdrop: i64,
     pub lobby: Option<Lobby>,
     pub invites: Vec<ReceivedInvitation>,
     pub search: Option<Search>,
@@ -354,6 +358,7 @@ impl Model {
                 for u in [
                     uri::PHASE,
                     uri::ME,
+                    uri::PROFILE,
                     uri::LOBBY,
                     uri::INVITES,
                     uri::SEARCH,
@@ -479,6 +484,13 @@ impl Model {
                     self.guard_ux(now, fx);
                 }
             }
+            uri::PROFILE => {
+                self.backdrop = data.and_then(|d| d["backgroundSkinId"].as_i64()).unwrap_or(0);
+                // 没设过背景，就用最近一局的英雄
+                if self.backdrop == 0 {
+                    self.fetch(uri::HISTORY, fx);
+                }
+            }
             uri::LOBBY => {
                 self.lobby = self.take(data, now);
                 let ids = self
@@ -542,6 +554,10 @@ impl Model {
                     games.sort_by_key(|g| std::cmp::Reverse(g.game_creation));
                     games
                 });
+                if self.backdrop == 0 {
+                    let last = self.history.iter().flatten().find_map(|g| g.participants.first());
+                    self.backdrop = last.map_or(0, |p| p.champion_id * 1000);
+                }
             }
             uri::QUEUES => {
                 self.queues = parse_list(data.unwrap_or_default());
@@ -792,6 +808,7 @@ impl Model {
         self.phase = Phase::None;
         self.phase_known = false;
         self.me = None;
+        self.backdrop = 0;
         self.lobby = None;
         self.search = None;
         self.ready = None;
@@ -1124,7 +1141,7 @@ impl Model {
         }
         if s.actions.iter().flatten().filter(mine).any(|a| a.is_in_progress && !a.completed && !KNOWN.contains(&a.kind.as_str()))
         {
-            return Some("这个模式要你做的选择，轻端还不认识");
+            return Some("这个模式要你做的选择，RustLeague 还不认识");
         }
         if now < self.select_at + PATIENCE {
             return None;
@@ -1135,7 +1152,7 @@ impl Model {
         match board.form {
             Form::Cards if picking && self.cards.is_empty() => Some("没有读到这一局发给你的英雄卡片"),
             Form::Grid if picking && self.pickable.is_empty() => Some("没有读到你能选的英雄"),
-            Form::Grid if no_pick && empty && board.stage != Stage::Planning => Some("这个模式的选人方式，轻端还不认识"),
+            Form::Grid if no_pick && empty && board.stage != Stage::Planning => Some("这个模式的选人方式，RustLeague 还不认识"),
             Form::Bench if empty => Some("还没有读到你的英雄"),
             _ => None,
         }

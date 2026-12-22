@@ -13,10 +13,43 @@ use gpui::{AppContext, HeadlessAppContext, px, size};
 use lcu::{Engine, discover::DirSource, engine::EngineConfig};
 use mock_lcu::{Mock, Script};
 
-const SCENES: [&str; 30] = [
-    "connect", "modes", "lobby", "queue", "penalty", "history", "ready", "planning", "ban", "pick", "hover", "wait", "final",
-    "runes", "eog", "error", "loot", "reroll", "confirm", "opened", "missions", "shop", "buy", "changed", "cards", "card",
-    "bench", "nocards", "odd", "coexist",
+const SCENES: [&str; 36] = [
+    "connect",
+    "modes",
+    "lobby",
+    "queue",
+    "penalty",
+    "history",
+    "ready",
+    "planning",
+    "ban",
+    "pick",
+    "hover",
+    "wait",
+    "final",
+    "runes",
+    "eog",
+    "error",
+    "loot",
+    "reroll",
+    "confirm",
+    "opened",
+    "missions",
+    "shop",
+    "buy",
+    "changed",
+    "cards",
+    "card",
+    "bench",
+    "nocards",
+    "odd",
+    "coexist",
+    "crowd",
+    "fresh",
+    "fresh-history",
+    "noart",
+    "failed",
+    "loading",
 ];
 
 fn main() -> anyhow::Result<()> {
@@ -36,7 +69,16 @@ fn main() -> anyhow::Result<()> {
 
 fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) -> anyhow::Result<()> {
     let dir = std::env::temp_dir().join(format!("lol-shots-{}-{scene}", std::process::id()));
-    let mock = runtime.block_on(Mock::start(&dir, Script::default()))?;
+    let broken = match scene {
+        // 段位、模式和原画一张都取不到时的样子
+        "noart" => "LeagueClient",
+        "failed" => "catalog",
+        _ => "",
+    };
+    let mock = runtime.block_on(Mock::start(&dir, Script { broken, ..Script::default() }))?;
+    if scene.starts_with("fresh") {
+        mock.tweak("fresh");
+    }
     let platform = gpui_platform::current_platform(true);
     let mut cx =
         HeadlessAppContext::with_platform(platform.text_system(), Arc::new(()), gpui_platform::current_headless_renderer);
@@ -79,12 +121,18 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
             | "shop"
             | "buy"
             | "changed"
+            | "crowd"
+            | "fresh"
+            | "fresh-history"
+            | "noart"
+            | "failed"
+            | "loading"
     ) {
         mock.jump(base, true);
         settle(&mut cx, &store, |s| s.model.phase != flow::Phase::None && s.model.lobby.is_some());
     }
     match scene {
-        "history" => cx.update(|cx| {
+        "history" | "fresh-history" => cx.update(|cx| {
             let root = window.entity(cx)?;
             root.update(cx, |r, cx| r.show(app::root::Tab::History, cx));
             anyhow::Ok(())
@@ -101,6 +149,22 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
                 anyhow::Ok(())
             })?;
         }
+        "crowd" => {
+            cx.update(|cx| store.update(cx, |s, cx| s.act(Intent::CreateQueue(440), cx)));
+            settle(&mut cx, &store, |s| s.model.lobby.is_some());
+            mock.tweak("crowd");
+            settle(&mut cx, &store, |s| s.model.lobby.as_ref().is_some_and(|l| l.members.len() == 5));
+        }
+        "failed" | "loading" => {
+            cx.update(|cx| {
+                let root = window.entity(cx)?;
+                root.update(cx, |r, cx| r.show(app::root::Tab::Shop, cx));
+                anyhow::Ok(())
+            })?;
+            if scene == "failed" {
+                settle(&mut cx, &store, |s| matches!(s.model.goods.load(Section::Store), flow::goods::Load::Failed(_)));
+            }
+        }
         "error" => {
             mock.fault("actions", mock_lcu::FaultKind::Reject);
             cx.update(|cx| store.update(cx, |s, cx| s.act(Intent::Hover(266), cx)));
@@ -116,7 +180,7 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
             })
         }
         "nocards" | "odd" => std::thread::sleep(Duration::from_millis(4_200)),
-        // 官方界面收起后又弹出来，轻端不再动它
+        // 官方界面收起后又弹出来，这里不再动它
         "coexist" => {
             settle(&mut cx, &store, |s| s.model.ux.yielded || !s.model.ux_running);
             mock.rebound();
@@ -204,6 +268,11 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
             }
         }
         _ => {}
+    }
+    if scene == "loading" {
+        cx.capture_screenshot(window.into())?.save(out.join("loading.png"))?;
+        cx.update(|cx| store.read(cx).shutdown());
+        return Ok(());
     }
     // 触发一次绘制以请求图片，再等图片到齐
     for _ in 0..4 {

@@ -1,4 +1,5 @@
 //! 预览用的真图标：把客户端的资源路径换算成 Riot 公开的 Data Dragon 地址，下载到本机缓存。
+//! Data Dragon 没有的（段位、模式、战利品等）换算成 CommunityDragon 的同名文件，它按客户端目录原样镜像。
 //!
 //! 只在 Mac 预览和截图时使用。图片不进仓库，也不打进程序；没网时退回自制占位图。
 
@@ -14,10 +15,11 @@ use tokio::{process::Command, sync::Semaphore};
 use crate::data;
 
 const CDN: &str = "https://ddragon.leagueoflegends.com";
+const MIRROR: &str = "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default";
 
 pub enum Found {
     Image(Vec<u8>),
-    /// Data Dragon 没有这一类图（战利品、表情、守卫、段位）或没有这一张
+    /// 两边都没有这一张
     None,
     /// 下载不了
     Offline,
@@ -32,7 +34,10 @@ fn cache() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("LOL_PREVIEW_CACHE") {
         return Some(dir.into());
     }
-    Some(PathBuf::from(std::env::var_os("HOME")?).join("Library/Caches/lol-client-preview"))
+    let caches = PathBuf::from(std::env::var_os("HOME")?).join("Library/Caches");
+    // 改名前下载过的接着用，不重复下
+    let old = caches.join("lol-client-preview");
+    Some(if old.is_dir() { old } else { caches.join("RustLeague-preview") })
 }
 
 fn text(v: &serde_json::Value) -> &str {
@@ -105,7 +110,13 @@ fn locate(path: &str) -> Option<(bool, String)> {
 }
 
 pub async fn image(path: &str) -> Found {
-    let (Some((versioned, part)), Some(dir)) = (locate(path), cache()) else { return Found::None };
+    let Some(dir) = cache() else { return Found::None };
+    let (versioned, part) = match (locate(path), path.strip_prefix("/lol-game-data/assets/")) {
+        (Some((versioned, part)), _) => (Some(versioned), part),
+        // 镜像站的目录和客户端一致，只是全部小写
+        (None, Some(rest)) => (None, format!("mirror/{}", rest.to_lowercase())),
+        _ => return Found::None,
+    };
     if part.contains("..") {
         return Found::None;
     }
@@ -117,13 +128,15 @@ pub async fn image(path: &str) -> Found {
     if OFFLINE.lock().unwrap().is_some_and(|t| t.elapsed() < REST) {
         return Found::Offline;
     }
-    let base = if versioned {
-        let Some(version) = version(&dir).await else { return offline() };
-        format!("{CDN}/cdn/{version}/img")
-    } else {
-        format!("{CDN}/cdn/img")
+    let url = match versioned {
+        Some(true) => {
+            let Some(version) = version(&dir).await else { return offline() };
+            format!("{CDN}/cdn/{version}/img/{part}")
+        }
+        Some(false) => format!("{CDN}/cdn/img/{part}"),
+        None => format!("{MIRROR}/{}", part.trim_start_matches("mirror/")),
     };
-    match download(&format!("{base}/{part}"), &file).await {
+    match download(&url, &file).await {
         Ok(()) => tokio::fs::read(&file).await.map_or(Found::None, Found::Image),
         Err(true) => Found::None,
         Err(false) => offline(),

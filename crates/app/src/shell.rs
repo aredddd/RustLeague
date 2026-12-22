@@ -40,7 +40,7 @@ enum TrayAction {
 
 /// 这个文件在，就表示用户选了“只收起不关闭”。
 fn keep_file() -> std::path::PathBuf {
-    crate::diag::path().with_file_name("keep-official-ui")
+    crate::diag::path().with_file_name(crate::diag::KEEP)
 }
 
 pub fn launch(source: Arc<dyn ProcessSource>, cx: &mut App) {
@@ -98,7 +98,7 @@ pub fn show(focus: bool, cx: &mut App) {
         ),
         window_min_size: Some(size(px(1240.), px(760.))),
         titlebar: Some(TitlebarOptions {
-            title: Some("轻端".into()),
+            title: Some("RustLeague".into()),
             appears_transparent: true,
             traffic_light_position: Some(point(px(16.), px(16.))),
         }),
@@ -154,7 +154,7 @@ fn hide(cx: &mut App) {
 
 fn tray(cx: &mut App) -> anyhow::Result<TrayIcon> {
     let menu = Menu::new();
-    let open = MenuItem::new("打开轻端", true, None);
+    let open = MenuItem::new("打开 RustLeague", true, None);
     let official = MenuItem::new("切回官方界面", true, None);
     let quit = MenuItem::new("退出并恢复官方界面", true, None);
     let keep = CheckMenuItem::new("官方界面只收起不关闭（多占内存）", true, keep_file().exists(), None);
@@ -199,7 +199,7 @@ fn tray(cx: &mut App) -> anyhow::Result<TrayIcon> {
     })
     .detach();
     Ok(TrayIconBuilder::new()
-        .with_tooltip("轻端")
+        .with_tooltip("RustLeague")
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .with_icon(icon()?)

@@ -34,7 +34,7 @@ async fn main() -> std::io::Result<()> {
         }
     }
     let mock = Mock::start(&dir, script).await?;
-    println!("模拟后台已启动。界面请用：lol-client --mock {}", dir.display());
+    println!("模拟后台已启动。界面请用：RustLeague --mock {}", dir.display());
     if let Some(scene) = scene {
         mock.jump(&scene, false);
     }

@@ -428,11 +428,11 @@ impl Element for Line {
             input
                 .focus
                 .is_focused(window)
-                .then(|| fill(Bounds::new(at, size(px(1.5), bounds.size.height - px(2.))), theme::paper()))
+                .then(|| fill(Bounds::new(at, size(px(1.5), bounds.size.height - px(2.))), theme::snow()))
         } else {
             let area =
                 Bounds::from_corners(point(x(input.selected.start), bounds.top()), point(x(input.selected.end), bounds.bottom()));
-            Some(fill(area, theme::alpha(theme::paper(), 0.22)))
+            Some(fill(area, theme::alpha(theme::snow(), 0.22)))
         };
         Some(Prepared { line, scroll, quad })
     }
