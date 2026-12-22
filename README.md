@@ -66,6 +66,7 @@ mkdir -p dist && cp target/x86_64-pc-windows-msvc/release/RustLeague.exe dist/Ru
 | crates/lcu | 找到后台、HTTPS 与 WebSocket 连接、数据类型 |
 | crates/flow | 状态机：阶段、选人、确认单、关闭官方界面的防循环、一次性操作 |
 | crates/app | 界面、托盘、看门狗、诊断日志 |
+| crates/insights | 数据层：推荐选人、出装符文、战绩、组队、海斗数据、备注、自动接受。界面还没接，见 docs/insights.md |
 | crates/mock-lcu | 模拟后台，真实的 HTTPS 与 WebSocket，自签证书 |
 | vendor/gpui_renderer_d3d11 | 图形库补丁，改为启动时编译着色器，因为 Mac 上没有微软的编译器 |
 

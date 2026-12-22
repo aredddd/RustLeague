@@ -6,6 +6,7 @@
 mod art;
 mod data;
 mod ddragon;
+pub mod remote;
 mod shape;
 mod shelf;
 mod world;
@@ -61,6 +62,7 @@ struct Shared {
     faults: Mutex<Vec<Fault>>,
     dir: PathBuf,
     token: Mutex<(u16, u32, String)>,
+    remote: Arc<remote::Remote>,
 }
 
 pub struct Mock {
@@ -78,7 +80,10 @@ impl Mock {
             faults: Mutex::default(),
             dir: dir.to_path_buf(),
             token: Mutex::default(),
+            remote: remote::Remote::start().await?,
         });
+        // 数据层据此找到模拟的外部服务器
+        std::fs::write(dir.join("remote.url"), &shared.remote.url)?;
         let mock = Self { shared: shared.clone(), stop: watch::channel(0).0 };
         mock.listen().await?;
         tokio::spawn(async move {
@@ -178,6 +183,11 @@ impl Mock {
         world.ux_alive && world.ux_visible
     }
 
+    /// 模拟的 OP.GG、掌盟和国服战绩服务器。
+    pub fn remote(&self) -> &remote::Remote {
+        &self.shared.remote
+    }
+
     pub fn port(&self) -> u16 {
         self.shared.token.lock().unwrap().0
     }
@@ -189,7 +199,8 @@ impl Shared {
     fn with<R>(&self, f: impl FnOnce(&mut World) -> R) -> R {
         let mut world = self.world.lock().unwrap();
         let result = f(&mut world);
-        for world::Push(uri, kind, data) in world.out.drain(..) {
+        for world::Push(uri, kind, mut data) in world.out.drain(..) {
+            remote::identify(&uri, &mut data);
             let frame = json!([8, "OnJsonApiEvent", { "uri": uri, "eventType": kind, "data": data }]);
             let _ = self.events.send(frame.to_string());
         }
@@ -208,7 +219,7 @@ impl Shared {
         let file = self.dir.join("ux.cmdline");
         let (port, pid, token) = self.token.lock().unwrap().clone();
         let line = format!(
-            r#""LeagueClientUx.exe" "--riotclient-app-port=1" "--region=TENCENT" "--remoting-auth-token={token}" "--app-port={port}" "--app-pid={pid}""#
+            r#""LeagueClientUx.exe" "--riotclient-app-port=1" "--region=TENCENT" "--rso_platform_id=HN10" "--remoting-auth-token={token}" "--app-port={port}" "--app-pid={pid}""#
         );
         if !alive {
             let _ = std::fs::remove_file(file);
@@ -294,7 +305,11 @@ async fn serve(shared: Arc<Shared>, mut req: Request<Incoming>) -> Result<Respon
             return Ok(Response::new(Full::new(Bytes::from(bytes))));
         }
         let query = req.uri().query().unwrap_or_default().to_string();
-        let (status, body) = shared.world.lock().unwrap().read(&path, &query);
+        let (mut status, mut body) = shared.world.lock().unwrap().read(&path, &query);
+        if let Some(found) = (status == 404).then(|| shared.remote.client(&path, &query)).flatten() {
+            (status, body) = found;
+        }
+        remote::identify(&path, &mut body);
         return Ok(reply(status, &body));
     }
     let body = req.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();

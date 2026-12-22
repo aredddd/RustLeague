@@ -1,0 +1,27 @@
+[package]
+name = "insights"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "数据层：推荐选人、对位出装、战绩、组队识别、海斗数据、备注、自动接受。后台只读"
+
+[dependencies]
+lcu.workspace = true
+flow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+webpki-roots = "1"
+async-channel = "2.5"
+bytes = "1"
+flate2 = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+
+[dev-dependencies]
+mock-lcu.workspace = true

@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use crate::creds::{Credentials, parse_command_line, parse_lockfile};
+use crate::creds::{Credentials, parse_command_line, parse_lockfile, parse_platform};
 
 /// 一次探测的结果。不含端口和密码以外的敏感信息，凭证本身不进入 `Debug`。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -42,6 +42,11 @@ pub fn probe(source: &dyn ProcessSource) -> Probe {
     });
     let ux_visible = if lines.is_empty() { Some(false) } else { source.ux_visible() };
     Probe { client_pid, ux_running: !lines.is_empty(), ux_unreadable, ux_visible, creds }
+}
+
+/// 所在大区编号，只在官方界面的命令行里有。要读进程，别在界面线程调用。
+pub fn platform(source: &dyn ProcessSource) -> Option<String> {
+    source.ux_command_lines().iter().flatten().find_map(|l| parse_platform(l))
 }
 
 /// 模拟环境：mock-lcu 把“进程状态”写成一个目录里的几个文件。

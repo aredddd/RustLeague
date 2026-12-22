@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 exclude = ["vendor"]
-members = ["crates/lcu", "crates/flow", "crates/mock-lcu", "crates/app"]
+members = ["crates/lcu", "crates/flow", "crates/insights", "crates/mock-lcu", "crates/app"]
 
 [workspace.package]
 version = "0.3.3"
