@@ -72,7 +72,7 @@ const SIDE: f32 = 320.;
 impl ShopView {
     pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        let search = cx.new(|cx| TextInput::new("搜名字、拼音或首字母", cx));
+        let search = cx.new(|cx| TextInput::new("搜索", cx));
         cx.subscribe(&search, |this: &mut Self, input, event, cx| {
             if *event == InputEvent::Changed {
                 this.filter.query = input.read(cx).text().trim().to_lowercase();
@@ -129,6 +129,10 @@ impl ShopView {
         }
         self.shown = list.into_iter().map(|x| x.0).collect();
         self.done = Some(f);
+        // 右边不留空：默认看第一件
+        if self.selected.is_none() {
+            self.selected = self.shown.first().map(|&i| (goods.catalog[i].inventory_type.clone(), goods.catalog[i].item_id));
+        }
     }
 
     fn picture(&self, c: &CatalogItem, cx: &Context<Self>) -> Look {
@@ -198,21 +202,12 @@ impl ShopView {
     fn side(&self, cx: &Context<Self>) -> Div {
         let model = &self.store.read(cx).model;
         let base = panel().w(px(SIDE)).flex_none().h_full().overflow_hidden().flex().flex_col();
-        let elsewhere = col()
-            .flex_none()
-            .p(px(20.))
-            .gap(px(10.))
-            .border_t_1()
-            .border_color(ink2())
-            .child(note("充值、礼包、宝箱、通行证请到官方界面"))
-            .child(row().child(button("shop-official", "切回官方界面", Tone::Outline, Some(self.act(Intent::HandBack)))));
         let Some(c) = self.selected.as_ref().and_then(|(kind, id)| model.goods.offer(kind, *id)) else {
-            let hint = div().text_center().text_color(mist()).child("点左边任意一件看价格和购买");
-            return base.child(col().flex_1().justify_center().items_center().px(px(36.)).child(hint)).child(elsewhere);
+            return base;
         };
         let owned = model.goods.has(&c.inventory_type, c.item_id);
         let need = c.item_requirements.iter().find(|r| !model.goods.has(&r.inventory_type, r.item_id));
-        let need = need.map(|r| format!("要先拥有：{}", flow::goods::offer_name(model, &r.inventory_type, r.item_id)));
+        let need = need.map(|r| format!("需要 {}", flow::goods::offer_name(model, &r.inventory_type, r.item_id)));
         let offers = prices(c, Store::epoch_ms()).into_iter().map(|(currency, now, full)| {
             let have = model.goods.balance(currency);
             let short = have.is_some_and(|h| h < now);
@@ -234,7 +229,7 @@ impl ShopView {
         base.child(
             div()
                 .relative()
-                .h(px(220.))
+                .h(px(320.))
                 .flex_none()
                 .bg(ink2())
                 .rounded_t(RADIUS)
@@ -253,15 +248,14 @@ impl ShopView {
                 .px(px(20.))
                 .gap(px(6.))
                 .child(bold(c.name.clone(), px(24.)).text_color(snow_hi()))
-                .child(match (&need, owned) {
-                    (_, true) => note("已拥有").text_color(ally()),
-                    (Some(need), _) => note(need.clone()).text_color(warn()),
-                    _ => note("还没有"),
+                .children(match (&need, owned) {
+                    (_, true) => Some(note("已拥有").text_color(ally())),
+                    (Some(need), _) => Some(note(need.clone()).text_color(warn())),
+                    _ => None,
                 })
                 .child(div().h(px(6.)))
                 .children(offers),
         )
-        .child(elsewhere)
     }
 }
 
@@ -312,7 +306,7 @@ impl Render for ShopView {
         let toggles = [
             chip(
                 "missing",
-                "只看没有的",
+                "未拥有",
                 self.filter.missing,
                 Box::new(cx.listener(|this, _, _, cx| {
                     this.filter.missing ^= true;
@@ -332,11 +326,7 @@ impl Render for ShopView {
         let (columns, width) = grid(window, SIDE, CARD);
         let total = self.shown.len();
         let body = match goods.load(Section::Store) {
-            Load::Idle | Load::Loading => col()
-                .gap(px(6.))
-                .child(div().text_color(fog()).child("正在读取商城目录…"))
-                .child(note("目录有几兆，第一次打开可能要等十几秒"))
-                .into_any_element(),
+            Load::Idle | Load::Loading => note("正在读取商城…").into_any_element(),
             Load::Failed(why) => failed(why, self.act(Intent::Load(Section::Store))),
             Load::Ready if goods.catalog.is_empty() => failed("客户端没有给出商城目录", self.act(Intent::Load(Section::Store))),
             Load::Ready if total == 0 => note("没有符合条件的物品").into_any_element(),

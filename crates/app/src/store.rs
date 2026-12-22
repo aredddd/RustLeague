@@ -44,6 +44,8 @@ pub struct Store {
     /// 选人时鼠标停在哪个英雄上，只影响背景画面
     pub preview: Option<i64>,
     peeking: Option<Task<()>>,
+    /// 大厅点了空位，好友栏据此把光标放进搜索框
+    pub seeking: bool,
     /// 小图每到一批或整体清空就加一，缓存着的格子靠它知道要重画
     icons: i64,
     pictures: RefCell<HashMap<String, Picture>>,
@@ -118,6 +120,7 @@ impl Store {
             start: Instant::now(),
             preview: None,
             peeking: None,
+            seeking: false,
             icons: 0,
             pinned: RefCell::default(),
             pictures: RefCell::default(),
@@ -472,6 +475,11 @@ impl Store {
 
     pub fn icons_epoch(&self) -> i64 {
         self.icons
+    }
+
+    pub fn seek_friend(&mut self, cx: &mut Context<Self>) {
+        self.seeking = true;
+        cx.notify();
     }
 
     /// 鼠标在某个英雄上停住，背景换成它；移开恢复。停够一小会儿才换，扫过一排时不跟着闪。

@@ -13,7 +13,7 @@ use gpui::{AppContext, HeadlessAppContext, px, size};
 use lcu::{Engine, discover::DirSource, engine::EngineConfig};
 use mock_lcu::{Mock, Script};
 
-const SCENES: [&str; 36] = [
+const SCENES: [&str; 37] = [
     "connect",
     "modes",
     "lobby",
@@ -41,6 +41,7 @@ const SCENES: [&str; 36] = [
     "cards",
     "card",
     "bench",
+    "swap",
     "nocards",
     "odd",
     "coexist",

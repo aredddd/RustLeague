@@ -153,7 +153,7 @@ pub(crate) const DEAL_BIT: u64 = 1 << 62;
 pub const ARM_MS: Millis = 450;
 const CHECK_EVERY: Millis = 2_000;
 const CHECK_TRIES: u32 = 6;
-const CHANGED: &str = "确认期间价格、数量或余额变了，没有执行。请重新打开看最新的数字";
+const CHANGED: &str = "价格、数量或余额变了";
 
 impl Model {
     pub(crate) fn deal_open(&mut self, kind: DealKind, now: Millis, fx: &mut Effects) {
@@ -245,7 +245,7 @@ impl Model {
                 return;
             }
         } else if !ok && !checking {
-            self.deal_fail("读不到最新数据，没有执行");
+            self.deal_fail("读不到最新数据");
             return;
         }
         if let Step::Checking { seen, .. } = &mut deal.step {
@@ -285,9 +285,9 @@ impl Model {
                     self.deal_refresh(fx);
                 } else if tries + 1 >= CHECK_TRIES {
                     let why = match (&deal.refused, seen) {
-                        (_, false) => "没收到回复，也读不到最新状态。没有自动重发，请先到官方界面看一眼".to_string(),
+                        (_, false) => "没收到回复，请到官方界面核对".to_string(),
                         (Some(why), _) => format!("没有生效：{why}"),
-                        _ => "没收到回复。反复核对后没有看到变化，看来没有生效；没有自动重发".to_string(),
+                        _ => "没收到回复，核对后没有变化".to_string(),
                     };
                     deal.step = Step::Unsure(why);
                 } else {
@@ -357,9 +357,9 @@ impl Model {
                 // 后台的已领状态会晚一两秒才更新
                 self.goods_again = Some(now + CHECK_EVERY);
             }
-            Err(HttpError::NotSent) => self.deal_fail("没有连上客户端，没有执行"),
+            Err(HttpError::NotSent) => self.deal_fail("没有连上客户端"),
             Err(HttpError::Status { status, message }) if status < 500 => {
-                self.deal_fail(&format!("没有执行：{}", reason(&message)));
+                self.deal_fail(&reason(&message));
             }
             // 后台把余额不足等也报成 500，不能当作肯定没执行，一律核对
             Err(HttpError::Status { message, .. }) => self.deal_check(Some(reason(&message)), now, fx),
@@ -413,7 +413,7 @@ impl Model {
     pub(crate) fn deal_offline(&mut self) {
         let Some(deal) = &mut self.deal else { return };
         match deal.step {
-            Step::Reading | Step::Confirm { .. } | Step::Verifying => self.deal_fail("和客户端断开了，没有执行"),
+            Step::Reading | Step::Confirm { .. } | Step::Verifying => self.deal_fail("和客户端断开了"),
             Step::Sending { .. } | Step::Checking { .. } => {
                 deal.pending.clear();
                 deal.step = Step::Checking { tries: 0, next: Some(0), seen: false };
@@ -492,22 +492,22 @@ impl Model {
     fn quote_craft(&self, recipe: &str, picks: &[String]) -> Result<Quote, String> {
         let g = &self.goods;
         let found = g.recipes.get(&picks[0]).and_then(|r| r.iter().find(|r| r.recipe_name == recipe));
-        let found = found.ok_or("这个操作现在不能用了，没有执行")?;
+        let found = found.ok_or("这个操作现在不能用了")?;
         let slots = slots(found);
         if slots.len() != picks.len() {
-            return Err("材料没有选齐，没有执行".into());
+            return Err("材料没有选齐".into());
         }
         let mut need: BTreeMap<&str, i64> = BTreeMap::new();
         for (slot, pick) in slots.iter().zip(picks) {
             if !slot.loot_ids.contains(pick) {
-                return Err(format!("{}不能用在这里，没有执行", loot_name(g, pick)));
+                return Err(format!("{}不能用在这里", loot_name(g, pick)));
             }
             *need.entry(pick).or_default() += slot.quantity.max(1);
         }
         for (id, amount) in &need {
             let have = g.stock(id);
             if have < *amount {
-                return Err(format!("{}不够：需要 {amount}，只有 {have}。没有执行", loot_name(g, id)));
+                return Err(format!("{}不够：需要 {amount}，只有 {have}", loot_name(g, id)));
             }
         }
         // 按槽位顺序列出，同一件只列一行
@@ -526,11 +526,11 @@ impl Model {
             .map(|o| self.line(&o.loot_name, o.quantity.max(1)))
             .collect();
         let (verb, title, random) = match found.kind.as_str() {
-            "DISENCHANT" if gain.is_empty() => return Err("客户端没有说明能分解出什么，没有执行".into()),
+            "DISENCHANT" if gain.is_empty() => return Err("客户端没有说明能分解出什么".into()),
             "DISENCHANT" => ("分解", format!("分解 {name}"), None),
             "UPGRADE" => {
                 if first.redeemable_status == "ALREADY_OWNED" || first.item_status == "OWNED" {
-                    return Err(format!("你已经拥有{name}，没有执行"));
+                    return Err(format!("你已经拥有{name}"));
                 }
                 let id = if first.upgrade_loot_name.is_empty() {
                     format!("{}_permanent", first.loot_id)
@@ -540,10 +540,8 @@ impl Model {
                 gain = vec![Line { id, name: format!("{name}（永久）"), image: loot_image(g, &picks[0]), amount: 1 }];
                 ("合成", format!("合成 {name}"), None)
             }
-            "REROLL" => {
-                ("重铸", format!("用 {} 件碎片重铸", picks.len()), Some("随机得到一件同类的永久物品，重铸前看不到结果".into()))
-            }
-            "OPEN" => ("打开", format!("打开 {name}"), Some("内容随机，打开后才知道".into())),
+            "REROLL" => ("重铸", format!("用 {} 件碎片重铸", picks.len()), Some("随机一件同类永久物品".into())),
+            "OPEN" => ("打开", format!("打开 {name}"), Some("随机".into())),
             _ => {
                 let label = [&found.context_menu_text, &found.description].into_iter().find(|t| !t.is_empty());
                 let label =
@@ -574,9 +572,9 @@ impl Model {
             }
         }
         let warning = match first.redeemable_status.as_str() {
-            "CHAMPION_NOT_OWNED" if found.kind == "UPGRADE" => Some("你还没有对应的英雄，合成后暂时用不了".to_string()),
+            "CHAMPION_NOT_OWNED" if found.kind == "UPGRADE" => Some("未拥有对应英雄".to_string()),
             _ if found.kind == "DISENCHANT" && is_shard(&first) && first.redeemable_status != "ALREADY_OWNED" => {
-                Some("这件你还没有永久拥有，分解后就不能再合成了".to_string())
+                Some("未永久拥有".to_string())
             }
             _ => None,
         };
@@ -586,26 +584,26 @@ impl Model {
     fn quote_buy(&self, kind: &str, id: i64, currency: &str, fallback: bool, now: Millis) -> Result<Quote, String> {
         let g = &self.goods;
         let name = offer_name(self, kind, id);
-        let owned = g.owned.get(kind).ok_or("读不到你已拥有的物品，没有执行")?;
+        let owned = g.owned.get(kind).ok_or("读不到你已拥有的物品")?;
         let quoted = g.quotes.get(&(kind.into(), id));
         if owned.contains(&id) || quoted.is_some_and(|q| q.item.owned) {
-            return Err(format!("你已经拥有{name}，没有执行"));
+            return Err(format!("你已经拥有{name}"));
         }
         let cost = if fallback {
-            let item = g.offer(kind, id).ok_or("商城里已经没有这件了，没有执行")?;
+            let item = g.offer(kind, id).ok_or("商城里已经没有这件了")?;
             price(item, currency, self.epoch(now)).map(|p| p.0)
         } else {
-            let q = quoted.ok_or("读不到最新价格，没有执行")?;
+            let q = quoted.ok_or("读不到最新价格")?;
             if let Some(e) = q.validation_errors.iter().find(|e| !e.id.is_empty()) {
                 return Err(format!("不能购买：{}", reason(&e.id)));
             }
             option(q, currency).filter(|p| p.purchasable).map(|p| p.price)
         };
-        let cost = cost.filter(|c| *c > 0).ok_or("现在不能用这种货币购买，没有执行")?;
-        let before = g.balance(currency).ok_or("读不到余额，没有执行")?;
+        let cost = cost.filter(|c| *c > 0).ok_or("现在不能用这种货币购买")?;
+        let before = g.balance(currency).ok_or("读不到余额")?;
         let money = money(currency);
         if before < cost {
-            return Err(format!("{money}不够：需要 {cost}，只有 {before}。没有执行"));
+            return Err(format!("{money}不够：需要 {cost}，只有 {before}"));
         }
         let missing = g.offer(kind, id).and_then(|c| {
             c.item_requirements
@@ -621,16 +619,16 @@ impl Model {
             gain: vec![Line { id: format!("{kind}:{id}"), name, image: offer_image(self, kind, id), amount: 1 }],
             random: None,
             balances: vec![Balance { id: currency.into(), name: money.into(), before, after: before - cost }],
-            warning: missing.map(|m| format!("还缺前置物品：{m}，客户端可能会拒绝这次购买")),
+            warning: missing.map(|m| format!("缺少前置物品：{m}")),
         })
     }
 
     fn quote_mission(&self, id: &str, groups: &[String]) -> Result<Quote, String> {
         let found = self.goods.missions.iter().find(|m| m.id == id && m.status == "SELECT_REWARDS");
-        let m = found.ok_or("这个任务现在没有可领的奖励，没有执行")?;
+        let m = found.ok_or("这个任务现在没有可领的奖励")?;
         let max = m.reward_strategy.select_max_group_count.max(1) as usize;
         if groups.is_empty() || groups.len() > max || groups.iter().any(|g| m.rewards.iter().all(|r| r.reward_group != *g)) {
-            return Err("奖励没有选好，没有执行".into());
+            return Err("奖励没有选好".into());
         }
         let gain = m.rewards.iter().filter(|r| r.reward_group.is_empty() || groups.contains(&r.reward_group)).map(|r| Line {
             id: format!("{}:{}", r.reward_type, r.item_id),
@@ -638,20 +636,16 @@ impl Model {
             image: if r.icon_url.is_empty() { r.small_icon_url.clone() } else { r.icon_url.clone() },
             amount: r.quantity.max(1),
         });
-        Ok(claim(
-            format!("领取 {}", clean(&m.title)),
-            gain.collect(),
-            m.rewards.iter().any(|r| !groups.contains(&r.reward_group) && !r.reward_group.is_empty()),
-        ))
+        Ok(claim(format!("领取 {}", clean(&m.title)), gain.collect()))
     }
 
     fn quote_grant(&self, id: &str, picks: &[String]) -> Result<Quote, String> {
-        let found = self.goods.grants.iter().find(|g| g.info.id == id).ok_or("这份奖励已经不在了，没有执行")?;
+        let found = self.goods.grants.iter().find(|g| g.info.id == id).ok_or("这份奖励已经不在了")?;
         let group = &found.reward_group;
         let limit = &group.selection_strategy_config;
         let (low, high) = (limit.min_selections_allowed.max(1) as usize, limit.max_selections_allowed.max(1) as usize);
         if picks.len() < low || picks.len() > high || picks.iter().any(|p| group.rewards.iter().all(|r| r.id != *p)) {
-            return Err("奖励没有选好，没有执行".into());
+            return Err("奖励没有选好".into());
         }
         let gain: Vec<Line> = group
             .rewards
@@ -666,7 +660,7 @@ impl Model {
             .collect();
         let title = clean(&group.localizations.title);
         let title = if title.is_empty() { "领取奖励".into() } else { format!("领取 {title}") };
-        Ok(claim(title, gain, picks.len() < group.rewards.len()))
+        Ok(claim(title, gain))
     }
 
     /// 活动里现在就能领的奖励。
@@ -676,7 +670,7 @@ impl Model {
     }
 
     fn quote_track(&self, event: &str) -> Result<Quote, String> {
-        let entry = self.goods.events.iter().find(|e| e.event_id == event).ok_or("这个活动已经不在了，没有执行")?;
+        let entry = self.goods.events.iter().find(|e| e.event_id == event).ok_or("这个活动已经不在了")?;
         let gain: Vec<Line> = self
             .track_ready(event)
             .into_iter()
@@ -688,9 +682,9 @@ impl Model {
             })
             .collect();
         if gain.is_empty() {
-            return Err("现在没有可领的奖励，没有执行".into());
+            return Err("现在没有可领的奖励".into());
         }
-        Ok(claim(format!("领取 {} 的全部奖励", clean(&entry.event_info.event_name)), gain, false))
+        Ok(claim(format!("领取 {} 的全部奖励", clean(&entry.event_info.event_name)), gain))
     }
 
     fn received(&self, update: &LootUpdate) -> Vec<Line> {
@@ -713,9 +707,8 @@ impl Model {
     }
 }
 
-fn claim(title: String, gain: Vec<Line>, choice: bool) -> Quote {
-    let warning = choice.then(|| "几样里只能选这些，领取后不能改选".to_string());
-    Quote { title, verb: "领取", gain, warning, ..Default::default() }
+fn claim(title: String, gain: Vec<Line>) -> Quote {
+    Quote { title, verb: "领取", gain, ..Default::default() }
 }
 
 fn option<'a>(q: &'a Purchasable, currency: &str) -> Option<&'a PurchasePrice> {
@@ -763,9 +756,9 @@ fn reason(message: &str) -> String {
         ("insufficient", "余额不足"),
         ("alreadyowned", "你已经拥有它"),
         ("already_owned", "你已经拥有它"),
-        ("missingrequireditems", "缺少前置物品（比如还没有对应的英雄或皮肤）"),
+        ("missingrequireditems", "缺少前置物品"),
         ("price", "价格变了"),
-        ("ratelimit", "操作太频繁，过一会儿再试"),
+        ("ratelimit", "操作太频繁"),
         ("max_quantity", "超过了限购数量"),
     ];
     known.iter().find(|(k, _)| lower.contains(k)).map_or_else(

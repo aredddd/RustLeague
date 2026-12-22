@@ -304,7 +304,7 @@ fn every_kind_stops_when_state_is_unreadable() {
         rig.prepare(kind.clone());
         rig.table.clear();
         rig.confirm();
-        rig.failed("没有执行");
+        rig.failed("");
     }
 }
 

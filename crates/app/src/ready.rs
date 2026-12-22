@@ -49,7 +49,7 @@ impl Render for ReadyCheck {
         let left = (WINDOW_MS - passed).max(1.);
         let state = model.ops.state(model.ready_key());
         let (title, tint) = match (ready.player_response.as_str(), state) {
-            ("Accepted", _) => ("已接受，等其他人", ally()),
+            ("Accepted", _) => ("已接受", ally()),
             ("Declined", _) => ("已拒绝", mist()),
             (_, Some(OpState::InFlight { .. })) => ("正在发送…", snow()),
             (_, Some(OpState::Checking { .. })) => ("没收到结果，正在核对…", warn()),

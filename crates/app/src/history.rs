@@ -162,9 +162,7 @@ impl Render for History {
                 )))
                 .into_any_element(),
             (None, _) => note("正在读取战绩…").into_any_element(),
-            (Some(h), _) if h.is_empty() => {
-                col().gap(px(4.)).child(bold("还没有对局记录", px(18.))).child(note("打完一局后会出现在这里")).into_any_element()
-            }
+            (Some(h), _) if h.is_empty() => bold("没有对局记录", px(18.)).text_color(fog()).into_any_element(),
             (Some(h), _) => col().gap(px(4.)).children(h.iter().filter_map(|g| self.entry(g, cx))).into_any_element(),
         };
         col()

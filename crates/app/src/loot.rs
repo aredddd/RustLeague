@@ -73,6 +73,13 @@ impl LootView {
                 this.rerolling = false;
                 this.extra.clear();
             }
+            // 右边不留空：默认看第一件
+            if this.selected.is_none() && *goods.load(Section::Loot) == Load::Ready {
+                let first = goods.loot.iter().find(|l| l.kind != "CURRENCY").map(|l| l.loot_id.clone());
+                if let Some(id) = first {
+                    this.select(id, cx);
+                }
+            }
             cx.notify();
         })
         .detach();
@@ -190,8 +197,8 @@ impl LootView {
         let (title, verb) = match r.kind.as_str() {
             "OPEN" => ("打开".to_string(), "打开"),
             "DISENCHANT" => ("分解".into(), "分解"),
-            "UPGRADE" => ("合成永久物品".into(), "合成"),
-            "REROLL" => ("三件重铸一件".into(), "重铸"),
+            "UPGRADE" => ("合成".into(), "合成"),
+            "REROLL" => ("重铸".into(), "重铸"),
             "FORGE" => (format!("合成 {}", label.unwrap_or_default()), "合成"),
             _ => return None,
         };
@@ -224,9 +231,8 @@ impl LootView {
             button(SharedString::from(r.recipe_name.clone()), format!("{verb}…"), Tone::Outline, click)
         };
         let detail = match (&gain, reroll && self.rerolling) {
-            (Some((name, n)), _) => Some((format!("得到 {} {name}", grouped(*n)), ally())),
-            (_, true) => Some((format!("在左边再点 {} 件同类碎片", r.slots.len() - 1 - self.extra.len()), warn())),
-            _ if r.kind == "OPEN" && costs.is_empty() => Some(("不需要钥匙".into(), fog())),
+            (Some((name, n)), _) => Some((format!("+{} {name}", grouped(*n)), ally())),
+            (_, true) => Some((format!("碎片 {} / {}", 1 + self.extra.len(), r.slots.len()), warn())),
             _ => None,
         };
         Some(
@@ -243,7 +249,7 @@ impl LootView {
                         .child(bold(title, px(17.)))
                         .children(detail.map(|(t, tint)| note(t).text_color(tint)))
                         .children(costs.into_iter().map(|(name, need, have)| {
-                            let text = format!("需要 {} {name}（现有 {}）", grouped(need), grouped(have));
+                            let text = format!("−{} {name}，现有 {}", grouped(need), grouped(have));
                             note(text).text_color(if have < need { foe_hi() } else { fog() })
                         })),
                 )
@@ -257,25 +263,15 @@ impl LootView {
         let goods = &store.model.goods;
         let base = panel().w(px(SIDE)).flex_none().h_full().overflow_hidden();
         let Some(l) = self.selected.as_ref().and_then(|id| goods.loot(id)) else {
-            return base
-                .flex()
-                .flex_col()
-                .justify_center()
-                .items_center()
-                .px(px(36.))
-                .child(div().text_center().text_color(mist()).child("点左边任意一件，看它能做什么"));
+            return base;
         };
         let name = loot_name(goods, &l.loot_id);
         let recipes = goods.recipes.get(&l.loot_id);
         let actions: Vec<AnyElement> = recipes.into_iter().flatten().filter_map(|r| self.action(r, l, cx)).collect();
-        let empty = match recipes {
-            None => Some("正在读取可用操作…"),
-            Some(_) if actions.is_empty() => Some("这件目前没有可做的操作"),
-            _ => None,
-        };
+        let loading = recipes.is_none().then(|| note("正在读取…"));
         let sub = match l.kind.as_str() {
-            _ if is_shard(l) && l.redeemable_status == "ALREADY_OWNED" => "碎片，你已经永久拥有它",
-            _ if is_shard(l) => "碎片，合成后才永久拥有",
+            _ if is_shard(l) && l.redeemable_status == "ALREADY_OWNED" => "碎片，已拥有",
+            _ if is_shard(l) => "碎片",
             "CHEST" => "宝箱",
             "MATERIAL" | "CURRENCY" => "材料",
             _ => "",
@@ -285,7 +281,7 @@ impl LootView {
             .child(
                 div()
                     .relative()
-                    .h(px(196.))
+                    .h(px(240.))
                     .flex_none()
                     .bg(ink2())
                     .rounded_t(RADIUS)
@@ -310,7 +306,7 @@ impl LootView {
                     .child(row().justify_between().child(note(sub)).child(note(format!("数量 {}", grouped(l.count)))))
                     .child(div().h(px(8.)))
                     .children(actions)
-                    .children(empty.map(note)),
+                    .children(loading),
             )
     }
 }
@@ -353,7 +349,7 @@ impl Render for LootView {
         let body = match goods.load(Section::Loot) {
             Load::Idle | Load::Loading => note("正在读取战利品…").into_any_element(),
             Load::Failed(why) => failed(why, self.act(Intent::Load(Section::Loot))),
-            Load::Ready if total == 0 => note("这一类还没有东西").into_any_element(),
+            Load::Ready if total == 0 => note("没有物品").into_any_element(),
             Load::Ready => uniform_list(
                 "loot-grid",
                 total.div_ceil(columns),

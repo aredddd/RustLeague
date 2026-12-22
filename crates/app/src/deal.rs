@@ -97,33 +97,26 @@ impl Render for DealView {
         // (标题, 内容, 按钮左边的说明, 按钮)
         type Parts = (String, Option<AnyElement>, String, Vec<gpui::Stateful<Div>>);
         let (title, body, hint, buttons): Parts = match &deal.step {
-            Step::Reading => {
-                (title, message("读取库存、余额和价格…".into(), fog()), String::new(), vec![close("取消", Tone::Quiet)])
-            }
+            Step::Reading => (title, None, String::new(), vec![close("取消", Tone::Quiet)]),
             Step::Confirm { .. } => {
                 let go = deal.armed(store.now()).then(|| self.act(Intent::Commit));
                 (
                     title,
                     sheet(),
-                    "确认后不能撤销".into(),
+                    String::new(),
                     vec![close("取消", Tone::Outline), hero_button("deal-go", format!("确认{verb}"), tone, go)],
                 )
             }
-            Step::Verifying => {
-                (title, sheet(), "再核对一次价格和余额…".into(), vec![hero_button("deal-go", "核对中…", tone, None)])
-            }
+            Step::Verifying => (title, sheet(), String::new(), vec![hero_button("deal-go", "核对中…", tone, None)]),
             Step::Sending { .. } => {
-                (title, sheet(), "已经发出，只发这一次".into(), vec![hero_button("deal-go", format!("正在{verb}…"), tone, None)])
+                (title, sheet(), String::new(), vec![hero_button("deal-go", format!("正在{verb}…"), tone, None)])
             }
-            Step::Checking { .. } => (
-                "没收到回复，正在核对".into(),
-                message("正在读取最新库存判断刚才那次有没有生效。不会自动重发。".into(), warn()),
-                title,
-                vec![hero_button("deal-go", "核对中…", tone, None)],
-            ),
+            Step::Checking { .. } => {
+                ("没收到回复，正在核对".into(), sheet(), String::new(), vec![hero_button("deal-go", "核对中…", tone, None)])
+            }
             Step::Done(got) => {
                 let body = if got.is_empty() {
-                    message("核对过了，刚才那次已经生效。".into(), ally())
+                    sheet()
                 } else {
                     let lines = got.iter().take(SHOWN).map(|l| self.line(l, "+", ally(), cx)).collect();
                     Some(self.column("得到", lines, got.len().saturating_sub(SHOWN), None).into_any_element())

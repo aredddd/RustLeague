@@ -1,7 +1,7 @@
 //! 右侧好友栏：邀请、好友列表、私聊。
 
 use flow::{Intent, OpKey};
-use gpui::{AnyElement, Context, Entity, IntoElement, Render, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Entity, Focusable, IntoElement, Render, Window, div, prelude::*, px};
 use lcu::types::Friend;
 
 use crate::{chat::ChatBox, input::TextInput, store::Store, text, theme::*, widgets::*};
@@ -152,7 +152,7 @@ impl Social {
                             col()
                                 .gap(px(2.))
                                 .child(bold(name, px(18.)).truncate())
-                                .child(note(format!("邀请你一起玩{}", text::queue(i.game_config.queue_id)))),
+                                .child(note(format!("邀请你玩{}", text::queue(i.game_config.queue_id)))),
                         )
                         .child(
                             row()
@@ -184,6 +184,11 @@ impl Social {
 
 impl Render for Social {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.store.read(cx).seeking {
+            self.store.update(cx, |s, _| s.seeking = false);
+            let focus = self.filter.focus_handle(cx);
+            window.focus(&focus, cx);
+        }
         let query = self.filter.read(cx).text().trim().to_lowercase();
         let model = &self.store.read(cx).model;
         let mut friends: Vec<&Friend> = model
@@ -235,9 +240,7 @@ impl Render for Social {
             .p(px(12.))
             .gap(px(10.))
             .children(self.invites(cx))
-            .child(
-                row().px(px(8.)).pt(px(4.)).child(bold("好友", px(19.)).flex_1()).child(note(format!("{online_count} 人在线"))),
-            )
+            .child(row().px(px(8.)).pt(px(4.)).child(bold("好友", px(19.)).flex_1()).child(note(format!("{online_count} 在线"))))
             .child(
                 row()
                     .h(px(32.))
@@ -248,7 +251,6 @@ impl Render for Social {
                     .text_size(px(13.))
                     .child(self.filter.clone()),
             )
-            .when(model.friends.is_empty(), |d| d.child(note("这里会列出好友，在线的排在前面").px(px(8.))))
             .child(col().id("friends").flex_1().min_h_0().overflow_y_scroll().children(online).when(hidden > 0, |d| {
                 d.child(
                     div()
@@ -257,7 +259,7 @@ impl Render for Social {
                         .py(px(10.))
                         .cursor_pointer()
                         .hover(|s| s.opacity(0.7))
-                        .child(note(format!("离线 {hidden} 人{}", if show_offline { "" } else { "，点开查看" })))
+                        .child(note(format!("{} 离线 {hidden}", if show_offline { "▾" } else { "▸" })))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_offline = !this.show_offline;
                             cx.notify();

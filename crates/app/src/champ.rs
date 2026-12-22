@@ -7,7 +7,7 @@ use flow::{
     champ::{Acting, Seat, Swap, SwapState},
 };
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, Div, Entity, IntoElement, Pixels, Render, Rgba, SharedString, Window, div,
+    Animation, AnimationExt, AnyElement, Context, Div, Entity, IntoElement, Pixels, Render, SharedString, Window, div,
     linear_color_stop, linear_gradient, prelude::*, px, relative, rgb,
 };
 
@@ -18,12 +18,12 @@ use crate::{chat::ChatBox, grid::Grid, runes::RuneEditor, store::Store, text, th
 /// 双方座位等高对齐，一眼能对上楼层。
 const SEAT_MIN: f32 = 74.;
 const SEAT_MAX: f32 = 112.;
-pub const LEFT: f32 = 268.;
+pub const LEFT: f32 = 316.;
 pub const RIGHT: f32 = 248.;
 /// 英雄格子占倒计时以下高度的多少
 pub const GRID: f32 = 0.74;
 /// 左下聊天与右下配置等高，两列底边对齐。
-const FOOT: f32 = 152.;
+const FOOT: f32 = 128.;
 /// 顶部一条的高度，倒计时叠在它正中。
 pub const HEAD: Pixels = px(84.);
 
@@ -116,12 +116,22 @@ impl ChampSelect {
         let name = match store.model.champion_name(seat.champion) {
             // 己方同时禁用时，别人的预选比“正在禁用”更有用，所以只有自己这一行换成禁用状态
             _ if banning && seat.me && seat.ban_hover > 0 => format!("禁用 {}", store.model.champion_name(seat.ban_hover)),
-            _ if banning && seat.me => "选一个禁用".into(),
-            "" if picking => "正在选择".into(),
-            "" => "未选择".into(),
             n => n.to_string(),
         };
         let player = if seat.name.is_empty() { format!("{} 楼队友", seat.floor) } else { seat.name.clone() };
+        // 还没有英雄时，人名就是这一行的主角
+        let (name, player) = if name.is_empty() { (player, String::new()) } else { (name, player) };
+        let state = match () {
+            _ if banning && !seat.me && seat.ban_hover > 0 => {
+                Some((format!("想禁{}", store.model.champion_name(seat.ban_hover)), foe_hi()))
+            }
+            _ if banning && (!seat.me || seat.ban_hover == 0) => Some(("正在禁用".into(), foe_hi())),
+            _ if picking && seat.intent => Some(("未锁定".into(), fog())),
+            _ if picking && seat.champion == 0 => Some(("正在选择".into(), fog())),
+            _ if seat.intent => Some(("预选".into(), mist())),
+            _ => None,
+        };
+        let asked = seat.swaps.iter().find(|s| s.state == SwapState::Received);
         let position = text::position(&seat.position);
         div()
             .relative()
@@ -142,6 +152,10 @@ impl ChampSelect {
                 .border_color(gold())
             })
             .when(banning && seat.me, |d| d.border_1().border_color(foe()))
+            // 有人等你回应：整块变橙，和金色的“轮到谁”分得开
+            .when(asked.is_some(), |d| {
+                d.child(div().absolute().inset_0().bg(alpha(warn(), 0.26))).border_2().border_color(warn())
+            })
             .when(seat.me, |d| d.child(div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(gold())))
             .child(
                 row()
@@ -155,7 +169,8 @@ impl ChampSelect {
                             "" => d.child(bold(seat.floor.to_string(), px(20.)).text_color(if seat.me { gold() } else { fog() })),
                             _ => d
                                 .child(lane(&seat.position, px(20.), if seat.me { gold() } else { snow() }))
-                                .child(note(position).text_size(px(11.))),
+                                .child(note(position).text_size(px(11.)))
+                                .when(seat.autofilled, |d| d.child(note("补位").text_size(px(11.)).text_color(warn()))),
                         }
                     }))
                     .child(
@@ -173,62 +188,65 @@ impl ChampSelect {
                                     .gap(px(6.))
                                     .text_size(size::TINY)
                                     .text_color(fog())
-                                    .child(div().truncate().child(player))
-                                    .when(seat.intent, |d| {
-                                        d.child(div().flex_none().text_color(mist()).child(if picking {
-                                            "未锁定"
-                                        } else {
-                                            "预选"
-                                        }))
-                                    })
-                                    .when(banning && !seat.me, |d| {
-                                        let text = if seat.ban_hover > 0 {
-                                            format!("想禁{}", store.model.champion_name(seat.ban_hover))
-                                        } else {
-                                            "禁用中".into()
-                                        };
-                                        d.child(div().flex_none().text_color(foe_hi()).child(text))
-                                    })
-                                    .when(seat.autofilled, |d| d.child(div().flex_none().text_color(warn()).child("补位"))),
+                                    .when(!player.is_empty(), |d| d.child(div().truncate().child(player)))
+                                    .children(state.map(|(text, tint)| div().flex_none().text_color(tint).child(text))),
                             )
-                            .when(!seat.swaps.is_empty(), |d| {
-                                d.child(row().gap(px(4.)).pt(px(1.)).children(seat.swaps.iter().map(|s| self.swap(s, cx))))
-                            }),
+                            .children(asked.map(|s| {
+                                bold(format!("请求{}", s.kind.label()), px(13.)).whitespace_nowrap().text_color(warn())
+                            })),
                     )
+                    .when(!seat.swaps.is_empty(), |d| d.child(self.swaps(&seat.swaps, height, cx)))
                     .child(col().gap(px(4.)).children(seat.spells.iter().filter(|&&s| s > 0).map(|&s| spell(store, s, px(22.))))),
             )
     }
 
-    fn swap(&self, swap: &Swap, cx: &Context<Self>) -> AnyElement {
-        let busy = self.store.read(cx).model.ops.busy(OpKey::Swap(swap.id));
-        let kind = swap.kind.label();
-        let small = |id: SharedString, label: String, color: Rgba, verb: &'static str| {
-            row()
-                .id(id)
-                .h(px(20.))
-                .px(px(6.))
-                .rounded(px(4.))
-                .bg(alpha(ink0(), 0.72))
-                .text_size(px(11.))
-                .text_color(color)
-                .whitespace_nowrap()
-                .when(busy, |d| d.opacity(0.5))
-                .cursor_pointer()
-                .hover(|s| s.bg(ink3()))
-                .child(label)
-                .on_click(self.act(Intent::Swap { kind: swap.kind, id: swap.id, verb }))
+    /// 和这个人能做的交换，竖着排在右侧，占满座位的高度。有请求在途时只留和它有关的。
+    fn swaps(&self, swaps: &[Swap], seat: f32, cx: &Context<Self>) -> Div {
+        let ops = &self.store.read(cx).model.ops;
+        let busy = |s: &Swap| ops.busy(OpKey::Swap(s.id));
+        let of = |state| swaps.iter().find(move |s| s.state == state);
+        // (交换, 文字, 动作, 是不是主要的那个)
+        let list: Vec<(&Swap, &'static str, &'static str, bool)> = match () {
+            _ if of(SwapState::Received).is_some() => of(SwapState::Received)
+                .into_iter()
+                .flat_map(|s| [(s, "同意", "accept", true), (s, "拒绝", "decline", false)])
+                .collect(),
+            _ if of(SwapState::Sent).is_some() => {
+                of(SwapState::Sent).into_iter().map(|s| (s, "取消请求", "cancel", false)).collect()
+            }
+            _ => {
+                swaps.iter().filter(|s| s.state == SwapState::Available).map(|s| (s, s.kind.label(), "request", false)).collect()
+            }
         };
-        let id = |v: &str| SharedString::from(format!("swap-{}-{v}", swap.id));
-        match swap.state {
-            SwapState::Available => small(id("r"), kind.into(), fog(), "request").into_any_element(),
-            SwapState::Sent => small(id("c"), format!("等回应，取消{kind}"), warn(), "cancel").into_any_element(),
-            SwapState::Received => row()
-                .gap(px(4.))
-                .child(small(id("a"), format!("同意{kind}"), ally(), "accept"))
-                .child(small(id("d"), "拒绝".into(), foe_hi(), "decline"))
-                .into_any_element(),
-            SwapState::Busy => note("对方正在交换").into_any_element(),
-        }
+        let gap = 5.;
+        let count = list.len().max(1) as f32;
+        let height = ((seat - 10. - gap * (count - 1.)) / count).min(44.);
+        col().flex_none().w(px(80.)).gap(px(gap)).children(list.into_iter().map(|(s, label, verb, main)| {
+            let on = !busy(s);
+            row()
+                .id(SharedString::from(format!("swap-{}-{verb}", s.id)))
+                .h(px(height))
+                .justify_center()
+                .rounded(RADIUS_S)
+                .border_1()
+                .text_size(px(15.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .whitespace_nowrap()
+                .map(|d| match main {
+                    true => d.bg(warn()).border_color(warn()).text_color(ink0()),
+                    false => d.bg(alpha(ink3(), 0.94)).border_color(alpha(fog(), 0.7)).text_color(snow_hi()),
+                })
+                .when(verb == "cancel", |d| d.text_color(warn()).border_color(warn()))
+                .child(label)
+                .map(|d| match on {
+                    true => d
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(snow_hi()))
+                        .active(|s| s.opacity(0.8))
+                        .on_click(self.act(Intent::Swap { kind: s.kind, id: s.id, verb })),
+                    false => d.opacity(0.45),
+                })
+        }))
     }
 
     fn enemy(&self, seat: &Seat, height: f32, cx: &Context<Self>) -> Div {
@@ -238,7 +256,6 @@ impl ChampSelect {
         let label = match store.model.champion_name(seat.champion) {
             "" if seat.acting == Some(Acting::Ban) => "正在禁用",
             "" if picking => "正在选择",
-            "" => "未亮出",
             n => n,
         };
         div()
@@ -257,7 +274,10 @@ impl ChampSelect {
                     .px(px(14.))
                     .justify_end()
                     .gap(px(10.))
-                    .child(bold(label.to_string(), px(15.)).text_color(if seat.locked { snow() } else { mist() }))
+                    .children(
+                        (!label.is_empty())
+                            .then(|| bold(label.to_string(), px(15.)).text_color(if seat.locked { snow() } else { mist() })),
+                    )
                     .child(note(seat.floor.to_string()).text_color(mist())),
             )
     }
@@ -291,8 +311,8 @@ impl ChampSelect {
                         .rounded(RADIUS)
                         .overflow_hidden()
                         .bg(ink1())
-                        .border_2()
-                        .border_color(if on { gold() } else { ink3() })
+                        .border_4()
+                        .border_color(if on { gold().into() } else { alpha(ink3(), 0.6) })
                         .children(store.champion_tile(id, 0).map(|i| cover(i).rounded(RADIUS)))
                         .child(fade_up(ink0(), 0.05, 0.5))
                         .child(
@@ -305,21 +325,6 @@ impl ChampSelect {
                                 .child(note(title).truncate())
                                 .child(bold(model.champion_name(id).to_string(), px(23.)).truncate().text_color(snow_hi())),
                         )
-                        .when(on, |d| {
-                            d.child(
-                                div()
-                                    .absolute()
-                                    .top(px(12.))
-                                    .right(px(12.))
-                                    .px(px(10.))
-                                    .py(px(3.))
-                                    .rounded(RADIUS_S)
-                                    .bg(gold())
-                                    .text_size(px(12.))
-                                    .text_color(gold_ink())
-                                    .child("已点中"),
-                            )
-                        })
                         .when(can, |d| {
                             d.cursor_pointer()
                                 .when(!on, |d| d.hover(|s| s.border_color(snow())))
@@ -343,21 +348,10 @@ impl ChampSelect {
                 })
                 .collect()
         };
-        col()
-            .size_full()
-            .gap(GAP)
-            .child(
-                row()
-                    .items_end()
-                    .justify_between()
-                    .child(bold(if waiting { "正在读取发给你的英雄…" } else { "从这几张里选一个" }, px(18.)))
-                    .child(note("没选的会放进备战席，之后还能换")),
-            )
-            .child(div().flex().flex_1().min_h_0().gap(GAP).children(faces))
-            .into_any_element()
+        div().flex().size_full().gap(GAP).children(faces).into_any_element()
     }
 
-    /// 备战席一排。不能换的压暗，并说明为什么。
+    /// 备战席一排。不能换的压暗。
     fn bench(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let store = self.store.read(cx);
         let model = &store.model;
@@ -367,41 +361,49 @@ impl ChampSelect {
         }
         let busy = model.bench_busy();
         let chosen = board.my_action.is_none() && board.me().is_some_and(|m| m.champion > 0);
-        let hint = match () {
-            _ if busy => "正在换…",
-            _ if session.bench_champions.is_empty() => "还空着，大家没选的英雄会放到这里",
-            _ if !chosen => "先选定自己的英雄，才能来换",
-            _ if board.form == Form::Cards && board.stage != Stage::Finalizing => "现在只能换自己那几张，全员选定后都能换",
-            _ => "点头像直接换",
-        };
+        let holes = 5usize.saturating_sub(session.bench_champions.len());
         let rerolls = model.rerolls();
         Some(
             panel()
                 .flex()
                 .items_center()
                 .flex_none()
-                .min_h(px(68.))
+                .min_h(px(88.))
                 .px(px(14.))
-                .py(px(10.))
+                .py(px(12.))
                 .gap(px(14.))
                 .child(bold("备战席", px(15.)).flex_none())
-                .child(row().flex_wrap().flex_1().min_w_0().gap(px(8.)).children(session.bench_champions.iter().map(|b| {
-                    let id = b.champion_id;
-                    let open = model.bench_open(id) && !busy;
-                    champion(store, id, px(46.))
-                        .id(("bench", id as u64))
-                        .when(!open, |d| d.opacity(0.35))
-                        .when(open, |d| d.cursor_pointer().hover(|s| s.opacity(0.75)).on_click(self.act(Intent::Bench(id))))
-                })))
-                .child(note(hint).flex_none())
+                .child(
+                    row()
+                        .flex_wrap()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(8.))
+                        .children(session.bench_champions.iter().map(|b| {
+                            let id = b.champion_id;
+                            let open = model.bench_open(id) && !busy;
+                            champion(store, id, px(64.))
+                                .id(("bench", id as u64))
+                                .when(!open, |d| d.opacity(0.35))
+                                .when(open, |d| {
+                                    d.cursor_pointer().hover(|s| s.opacity(0.75)).on_click(self.act(Intent::Bench(id)))
+                                })
+                        }))
+                        .children((0..holes).map(|_| {
+                            div().size(px(64.)).flex_none().rounded(px(4.)).border_1().border_color(alpha(fog(), 0.18))
+                        })),
+                )
                 .when(rerolls > 0, |d| {
                     let ready = chosen && !model.ops.busy(OpKey::Reroll);
-                    d.child(button(
-                        "reroll",
-                        format!("重随（剩 {rerolls} 次）"),
-                        Tone::Outline,
-                        ready.then(|| self.act(Intent::Reroll)),
-                    ))
+                    d.child(
+                        button("reroll", "重随", Tone::Outline, ready.then(|| self.act(Intent::Reroll)))
+                            .h(px(64.))
+                            .w(px(116.))
+                            .flex_col()
+                            .text_size(px(18.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(note(format!("剩 {rerolls} 次"))),
+                    )
                 })
                 .into_any_element(),
         )
@@ -421,14 +423,7 @@ impl ChampSelect {
                 .border_1()
                 .border_color(warn())
                 .bg(alpha(rgb(0x2b1c10), 0.92))
-                .child(
-                    col()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(4.))
-                        .child(bold("请到官方界面里选", px(20.)).text_color(warn()))
-                        .child(note(format!("{why}。倒计时还在走，切过去选完再回来就行"))),
-                )
+                .child(bold(format!("{why}，请到官方界面选"), px(20.)).flex_1().min_w_0().text_color(warn()))
                 .child(hero_button(
                     "way-out",
                     if opening { "正在打开…" } else { "切回官方界面" },
@@ -468,8 +463,14 @@ impl ChampSelect {
                             .px(px(4.))
                             .truncate()
                             .text_size(px(11.))
-                            .text_color(if on { snow() } else { fog() })
-                            .child(if usable { s.name.clone() } else { "未拥有".into() }),
+                            .text_color(if on {
+                                snow()
+                            } else if usable {
+                                fog()
+                            } else {
+                                mist()
+                            })
+                            .child(s.name.clone()),
                     )
                     .when(usable && !on, |d| d.cursor_pointer().hover(|s| s.opacity(0.8)).on_click(self.act(Intent::Skin(s.id))))
             })))
@@ -478,7 +479,7 @@ impl ChampSelect {
 
     // ------------------------------------------------------------ 选中的英雄与主操作
 
-    /// 压在原画上的一行：左边是谁、下一步会发生什么，右边是唯一的大按钮。
+    /// 压在原画上的一行：左边是谁，右边是唯一的大按钮。
     fn headline(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
         let model = &store.model;
@@ -492,30 +493,18 @@ impl ChampSelect {
         let me = board.me();
         let skin = me.and_then(|m| current_skin(&model.skins, m)).map(|s| s.name.clone());
         let skin = skin.unwrap_or_else(|| model.champion_name(me.map_or(0, |m| m.champion)).to_string());
-        let (title, hint, tint): (String, SharedString, Rgba) = match board.stage {
-            _ if locked && board.form != Form::Grid => (skin, "还能和备战席交换，也可以调整皮肤和技能".into(), snow()),
-            _ if locked => (skin, "可以继续调整皮肤、符文和召唤师技能".into(), snow()),
-            Stage::Planning if selected > 0 => (name.clone(), "已亮给队友，之后仍可更换".into(), snow()),
-            Stage::Planning => ("亮出你想玩的英雄".into(), "队友会看到，不会锁定".into(), snow()),
-            Stage::MyBan if board.wanted_by_ally(selected) => (name.clone(), "注意：有队友想玩这个英雄".into(), warn()),
-            Stage::MyBan if selected > 0 => (name.clone(), "确认后本局双方都不能使用".into(), snow()),
-            Stage::MyBan => ("选一个英雄禁用".into(), "轮到你了".into(), snow()),
-            Stage::MyPick if selected > 0 && board.taken(selected) => (name.clone(), "已被禁用或选走，请换一个".into(), foe_hi()),
-            Stage::MyPick if board.form == Form::Cards && selected > 0 => {
-                (name.clone(), "点右边按钮确定，没选的会进备战席".into(), snow())
-            }
-            Stage::MyPick if board.form == Form::Cards => ("先点一张卡片".into(), "点了只是高亮，确定后才提交".into(), snow()),
-            Stage::MyPick if selected > 0 => (name.clone(), "确认后不能反悔".into(), snow()),
-            Stage::MyPick => ("选择你的英雄".into(), "轮到你了".into(), snow()),
-            _ if selected > 0 => (name.clone(), "预选中，还没轮到你".into(), snow()),
-            _ => ("还没轮到你".into(), "可以先预选".into(), fog()),
+        let title = if locked { skin } else { name };
+        // 只有两件事值得写出来：选不了，和会误伤队友
+        let warning = match board.stage {
+            Stage::MyBan if board.wanted_by_ally(selected) => Some(("队友预选", warn())),
+            Stage::MyPick if selected > 0 && board.taken(selected) => Some(("已被禁用或选走", foe_hi())),
+            _ => None,
         };
-        // 只是停在上面看看：名字跟着背景走，同时说明现在选中的是谁
+        // 只是停在上面看看：名字跟着背景走，颜色压暗，和选中的分开
         let peek = store.preview.filter(|&p| p > 0 && p != selected && !locked).map(|p| model.champion_name(p).to_string());
-        let (title, hint, tint) = match peek {
-            Some(peek) if selected > 0 => (peek, format!("现在选中的是{name}，点一下可以换").into(), fog()),
-            Some(peek) => (peek, hint, tint),
-            None => (title, hint, tint),
+        let (title, warning, tint) = match peek {
+            Some(peek) => (peek, None, fog()),
+            None => (title, warning, snow_hi()),
         };
         let tone = if banning { Tone::Danger } else { Tone::Gold };
         let verb = match board.form {
@@ -531,11 +520,11 @@ impl ChampSelect {
         let quit = if self.confirm_quit {
             row()
                 .gap(px(8.))
-                .child(note("退出会受到排队惩罚").text_color(warn()))
+                .child(note("会受排队惩罚").text_color(warn()))
                 .child(button("quit-yes", "确定退出", Tone::Danger, Some(self.act(Intent::Dodge))))
                 .child(button(
                     "quit-no",
-                    "留下",
+                    "取消",
                     Tone::Outline,
                     Some(Box::new(cx.listener(|this, _, _, cx| {
                         this.confirm_quit = false;
@@ -570,8 +559,8 @@ impl ChampSelect {
                     .relative()
                     .flex_1()
                     .min_w_0()
-                    .child(loud(title, px(50.)).truncate().text_color(snow_hi()))
-                    .child(div().text_color(tint).truncate().child(hint)),
+                    .children(warning.map(|(text, tint)| bold(text, px(17.)).text_color(tint)))
+                    .child(loud(title, px(64.)).truncate().text_color(tint)),
             )
             .child(quit)
             .when(!locked, |d| d.child(action.w(px(210.)).h(px(68.)).text_size(px(33.))))
@@ -663,7 +652,6 @@ impl ChampSelect {
                     col()
                         .size_full()
                         .justify_between()
-                        .child(note("我的配置"))
                         .child(row().gap(px(8.)).children((0..2).map(|slot| {
                             row()
                                 .id(("slot", slot as u64))
@@ -766,7 +754,7 @@ impl Render for ChampSelect {
         let centre = match &locked {
             Some(me) => self.skin_strip(me, cx),
             None if board.form == Form::Grid => table(GRID, div().into_any_element()),
-            None => table(0.46, self.cards_panel(cx)),
+            None => table(0.52, self.cards_panel(cx)),
         };
         let (bench, way_out) = (self.bench(cx), self.way_out(cx));
         col().size_full().relative().child(self.header(cx)).child(
@@ -830,7 +818,6 @@ impl Render for Countdown {
             Stage::Planning => "预选英雄".into(),
             Stage::MyBan => "轮到你禁用".into(),
             Stage::WaitBan => "禁用进行中".into(),
-            Stage::MyPick if board.form == Form::Cards => "选一张英雄卡片".into(),
             Stage::MyPick => "轮到你选择".into(),
             Stage::WaitPick if board.form != Form::Grid => "等待队友选定".into(),
             Stage::WaitPick => {

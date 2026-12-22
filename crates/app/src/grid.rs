@@ -40,7 +40,7 @@ pub struct Grid {
 
 impl Grid {
     pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| TextInput::new("搜英雄，可用拼音", cx));
+        let search = cx.new(|cx| TextInput::new("搜英雄", cx));
         cx.observe(&store, |this: &mut Self, store, cx| {
             if store.read(cx).model.board.is_none() {
                 this.role = "";
@@ -162,9 +162,7 @@ impl Grid {
                 .flex_1()
                 .items_center()
                 .justify_center()
-                .gap(px(6.))
                 .child(bold("没有符合条件的英雄", px(20.)).text_color(fog()))
-                .child(note("换个关键词，或者打开“含未拥有”"))
                 .into_any_element()
         } else {
             let (this, scroll) = (cx.entity(), self.scroll.clone());

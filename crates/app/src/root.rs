@@ -166,9 +166,6 @@ impl Root {
                     .child(tab("商城", Tab::Shop))
             })
             .child(div().flex_1())
-            .when(model.connected && model.ux.yielded, |d| {
-                d.child(note("官方界面又自己弹出来了，这会儿不再动它，两边都能操作").text_color(warn()).pr(px(16.)))
-            })
             .children(model.me.as_ref().filter(|_| model.connected).map(|m| {
                 let rank = model.ranked.queues.iter().find(|r| r.queue_type == "RANKED_SOLO_5x5");
                 row()
@@ -185,8 +182,12 @@ impl Root {
                     }))
             }))
             .when(official && model.connected, |d| {
-                let label = if model.ux.mode == UxMode::Official { "关掉官方界面" } else { "再试着关掉官方界面" };
-                d.child(button("take-over", label, Tone::Gold, Some(self.act(Intent::TakeOver))).h(px(30.)).mr(px(8.)).occlude())
+                d.child(
+                    button("take-over", "关掉官方界面", Tone::Gold, Some(self.act(Intent::TakeOver)))
+                        .h(px(30.))
+                        .mr(px(8.))
+                        .occlude(),
+                )
             })
             .child(hand_back)
             .child(div().w(px(12.)))
@@ -197,14 +198,12 @@ impl Root {
         let model = &self.store.read(cx).model;
         let steps = [("打开客户端", model.client_running), ("连上后台", model.connected), ("登录完成", model.me.is_some())];
         let now = steps.iter().position(|s| !s.1).unwrap_or(steps.len());
-        let (title, detail) = match now {
-            _ if model.ux_unreadable && !model.connected => {
-                ("权限不够", "客户端是以管理员身份运行的，RustLeague 也要用管理员身份才能连上它")
-            }
-            0 if model.ever_connected => ("客户端已退出", "重新用 WeGame 启动后会自动连上"),
-            0 => ("等你打开游戏", "用 WeGame 照常启动英雄联盟并登录，这里会自动接上"),
-            1 => ("正在连接", "客户端已经在运行，通常几秒就好"),
-            _ => ("等待登录", "登录完成后自动进入大厅"),
+        let title = match now {
+            _ if model.ux_unreadable && !model.connected => "需要管理员权限",
+            0 if model.ever_connected => "客户端已退出",
+            0 => "等待客户端启动",
+            1 => "正在连接",
+            _ => "等待登录",
         };
         let elevate = (model.ux_unreadable && !model.connected).then(|| {
             row().pt(px(20.)).child(hero_button(
@@ -233,7 +232,6 @@ impl Root {
                     .text_color(alpha(gold(), 0.07)),
             )
             .child(loud(title, px(84.)).text_color(snow_hi()))
-            .child(div().text_size(size::LEAD).text_color(fog()).child(detail))
             .children(elevate)
             .child(row().pt(px(36.)).gap(px(20.)).children(steps.iter().enumerate().map(|(i, (label, done))| {
                 let tint = if *done {

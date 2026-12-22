@@ -1429,26 +1429,35 @@ impl World {
         if !self.res.contains_key("/lol-lobby/v2/lobby") {
             self.create_lobby(&json!({ "queueId": 420 }));
         }
-        let hall = matches!(scene, "cards" | "bench" | "odd" | "nocards");
+        let hall = matches!(scene, "cards" | "bench" | "swap" | "odd" | "nocards");
         if hall && self.queue() != 2400 {
             self.create_lobby(&json!({ "queueId": 2400 }));
         }
         match scene {
-            "cards" | "bench" | "odd" | "nocards" => {
+            "cards" | "bench" | "swap" | "odd" | "nocards" => {
+                let settled = matches!(scene, "bench" | "swap");
                 self.begin_draft(now, false);
-                let last = if scene == "bench" { 4 } else { 2 };
+                let last = if settled { 4 } else { 2 };
                 for cell in [0, 1, 3, 4].into_iter().take(last) {
                     self.bot_move(cell, self.bot_choice(cell, 0), true);
                 }
                 if let Some(d) = &mut self.cs {
                     d.frozen = freeze;
-                    d.bot_moves.retain(|m| scene != "bench" && m.1 > 1);
+                    d.bot_moves.retain(|m| !settled && m.1 > 1);
                 }
-                if scene == "bench" {
+                if settled {
                     self.next_stage(now);
                     if let Some(a) = self.cs.as_mut().and_then(|d| d.aram.as_mut()) {
                         a.rerolls = 1;
                     }
+                }
+                // 一个队友想和你换，你又向另一个发了请求
+                if scene == "swap"
+                    && let Some(d) = &mut self.cs
+                {
+                    let until = now + Duration::from_secs(600);
+                    d.swaps.insert(101, ("RECEIVED", until));
+                    d.swaps.insert(103, ("SENT", until));
                 }
                 if scene == "odd"
                     && let Some(d) = &mut self.cs

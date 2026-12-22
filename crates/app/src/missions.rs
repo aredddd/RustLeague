@@ -105,6 +105,7 @@ impl MissionsView {
     ) -> Div {
         let picked = self.picks.get(owner).cloned().unwrap_or_default();
         let ready = !picked.is_empty();
+        let count = picked.len();
         let kind = make(picked);
         panel()
             .p(px(16.))
@@ -117,7 +118,7 @@ impl MissionsView {
                 row()
                     .gap(px(12.))
                     .child(div().flex_1().min_w_0().truncate().child(bold(title, px(19.))))
-                    .child(note(if ready { String::new() } else { format!("先选 {max} 份") }).text_color(warn()))
+                    .child(bold(format!("{count} / {max}"), px(15.)).text_color(if ready { snow() } else { warn() }))
                     .child(button(
                         SharedString::from(format!("claim-{owner}")),
                         "领取…",
@@ -251,18 +252,15 @@ impl MissionsView {
     fn pass(&self, cx: &Context<Self>) -> Div {
         let model = &self.store.read(cx).model;
         let base = panel().w(px(420.)).flex_none().h_full().flex().flex_col().overflow_hidden();
-        let web = row()
-            .flex_none()
-            .p(px(16.))
-            .gap(px(10.))
-            .border_t_1()
-            .border_color(ink2())
-            .child(div().flex_1().min_w_0().child(note("网页活动、购买通行证不在这里做")))
-            .child(button("web", "浏览器打开活动页", Tone::Outline, Some(Box::new(|_, _, cx| cx.open_url(SITE)))))
-            .child(button("event-official", "官方界面", Tone::Outline, Some(self.act(Intent::HandBack))));
+        let web = row().flex_none().p(px(16.)).gap(px(10.)).border_t_1().border_color(ink2()).justify_end().child(button(
+            "web",
+            "网页活动",
+            Tone::Outline,
+            Some(Box::new(|_, _, cx| cx.open_url(SITE))),
+        ));
         let Some(event) = model.goods.events.iter().find(|e| Some(&e.event_id) == self.event.as_ref()) else {
             let text = if *model.goods.load(Section::Missions) == Load::Ready {
-                "现在没有进行中的活动"
+                "没有进行中的活动"
             } else {
                 "正在读取活动…"
             };
@@ -320,7 +318,7 @@ impl MissionsView {
                         )
                         .child(button(
                             "claim-all",
-                            if ready > 0 { format!("全部领取 {ready}…") } else { "没有可领的".into() },
+                            if ready > 0 { format!("全部领取 {ready}…") } else { "全部领取".into() },
                             if ready > 0 { Tone::Gold } else { Tone::Quiet },
                             claim,
                         )),

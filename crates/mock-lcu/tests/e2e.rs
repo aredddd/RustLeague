@@ -246,7 +246,7 @@ async fn hextech_aram_cards_bench_and_start() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unusable_champ_select_offers_a_way_out() {
-    for (scene, word) in [("nocards", "卡片"), ("odd", "不认识")] {
+    for (scene, word) in [("nocards", "卡片"), ("odd", "不支持")] {
         let mut rig = Rig::new(scene, fast(1.0)).await;
         rig.reach_lobby().await;
         rig.mock.jump(scene, true);

@@ -40,13 +40,7 @@ impl LobbyView {
         let penalty = cx.new(|cx| {
             Ticker::new(store.clone(), cx, |s| {
                 let (why, left) = s.model.penalty(s.now()).filter(|p| p.1 > 0)?;
-                Some(
-                    row()
-                        .gap(px(14.))
-                        .child(bold(text::clock(left), px(34.)).text_color(warn()))
-                        .child(col().gap(px(2.)).child("暂时不能排队").child(note(why)))
-                        .into_any_element(),
-                )
+                Some(row().gap(px(14.)).child(bold(text::clock(left), px(34.)).text_color(warn())).child(why).into_any_element())
             })
         });
         Self { store, timer, penalty }
@@ -79,13 +73,11 @@ impl LobbyView {
             .gap(px(14.))
             .when(empty, |d| {
                 d.child(
-                    col().flex_1().justify_center().items_center().gap(px(8.)).child(bold("现在没有开放的模式", px(22.))).child(
-                        note(if model.queues.is_empty() {
-                            "正在向客户端读取…"
-                        } else {
-                            "可能在维护，稍后再看看"
-                        }),
-                    ),
+                    col()
+                        .flex_1()
+                        .justify_center()
+                        .items_center()
+                        .child(bold(if model.queues.is_empty() { "正在读取模式…" } else { "现在没有开放的模式" }, px(22.))),
                 )
             })
             .when(!ranked.is_empty(), |d| {
@@ -132,8 +124,7 @@ impl LobbyView {
                                 .right(px(18.))
                                 .bottom(px(14.))
                                 .gap(px(1.))
-                                .child(bold(title(q), px(21.)).truncate().text_color(snow_hi()))
-                                .child(note(text::pitch(q.id)).truncate()),
+                                .child(bold(title(q), px(24.)).truncate().text_color(snow_hi())),
                         )
                     }))
                     // 最后一行不满时补空位，海报宽度保持一致
@@ -148,7 +139,7 @@ impl LobbyView {
                     .rounded(RADIUS)
                     .bg(glass())
                     .child(bold("自定义房间", px(15.)))
-                    .child(note("一个人也能进选人，适合先熟悉界面").flex_1())
+                    .child(div().flex_1())
                     .child(button("draft", "征召", Tone::Outline, open(Intent::CreateCustom { draft: true })))
                     .child(button("blind", "盲选", Tone::Outline, open(Intent::CreateCustom { draft: false }))),
             )
@@ -175,7 +166,7 @@ impl LobbyView {
                                 .gap(px(10.))
                                 .child(bold(text::rank(&r.tier, &r.division), px(15.)).text_color(tier_color(&r.tier)))
                                 .child(bold(format!("{} 胜点", r.league_points), px(15.))),
-                            None => row().child(note("还没有段位，打几局就会定级")),
+                            None => row().child(note("未定级")),
                         },
                     ),
                 )
@@ -245,7 +236,7 @@ impl LobbyView {
                     .child(note(format!("{} 级{}", m.summoner_level, if m.is_leader { "，房主" } else { "" })))
                     .when(lobby.game_config.show_position_selector, |d| {
                         d.child(row().h(px(26.)).pt(px(6.)).gap(px(10.)).map(|d| match places.is_empty() {
-                            true => d.child(note("还没选位置").text_color(warn())),
+                            true => d.child(note("未选位置").text_color(warn())),
                             false => d.children(places.iter().map(|p| {
                                 row()
                                     .gap(px(5.))
@@ -348,16 +339,12 @@ impl LobbyView {
             let ready =
                 leader && !punished && !model.ops.busy(OpKey::StartSearch) && (config.is_custom || lobby.can_start_activity);
             let intent = if config.is_custom { Intent::StartCustom } else { Intent::StartSearch };
-            let label = if config.is_custom { "进入选人" } else { "开始匹配" };
+            let label = match () {
+                _ if !leader => "等待房主",
+                _ if config.is_custom => "进入选人",
+                _ => "开始匹配",
+            };
             hero_button("start", label, Tone::Gold, ready.then(|| self.act(intent))).w(px(300.)).h(px(84.)).text_size(px(38.))
-        };
-        // 按钮左边只说一句：为什么不能开始，或者现在该做什么
-        let hint = match () {
-            _ if !leader => ("等房主开始", fog()),
-            _ if blocked.is_some() => (blocked.unwrap_or_default(), warn()),
-            _ if config.is_custom => ("人不齐也能进选人", fog()),
-            _ if members.len() < max => ("现在就能开始，也可以先从右边邀请好友", fog()),
-            _ => ("人齐了", fog()),
         };
         let deck = row().flex_none().min_h(px(116.)).px(EDGE).py(px(16.)).gap(px(24.)).bg(glass()).map(|d| {
             if searching {
@@ -367,8 +354,8 @@ impl LobbyView {
                         col()
                             .flex_1()
                             .gap(px(2.))
-                            .child(bold("正在找对手", px(18.)))
-                            .child(note(format!("预计 {}，找到后会弹到最前面，由你点接受", text::clock(estimate)))),
+                            .child(bold("正在匹配", px(18.)))
+                            .child(note(format!("预计 {}", text::clock(estimate)))),
                     )
                     .child(
                         hero_button(
@@ -382,8 +369,10 @@ impl LobbyView {
                     )
             } else {
                 d.when(config.show_position_selector, |d| d.child(self.positions(lobby, searching)))
-                    .child(div().flex_1().min_w_0().flex().justify_end().text_right().map(|d| {
-                        if punished { d.child(self.penalty.clone()) } else { d.child(div().text_color(hint.1).child(hint.0)) }
+                    .child(div().flex_1().min_w_0().flex().justify_end().text_right().map(|d| match blocked {
+                        _ if punished => d.child(self.penalty.clone()),
+                        Some(why) => d.child(div().text_color(warn()).child(why)),
+                        None => d,
                     }))
                     .child(start)
             }
@@ -405,8 +394,8 @@ impl LobbyView {
                                     .child(bold(text::rank(&r.tier, &r.division), px(17.)).text_color(tier_color(&r.tier)))
                                     .child(bold(format!("{} 胜点", r.league_points), px(17.)))
                                     .child(note(format!("{} 胜 {} 负", r.wins, r.losses))),
-                                None if config.is_custom => row().child(note("召唤师峡谷")),
-                                None => row().child(note(text::pitch(config.queue_id))),
+                                None if !kind.is_empty() => row().child(note("未定级")),
+                                None => row(),
                             },
                         ),
                     )
@@ -416,7 +405,7 @@ impl LobbyView {
             )
             .child(div().flex_1())
             .when(!waiting.is_empty(), |d| {
-                d.child(note(format!("已邀请，等待回应：{}", waiting.join("、"))).px(EDGE).pb(px(10.)).text_color(warn()))
+                d.child(note(format!("已邀请：{}", waiting.join("、"))).px(EDGE).pb(px(10.)).text_color(warn()))
             })
             .child(
                 div()
@@ -425,15 +414,20 @@ impl LobbyView {
                     .pb(px(20.))
                     .gap(px(12.))
                     .children(members.iter().take(5).map(|m| self.member(lobby, m, cx)))
-                    .children((members.len()..max).map(|_| {
+                    .children((members.len()..max).map(|i| {
+                        // 点空位就把光标放进好友搜索框
+                        let store = self.store.clone();
                         slot()
+                            .id(("empty", i))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(alpha(ink2(), 0.7)).border_color(fog()))
+                            .on_click(move |_, _, cx| store.update(cx, |s, cx| s.seek_friend(cx)))
                             .justify_center()
                             .bg(alpha(ink0(), 0.45))
                             .border_1()
                             .border_dashed()
                             .border_color(alpha(fog(), 0.3))
-                            .child(bold("+", px(34.)).text_color(alpha(fog(), 0.6)))
-                            .child(note("从右边邀请好友"))
+                            .child(bold("+", px(48.)).text_color(alpha(fog(), 0.7)))
                     })),
             )
             .child(deck)

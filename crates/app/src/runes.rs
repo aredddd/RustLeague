@@ -173,7 +173,7 @@ impl Render for RuneEditor {
             .child(bold(if page_id > 0 { "编辑符文页" } else { "新建符文页" }, size::TITLE))
             .child(row().w(px(260.)).h(px(34.)).px(px(12.)).rounded(RADIUS_S).bg(ink2()).child(self.name.clone()))
             .child(div().flex_1())
-            .when(left > 0, |r| r.child(note(format!("还差 {left} 个没选")).text_color(warn())))
+            .when(left > 0, |r| r.child(note(format!("还差 {left} 个")).text_color(warn())))
             .when(deletable, |r| {
                 r.child(button(
                     "delete",
@@ -203,7 +203,7 @@ impl Render for RuneEditor {
         let second_col = col()
             .flex_1()
             .gap(px(18.))
-            .child(col().gap(px(8.)).child(note("副系，从不同行选两个")).child(self.styles(true, cx)))
+            .child(col().gap(px(8.)).child(note("副系")).child(self.styles(true, cx)))
             .children(
                 second.iter().enumerate().skip(1).map(|(i, r)| self.perks("second", i, r, 34., |p| d.second.contains(&p), cx)),
             )

@@ -157,7 +157,7 @@ fn tray(cx: &mut App) -> anyhow::Result<TrayIcon> {
     let open = MenuItem::new("打开 RustLeague", true, None);
     let official = MenuItem::new("切回官方界面", true, None);
     let quit = MenuItem::new("退出并恢复官方界面", true, None);
-    let keep = CheckMenuItem::new("官方界面只收起不关闭（多占内存）", true, keep_file().exists(), None);
+    let keep = CheckMenuItem::new("官方界面只收起不关闭", true, keep_file().exists(), None);
     menu.append_items(&[&open, &official, &keep, &PredefinedMenuItem::separator(), &quit])?;
 
     let (tx, rx) = async_channel::unbounded();

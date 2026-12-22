@@ -22,11 +22,11 @@ pub struct ChatBox {
 
 impl ChatBox {
     pub fn room(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
-        Self::new(store, None, "和队友说点什么，回车发送", cx)
+        Self::new(store, None, "发消息", cx)
     }
 
     pub fn direct(store: Entity<Store>, target: String, cx: &mut Context<Self>) -> Self {
-        Self::new(store, Some(target), "回车发送", cx)
+        Self::new(store, Some(target), "发消息", cx)
     }
 
     fn new(store: Entity<Store>, target: Option<String>, hint: &'static str, cx: &mut Context<Self>) -> Self {
@@ -113,9 +113,7 @@ impl Render for ChatBox {
                     .gap(px(3.))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .when(lines.is_empty(), |d| {
-                        d.child(note(if conversation.is_some() { "还没有消息" } else { "正在进入聊天室…" }))
-                    })
+                    .when(conversation.is_none(), |d| d.child(note("正在进入聊天室…")))
                     .children(lines),
             )
             .child(

@@ -20,7 +20,7 @@ impl After {
         Box::new(move |_, _, cx| store.update(cx, |s, cx| s.act(intent.clone(), cx)))
     }
 
-    fn message(&self, title: &'static str, detail: &'static str, action: Option<gpui::AnyElement>) -> gpui::Div {
+    fn message(&self, title: &'static str, action: Option<gpui::AnyElement>) -> gpui::Div {
         col()
             .size_full()
             .justify_end()
@@ -28,7 +28,6 @@ impl After {
             .pb(px(72.))
             .gap(px(10.))
             .child(loud(title, px(84.)).text_color(snow_hi()))
-            .child(div().text_size(size::LEAD).text_color(fog()).child(detail))
             .children(action.map(|a| row().pt(px(20.)).child(a)))
     }
 }
@@ -39,35 +38,29 @@ impl Render for After {
         let model = &store.model;
         let free = |key| !model.ops.busy(key);
         match model.phase {
-            Phase::GameStart => return self.message("正在进入游戏", "游戏窗口马上出现", None),
-            Phase::InGame => return self.message("对局进行中", "这里已停止刷新，打完会自动回来", None),
+            Phase::GameStart => return self.message("正在进入游戏", None),
+            Phase::InGame => return self.message("对局进行中", None),
             Phase::Reconnect => {
                 let b =
                     hero_button("reconnect", "重新连接", Tone::Gold, free(OpKey::Reconnect).then(|| self.act(Intent::Reconnect)));
-                return self.message("对局还在继续", "你和游戏断开了", Some(b.into_any_element()));
+                return self.message("和游戏断开了", Some(b.into_any_element()));
             }
             Phase::Failed => {
-                return self.message("游戏没有启动成功", "可以点右上角切回官方界面，让它来修复", None);
+                let b =
+                    hero_button("repair", "切回官方界面", Tone::Gold, free(OpKey::ShowUx).then(|| self.act(Intent::HandBack)));
+                return self.message("游戏没有启动成功", Some(b.into_any_element()));
             }
-            Phase::WaitingForStats => return self.message("正在等待结算", "通常几秒就好", None),
+            Phase::WaitingForStats => return self.message("正在等待结算", None),
             _ => {}
         }
         let again = hero_button("again", "再来一局", Tone::Gold, free(OpKey::PlayAgain).then(|| self.act(Intent::PlayAgain)));
-        let skip = model.honor_step.as_ref().map(|_| {
-            row()
-                .gap(px(14.))
-                .px(px(18.))
-                .h(px(56.))
-                .rounded(RADIUS)
-                .bg(glass())
-                .child(div().flex_1().text_color(fog()).child("点赞环节暂时要在官方界面完成，也可以直接跳过"))
-                .child(button("skip", "跳过点赞", Tone::Outline, free(OpKey::SkipHonor).then(|| self.act(Intent::SkipHonor))))
-        });
+        let skip = model
+            .honor_step
+            .as_ref()
+            .map(|_| hero_button("skip", "跳过点赞", Tone::Outline, free(OpKey::SkipHonor).then(|| self.act(Intent::SkipHonor))));
         let Some(eog) = &model.eog else {
-            return col()
-                .size_full()
-                .child(self.message("对局结束", "正在读取结算数据", Some(again.into_any_element())))
-                .children(skip);
+            let both = row().gap(px(12.)).child(again).children(skip);
+            return self.message("对局结束", Some(both.into_any_element()));
         };
         let sides = score::from_eog(eog);
         let won = sides.iter().any(|s| s.ours && s.won);
@@ -121,10 +114,11 @@ impl Render for After {
             )
             .child(div().id("eog").flex_1().min_h_0().overflow_y_scroll().px(EDGE).child(score::table(store, &sides, false)))
             .child(
-                col().flex_none().px(EDGE).pt(px(14.)).pb(px(22.)).gap(px(12.)).children(skip).child(
+                col().flex_none().px(EDGE).pt(px(14.)).pb(px(22.)).child(
                     row()
                         .justify_end()
                         .gap(px(12.))
+                        .children(skip)
                         .child(hero_button("home", "回到大厅", Tone::Outline, Some(self.act(Intent::LeaveLobby))))
                         .child(again),
                 ),

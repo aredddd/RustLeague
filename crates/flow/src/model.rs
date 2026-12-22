@@ -855,7 +855,7 @@ impl Model {
             None => {}
         }
         if was != UxMode::GaveUp && self.ux.mode == UxMode::GaveUp {
-            self.error("官方界面关了两次都又回来，已经停手，不再动它。两个界面可以同时用。".into(), now);
+            self.error("官方界面没能关掉".into(), now);
         }
     }
 
@@ -870,7 +870,7 @@ impl Model {
                 self.ux.take_over();
                 self.guard_ux(now, f);
                 if self.ux_running && !self.ux.in_calm() {
-                    let text = "现在关掉官方界面可能被当成退出，先替你收起，回到大厅再关";
+                    let text = "官方界面已收起";
                     self.toast(ToastKind::Info, text.into(), now);
                 }
             }
@@ -1141,7 +1141,7 @@ impl Model {
         }
         if s.actions.iter().flatten().filter(mine).any(|a| a.is_in_progress && !a.completed && !KNOWN.contains(&a.kind.as_str()))
         {
-            return Some("这个模式要你做的选择，RustLeague 还不认识");
+            return Some("暂不支持这个模式");
         }
         if now < self.select_at + PATIENCE {
             return None;
@@ -1150,10 +1150,10 @@ impl Model {
         let empty = board.me().is_none_or(|m| m.champion == 0);
         let no_pick = !s.actions.iter().flatten().filter(mine).any(|a| a.kind == "pick");
         match board.form {
-            Form::Cards if picking && self.cards.is_empty() => Some("没有读到这一局发给你的英雄卡片"),
-            Form::Grid if picking && self.pickable.is_empty() => Some("没有读到你能选的英雄"),
-            Form::Grid if no_pick && empty && board.stage != Stage::Planning => Some("这个模式的选人方式，RustLeague 还不认识"),
-            Form::Bench if empty => Some("还没有读到你的英雄"),
+            Form::Cards if picking && self.cards.is_empty() => Some("没有读到英雄卡片"),
+            Form::Grid if picking && self.pickable.is_empty() => Some("没有读到可选英雄"),
+            Form::Grid if no_pick && empty && board.stage != Stage::Planning => Some("暂不支持这个模式"),
+            Form::Bench if empty => Some("没有读到你的英雄"),
             _ => None,
         }
     }
