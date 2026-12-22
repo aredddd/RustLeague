@@ -175,7 +175,7 @@ impl LobbyView {
             .justify_between()
             .rounded(px(12.))
             .bg(if me { ink2() } else { ink1() })
-            .child(tile(store.profile_icon(m.summoner_icon_id), px(64.), px(32.)))
+            .child(pic(store.profile_icon(m.summoner_icon_id), &name, px(64.), px(32.)))
             .child(
                 col()
                     .gap(px(3.))

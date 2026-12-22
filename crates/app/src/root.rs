@@ -1,17 +1,31 @@
 //! 外壳：顶栏、按阶段切换屏幕、浮层与提示。
 
-use flow::{Intent, OpKey, Phase, UxMode, model::ToastKind};
+use flow::{Intent, OpKey, Phase, Section, UxMode, goods::Load, model::ToastKind};
 use gpui::{AnyElement, Context, Entity, IntoElement, Render, Window, WindowControlArea, div, prelude::*, px};
 
 use crate::{
-    after::After, champ::ChampSelect, history::History, lobby::LobbyView, ready::ReadyCheck, social::Social, store::Store, text,
-    theme::*, widgets::*,
+    after::After, champ::ChampSelect, deal::DealView, history::History, lobby::LobbyView, loot::LootView, missions::MissionsView,
+    ready::ReadyCheck, shop::ShopView, social::Social, store::Store, text, theme::*, widgets::*,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Lobby,
     History,
+    Loot,
+    Missions,
+    Shop,
+}
+
+impl Tab {
+    fn section(self) -> Option<Section> {
+        match self {
+            Tab::Loot => Some(Section::Loot),
+            Tab::Missions => Some(Section::Missions),
+            Tab::Shop => Some(Section::Store),
+            _ => None,
+        }
+    }
 }
 
 pub struct Root {
@@ -22,12 +36,28 @@ pub struct Root {
     history: Entity<History>,
     after: Entity<After>,
     ready: Entity<ReadyCheck>,
+    pub loot: Entity<LootView>,
+    pub missions: Entity<MissionsView>,
+    pub shop: Entity<ShopView>,
+    deal: Entity<DealView>,
     tab: Tab,
 }
 
 impl Root {
     pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        cx.observe(&store, |this: &mut Self, store, cx| {
+            // 断线重连后内容清空了，停在这一页时自动重新读
+            let model = &store.read(cx).model;
+            if let Some(section) = this.tab.section()
+                && model.connected
+                && model.me.is_some()
+                && *model.goods.load(section) == Load::Idle
+            {
+                cx.defer(move |cx| store.update(cx, |s, cx| s.act(Intent::Load(section), cx)));
+            }
+            cx.notify();
+        })
+        .detach();
         Self {
             champ: cx.new(|cx| ChampSelect::new(store.clone(), cx)),
             social: cx.new(|cx| Social::new(store.clone(), cx)),
@@ -35,13 +65,23 @@ impl Root {
             history: cx.new(|cx| History::new(store.clone(), cx)),
             after: cx.new(|cx| After::new(store.clone(), cx)),
             ready: cx.new(|cx| ReadyCheck::new(store.clone(), cx)),
+            loot: cx.new(|cx| LootView::new(store.clone(), cx)),
+            missions: cx.new(|cx| MissionsView::new(store.clone(), cx)),
+            shop: cx.new(|cx| ShopView::new(store.clone(), cx)),
+            deal: cx.new(|cx| DealView::new(store.clone(), cx)),
             tab: Tab::Lobby,
             store,
         }
     }
 
     pub fn show(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if self.tab.section().is_some() && self.tab != tab {
+            self.store.update(cx, |s, cx| s.release_thumbs(cx));
+        }
         self.tab = tab;
+        if let Some(section) = tab.section() {
+            self.store.update(cx, |s, cx| s.act(Intent::Load(section), cx));
+        }
         if tab == Tab::History {
             self.history.update(cx, |h, cx| h.refresh(cx));
         }
@@ -87,7 +127,15 @@ impl Root {
             .when(cfg!(target_os = "macos") && !window.is_fullscreen(), |d| d.pl(px(84.)))
             .when(!cfg!(target_os = "macos"), |d| d.pl(PAD))
             .child(display("轻端", px(21.)).text_color(paper_hi()).pr(px(18.)))
-            .when(tabs, |d| d.child(tab("大厅", Tab::Lobby)).child(tab("战绩", Tab::History)))
+            .when(tabs, |d| {
+                d.child(tab("大厅", Tab::Lobby))
+                    .child(tab("战绩", Tab::History))
+                    .child(tab("战利品", Tab::Loot))
+                    .child(tab("任务", Tab::Missions).when(model.goods.claimable() > 0, |d| {
+                        d.child(div().absolute().top(px(13.)).right(px(7.)).size(px(6.)).rounded_full().bg(ochre()))
+                    }))
+                    .child(tab("商城", Tab::Shop))
+            })
             .child(div().flex_1())
             .children(model.me.as_ref().filter(|_| model.connected).map(|m| {
                 let rank = model.ranked.queues.iter().find(|r| r.queue_type == "RANKED_SOLO_5x5");
@@ -238,6 +286,9 @@ impl Render for Root {
                 .child(div().flex_1().min_w_0().h_full().map(|d| match self.tab {
                     Tab::Lobby => d.child(self.lobby.clone()),
                     Tab::History => d.child(self.history.clone()),
+                    Tab::Loot => d.child(self.loot.clone()),
+                    Tab::Missions => d.child(self.missions.clone()),
+                    Tab::Shop => d.child(self.shop.clone()),
                 }))
                 .child(self.social.clone())
                 .into_any_element(),
@@ -251,6 +302,7 @@ impl Render for Root {
             .text_size(size::BODY)
             .child(self.top_bar(home, window, cx))
             .child(div().flex_1().min_h_0().child(body))
+            .when(live && self.store.read(cx).model.deal.is_some(), |d| d.child(self.deal.clone()))
             .when(ready, |d| d.child(self.ready.clone()))
             // 不能盖住底部的锁定、开始等主操作
             .child(self.toasts(if selecting || home { 152. } else { 100. }, cx))

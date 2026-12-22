@@ -26,6 +26,7 @@ palette! {
     cinnabar = 0xe45b42;
     cinnabar_hi = 0xf0705a;
     ochre = 0xd9a850;
+    rgb_blue = 0x8fb4d9;  // 只用于蓝色精萃的数字
 }
 
 pub fn alpha(color: Rgba, a: f32) -> Hsla {

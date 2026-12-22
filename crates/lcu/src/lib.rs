@@ -9,6 +9,7 @@ pub mod discover;
 pub mod engine;
 pub mod http;
 pub mod json;
+pub mod slim;
 pub mod types;
 pub mod ws;
 

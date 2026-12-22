@@ -63,6 +63,8 @@ type Sender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const READ_TIMEOUT: Duration = Duration::from_secs(12);
+/// 整份商城目录有几兆，国服现成工具给到 90 秒。
+const BULK_TIMEOUT: Duration = Duration::from_secs(60);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(8);
 /// 读请求保留的空闲连接数。
 const IDLE_MAX: usize = 6;
@@ -118,7 +120,8 @@ impl LcuHttp {
 
     async fn read_on(&self, mut sender: Sender, path: &str) -> Result<Result<Bytes, HttpError>, HttpError> {
         let request = self.request(Method::Get, path, None);
-        let outcome = exchange(&mut sender, request, READ_TIMEOUT).await;
+        let limit = if crate::slim::applies(path) { BULK_TIMEOUT } else { READ_TIMEOUT };
+        let outcome = exchange(&mut sender, request, limit).await;
         // 传输层失败才算“这条连接不行”；后台明确返回的状态码就是最终结果。
         match outcome {
             Err(HttpError::Unknown) => Err(HttpError::Unknown),

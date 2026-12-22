@@ -37,6 +37,19 @@ pub fn rank(t: &str, division: &str) -> String {
     }
 }
 
+/// 千分位。
+pub fn grouped(n: i64) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::from(if n < 0 { "−" } else { "" });
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 pub fn clock(seconds: u64) -> String {
     if seconds >= 3600 {
         format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)
@@ -120,6 +133,9 @@ mod tests {
 
     #[test]
     fn formats() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(1_234_567), "1,234,567");
+        assert_eq!(grouped(-900), "−900");
         assert_eq!(clock(65), "1:05");
         assert_eq!(clock(3_725), "1:02:05");
         assert_eq!(rank("EMERALD", "II"), "流光翡翠 II");

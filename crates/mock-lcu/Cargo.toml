@@ -8,7 +8,7 @@ description = "模拟的客户端后台：真实 HTTPS/WSS，按剧本走完一�
 
 [dependencies]
 serde_json.workspace = true
-tokio = { workspace = true, features = ["signal"] }
+tokio = { workspace = true, features = ["signal", "process", "fs"] }
 futures-util.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true

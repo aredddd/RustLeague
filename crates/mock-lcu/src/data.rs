@@ -53,7 +53,7 @@ pub fn summoner(id: i64, name: &str, tag: &str, level: i64) -> Value {
     json!({
         "summonerId": id, "accountId": id, "puuid": format!("00000000-0000-4000-8000-{id:012}"),
         "gameName": name, "tagLine": tag, "displayName": name, "internalName": name,
-        "summonerLevel": level, "profileIconId": 20 + id % 60, "percentCompleteForNextLevel": 63
+        "summonerLevel": level, "profileIconId": 501 + id % 80, "percentCompleteForNextLevel": 63
     })
 }
 
@@ -82,7 +82,7 @@ pub fn friends() -> Vec<Value> {
             json!({
                 "id": format!("{id}@hn10.pvp.net"), "pid": format!("{id}@hn10.pvp.net"), "summonerId": id,
                 "puuid": format!("00000000-0000-4000-8000-{id:012}"),
-                "gameName": name, "gameTag": tag, "name": name, "note": "", "icon": 20 + id % 60,
+                "gameName": name, "gameTag": tag, "name": name, "note": "", "icon": 501 + id % 80,
                 "availability": availability, "statusMessage": status,
                 "groupId": if *group == "一般" { 0 } else { 1 }, "groupName": group, "product": "league_of_legends",
                 "lastSeenOnlineTimestamp": null,
@@ -204,4 +204,90 @@ pub fn games(now_ms: i64) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+// ------------------------------------------------------------ 皮肤、守卫、表情
+
+/// 只保留编号和名称，路径按客户端的固定格式拼出来。
+fn skin_file() -> &'static Value {
+    static FILE: std::sync::LazyLock<Value> =
+        std::sync::LazyLock::new(|| serde_json::from_str(include_str!("../data/skins.json")).expect("内置数据有效"));
+    &FILE
+}
+
+pub fn skins() -> Vec<(i64, String)> {
+    let list = skin_file()["skins"].as_array().into_iter().flatten();
+    list.map(|s| (s[0].as_i64().unwrap_or(0), s[1].as_str().unwrap_or("").to_string())).collect()
+}
+
+/// (炫彩编号, 名称, 所属皮肤)
+pub fn chromas() -> Vec<(i64, String, i64)> {
+    let list = skin_file()["chromas"].as_array().into_iter().flatten();
+    list.map(|s| (s[0].as_i64().unwrap_or(0), s[1].as_str().unwrap_or("").to_string(), s[2].as_i64().unwrap_or(0))).collect()
+}
+
+pub fn wards() -> Vec<Value> {
+    load(include_str!("../data/wards.json"))
+}
+
+pub fn emotes() -> Vec<Value> {
+    load(include_str!("../data/emotes.json"))
+}
+
+pub fn skin_name(id: i64) -> String {
+    skins().into_iter().find(|s| s.0 == id).map_or_else(|| format!("皮肤 {id}"), |s| s.1)
+}
+
+pub fn champion_title(id: i64) -> String {
+    champions().iter().find(|c| c["id"] == id).and_then(|c| c["description"].as_str()).unwrap_or("").to_string()
+}
+
+fn alias(champion: i64) -> &'static str {
+    static NAMES: std::sync::LazyLock<std::collections::HashMap<i64, String>> = std::sync::LazyLock::new(|| {
+        champions().iter().filter_map(|c| Some((c["id"].as_i64()?, c["alias"].as_str()?.to_string()))).collect()
+    });
+    NAMES.get(&champion).map_or("", String::as_str)
+}
+
+/// 和真实 `skins.json` 里的 `tilePath`、`splashPath` 同一格式；`kind` 是 tile 或 centered。
+pub fn art_path(skin: i64, kind: &str) -> String {
+    let (name, n) = (alias(skin / 1000), skin % 1000);
+    let dir = if n == 0 { "Base".to_string() } else { format!("Skin{n:02}") };
+    format!("/lol-game-data/assets/ASSETS/Characters/{name}/Skins/{dir}/Images/{}_splash_{kind}_{n}.jpg", name.to_lowercase())
+}
+
+/// 界面用来查名称和图片路径的几份清单。
+pub fn asset_lists() -> Vec<(&'static str, Value)> {
+    let mut map = serde_json::Map::new();
+    for (id, name) in skins() {
+        map.insert(id.to_string(), json!({ "id": id, "name": name, "tilePath": art_path(id, "tile"), "splashPath": art_path(id, "centered"), "chromas": null }));
+    }
+    for (id, name, base) in chromas() {
+        let chroma = json!({ "id": id, "name": name, "chromaPath": format!("/lol-game-data/assets/ASSETS/Chroma/{id}.png") });
+        match map.get_mut(&base.to_string()).map(|s| &mut s["chromas"]) {
+            Some(Value::Array(list)) => list.push(chroma),
+            Some(slot) => *slot = json!([chroma]),
+            None => {}
+        }
+    }
+    const A: &str = "/lol-game-data/assets/ASSETS/Loot/";
+    let item =
+        |id: &str, name: &str, image: &str| json!({ "id": id, "name": name, "description": "", "image": format!("{A}{image}") });
+    let loot = json!({
+        "LootItems": [
+            item("CHEST_generic", "海克斯科技宝箱", "chest_generic.png"),
+            item("CHEST_224", "杰作宝箱", "Masterwork_chest_224.png"),
+            item("CHEST_96", "荣誉魔法引擎 1", "Capsule_3.png"),
+            item("CURRENCY_champion", "", "currency_champion.png"),
+            item("CURRENCY_cosmetic", "", "currency_cosmetic.png"),
+            item("CURRENCY_mythic", "神话精萃", "Mythic_Essence_490px.png")
+        ],
+        "LootRecipes": [], "LootTables": [], "LootBundles": []
+    });
+    vec![
+        ("/lol-game-data/assets/v1/skins.json", Value::Object(map)),
+        ("/lol-game-data/assets/v1/loot.json", loot),
+        ("/lol-game-data/assets/v1/ward-skins.json", Value::Array(wards())),
+        ("/lol-game-data/assets/v1/summoner-emotes.json", Value::Array(emotes())),
+    ]
 }

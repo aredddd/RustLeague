@@ -9,6 +9,7 @@ mock-lcu：模拟的英雄联盟客户端后台
   --speed <倍数>     剧本速度，默认 1
   --dodges <次数>    前几次选人有人秒退，默认 1
   --rebounds <次数>  官方界面自己弹回的次数，默认 1
+  --offline <1>      不下载真图标，全部用占位图
   --scene <名称>     直接跳到 queue/ready/planning/ban/pick/wait/final/eog/penalty
 运行中输入：上面的场景名、restart（后台重启换端口）、ux（官方界面弹回）、quit";
 
@@ -24,6 +25,7 @@ async fn main() -> std::io::Result<()> {
             "--speed" => script.speed = value.parse().unwrap_or(1.0),
             "--dodges" => script.dodges = value.parse().unwrap_or(1),
             "--rebounds" => script.rebounds = value.parse().unwrap_or(1),
+            "--offline" => script.real_art = false,
             "--scene" => scene = Some(value),
             _ => {
                 println!("{HELP}");

@@ -475,7 +475,7 @@ impl ChampSelect {
                     .gap(px(5.))
                     .child(
                         div().p(px(3.)).rounded(px(9.)).border_2().border_color(alpha(paper(), if on { 1. } else { 0. })).child(
-                            tile(store.picture(&s.tile_path), px(94.), px(6.)).h(px(62.)).when(!usable, |d| d.opacity(0.3)),
+                            pic(store.look(&s.tile_path), &s.name, px(94.), px(6.)).h(px(62.)).when(!usable, |d| d.opacity(0.3)),
                         ),
                     )
                     .child(

@@ -7,7 +7,10 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::data::{self, ME};
+use crate::{
+    data::{self, ME},
+    shelf::{self, Shelf},
+};
 
 #[derive(Clone, Debug)]
 pub struct Script {
@@ -18,11 +21,13 @@ pub struct Script {
     pub rebounds: u32,
     /// 自动加入一条好友邀请和一条私聊
     pub social: bool,
+    /// 从 Data Dragon 取真图标（只用于预览和截图，测试里关着，不联网）
+    pub real_art: bool,
 }
 
 impl Default for Script {
     fn default() -> Self {
-        Self { speed: 1.0, dodges: 1, rebounds: 1, social: true }
+        Self { speed: 1.0, dodges: 1, rebounds: 1, social: true, real_art: true }
     }
 }
 
@@ -51,6 +56,7 @@ pub struct World {
     serial: i64,
     penalty_until: Option<Instant>,
     social_at: Option<Instant>,
+    shelf: Shelf,
 }
 
 struct Ready {
@@ -118,7 +124,7 @@ impl World {
     pub fn new(script: Script) -> Self {
         let now = Instant::now();
         let mut world = Self {
-            res: data::statics().into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+            res: data::statics().into_iter().chain(data::asset_lists()).map(|(k, v)| (k.to_string(), v)).collect(),
             out: Vec::new(),
             ux_alive: true,
             ux_change: None,
@@ -138,6 +144,7 @@ impl World {
             serial: 100,
             penalty_until: None,
             social_at: None,
+            shelf: Shelf::new(epoch_ms()),
             script,
         };
         world.social_at = world.script.social.then(|| now + world.secs(14.0));
@@ -735,20 +742,15 @@ impl World {
         if champion <= 0 {
             return;
         }
-        let name = data::champions()
-            .iter()
-            .find(|c| c["id"] == champion)
-            .and_then(|c| c["name"].as_str().map(str::to_string))
-            .unwrap_or_default();
-        let skins: Vec<Value> = ["", "星夜 ", "霜原 ", "机关 ", "游园 ", "玄铁 ", "未央 "]
-            .iter()
+        let skins: Vec<Value> = data::skins()
+            .into_iter()
+            .filter(|(id, _)| id / 1000 == champion)
+            .take(9)
             .enumerate()
-            .map(|(i, prefix)| {
-                let id = champion * 1000 + i as i64;
+            .map(|(i, (id, name))| {
                 json!({
-                    "id": id, "championId": champion, "name": format!("{prefix}{name}"), "isBase": i == 0, "unlocked": i < 5, "disabled": false,
-                    "splashPath": format!("/lol-game-data/assets/v1/champion-splashes/{champion}/{id}.jpg"),
-                    "tilePath": format!("/lol-game-data/assets/v1/champion-tiles/{champion}/{id}.jpg"), "childSkins": []
+                    "id": id, "championId": champion, "name": name, "isBase": i == 0, "unlocked": i < 5, "disabled": false,
+                    "splashPath": data::art_path(id, "centered"), "tilePath": data::art_path(id, "tile"), "childSkins": []
                 })
             })
             .collect();
@@ -788,7 +790,8 @@ impl World {
         };
         let win = game["teams"][0]["win"] == "Win";
         let (mine, theirs) = (players(100), players(200));
-        self.lp += 21;
+        let delta = if win { 21 } else { -18 };
+        self.lp += delta;
         self.set("/lol-end-of-game/v1/eog-stats-block", json!({
             "gameId": 9_000_000 + self.serial, "gameLength": game["gameDuration"], "gameMode": "CLASSIC", "queueType": "RANKED_SOLO_5x5", "ranked": true,
             "gameEndedInEarlySurrender": false, "multiUserChatId": "", "localPlayer": mine[0],
@@ -802,7 +805,7 @@ impl World {
             "/lol-ranked/v1/current-lp-change-notification",
             json!({
                 "gameId": 9_000_000 + self.serial, "queueType": "RANKED_SOLO_5x5", "tier": "EMERALD", "division": "II",
-                "leaguePoints": self.lp, "leaguePointsDelta": if win { 21 } else { -18 }
+                "leaguePoints": self.lp, "leaguePointsDelta": delta
             }),
         );
         self.set_phase("EndOfGame");
@@ -888,6 +891,10 @@ impl World {
     // ------------------------------------------------------------ 写请求
 
     pub fn handle(&mut self, method: &str, path: &str, body: &Value) -> Reply {
+        if let Some((reply, changed)) = self.shelf.write(method, path, body) {
+            changed.into_iter().for_each(|u| self.push_shelf(u));
+            return reply;
+        }
         let now = Instant::now();
         let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         match (method, &parts[..]) {
@@ -997,10 +1004,15 @@ impl World {
                 self.patch_action(now, id.parse().unwrap_or(-1), body)
             }
             ("PATCH", ["lol-champ-select", "v1", "session", "my-selection"]) => {
+                let locked = |id: i64| {
+                    let list = self.res.get("/lol-champ-select/v1/skin-carousel-skins").and_then(Value::as_array);
+                    list.into_iter().flatten().any(|s| s["id"] == id && s["unlocked"] != true)
+                };
+                let refused = body["selectedSkinId"].as_i64().is_some_and(locked);
                 let Some(d) = &mut self.cs else { return fail(404, "NO_SESSION") };
                 let me = &mut d.members[d.local as usize];
                 if let Some(skin) = body["selectedSkinId"].as_i64() {
-                    if skin % 1000 >= 5 {
+                    if refused {
                         return fail(400, "SKIN_NOT_OWNED");
                     }
                     me.skin = skin;
@@ -1125,7 +1137,30 @@ impl World {
 
     // ------------------------------------------------------------ 读请求与测试开关
 
-    pub fn read(&self, path: &str) -> Reply {
+    fn push_shelf(&mut self, uri: &str) {
+        if let Some((_, value)) = self.shelf.read(uri, "") {
+            self.out.push(Push(uri.into(), "Update", value));
+        }
+    }
+
+    pub fn tweak(&mut self, what: &str) {
+        match what {
+            "price" => self.shelf.price = 110,
+            "poor" => {
+                self.shelf.rp = 10;
+                self.shelf.drain("CURRENCY_champion");
+                self.push_shelf(shelf::LOOT);
+                self.push_shelf("/lol-inventory/v1/wallet");
+            }
+            "no-quote" => self.shelf.no_quote = true,
+            _ => {}
+        }
+    }
+
+    pub fn read(&self, path: &str, query: &str) -> Reply {
+        if let Some(reply) = self.shelf.read(path, query) {
+            return reply;
+        }
         if let Some(id) = path.strip_prefix("/lol-match-history/v1/games/").and_then(|s| s.parse::<i64>().ok()) {
             return self
                 .games

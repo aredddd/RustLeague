@@ -409,6 +409,138 @@ lcu_types! {
     Champion { id: i64, name: String, alias: String, description: String, square_portrait_path: String, roles: Vec<String> }
     SummonerSpell { id: i64, name: String, description: String, icon_path: String, cooldown: f64, summoner_level: i64, game_modes: Vec<String> }
     Item { id: i64, name: String, icon_path: String }
+
+    // ---- 战利品 ----
+    /// 字段名以国服 16.24 实测响应为准
+    Loot {
+        loot_id: String,
+        #[serde(rename = "type")]
+        kind: String,
+        count: i64,
+        display_categories: String,
+        item_desc: String,
+        localized_name: String,
+        localized_description: String,
+        item_status: String,
+        redeemable_status: String,
+        rarity: String,
+        value: i64,
+        disenchant_value: i64,
+        tile_path: String,
+        store_item_id: i64,
+        upgrade_loot_name: String,
+        tags: String,
+        is_new: bool,
+    }
+    LootRecipe {
+        recipe_name: String,
+        /// OPEN、DISENCHANT、UPGRADE、REROLL、FORGE
+        #[serde(rename = "type")]
+        kind: String,
+        description: String,
+        context_menu_text: String,
+        slots: Vec<LootSlot>,
+        outputs: Vec<LootOutput>,
+    }
+    LootSlot { slot_number: i64, loot_ids: Vec<String>, quantity: i64 }
+    LootOutput { loot_name: String, quantity: i64 }
+    LootUpdate { added: Vec<LootDelta>, redeemed: Vec<LootDelta>, removed: Vec<LootDelta> }
+    LootDelta { delta_count: i64, player_loot: Loot }
+
+    // ---- 任务、奖励、活动 ----
+    Mission {
+        id: String,
+        title: String,
+        description: String,
+        helper_text: String,
+        status: String,
+        mission_type: String,
+        series_name: String,
+        icon_image_url: String,
+        end_time: i64,
+        sequence: i64,
+        objectives: Vec<Objective>,
+        rewards: Vec<MissionReward>,
+        reward_strategy: MissionStrategy,
+    }
+    Objective { description: String, progress: Progress, status: String }
+    Progress { current_progress: i64, total_count: i64 }
+    MissionReward {
+        description: String,
+        icon_url: String,
+        small_icon_url: String,
+        item_id: String,
+        quantity: i64,
+        reward_group: String,
+        reward_type: String,
+    }
+    MissionStrategy { group_strategy: String, select_max_group_count: i64, select_min_group_count: i64 }
+    Grant { info: GrantInfo, reward_group: GrantGroup }
+    GrantInfo { id: String, status: String, date_created: String }
+    GrantGroup {
+        id: String,
+        localizations: Localized,
+        rewards: Vec<GrantReward>,
+        reward_strategy: String,
+        selection_strategy_config: GrantLimit,
+    }
+    GrantLimit { max_selections_allowed: i64, min_selections_allowed: i64 }
+    GrantReward { id: String, item_id: String, item_type: String, quantity: i64, localizations: Localized, media: GrantMedia }
+    GrantMedia { icon_url: String }
+    Localized { title: String, description: String, details: String }
+    EventEntry { event_id: String, event_info: EventInfo }
+    EventInfo {
+        event_name: String,
+        event_type: String,
+        event_icon: String,
+        end_date: String,
+        progress_end_date: String,
+        is_pass_purchased: bool,
+        unclaimed_reward_count: i64,
+        current_token_balance: i64,
+        event_token_image: String,
+    }
+    TrackItem { threshold: String, state: String, progress_required: i64, reward_options: Vec<TrackReward> }
+    TrackReward {
+        reward_name: String,
+        reward_description: String,
+        reward_group_id: String,
+        thumb_icon_path: String,
+        header_type: String,
+        /// Selected 已领、Unselected 可领、Unlocked 等级没到、Locked 要通行证
+        state: String,
+    }
+    TrackXp { current_level: i64, #[serde(rename = "currentLevelXP")] current_level_xp: i64, #[serde(rename = "totalLevelXP")] total_level_xp: i64, is_bonus_phase: bool }
+
+    // ---- 商城 ----
+    /// 由 [`crate::slim`] 从整份目录里挑出来的字段
+    CatalogItem {
+        inventory_type: String,
+        sub_inventory_type: String,
+        item_id: i64,
+        name: String,
+        prices: Vec<CatalogPrice>,
+        sale: CatalogSale,
+        item_requirements: Vec<CatalogKey>,
+        release_date: Value,
+    }
+    CatalogPrice { currency: String, cost: i64 }
+    CatalogSale { start_date: Value, end_date: Value, prices: Vec<CatalogPrice> }
+    CatalogKey { inventory_type: String, item_id: i64 }
+    InventoryItem { item_id: i64, inventory_type: String, owned: bool, ownership_type: String }
+    Purchasable {
+        item: PurchasableItem,
+        purchase_options: Vec<PurchaseOption>,
+        validation_errors: Vec<ValidationError>,
+    }
+    PurchasableItem { item_id: i64, inventory_type: String, name: String, owned: bool }
+    PurchaseOption { price_details: Vec<PriceDetail> }
+    PriceDetail { price: PurchasePrice }
+    PurchasePrice { currency_type: String, price: i64, original_price: i64, purchasable: bool }
+    ValidationError { id: String }
+
+    /// 图标与名称索引的一条，见 [`crate::slim`]
+    ArtEntry { key: String, name: String, image: String }
 }
 
 impl ParticipantStats {

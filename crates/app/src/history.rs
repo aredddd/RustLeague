@@ -126,7 +126,10 @@ impl Render for History {
                 }
                 None => ("未定级".into(), String::new()),
             };
-            col().gap(px(3.)).child(note(label)).child(display(rank, px(28.))).child(note(detail))
+            row()
+                .gap(px(12.))
+                .child(emblem(store, r.map_or("", |r| &r.tier), px(64.)))
+                .child(col().gap(px(3.)).child(note(label)).child(display(rank, px(28.))).child(note(detail)))
         });
         let recent = (!counted.is_empty()).then(|| {
             col()

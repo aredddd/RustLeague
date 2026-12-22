@@ -78,7 +78,55 @@ flowchart LR
 | 游戏启动 | 后台自己拉起 | 是 | 阶段切换、关窗、释放图片 | **没有官方界面时游戏窗口能否自动到最前面** |
 | 点赞后进结算 | /lol-pre-end-of-game/v1/complete/{步骤} | 是【有来源：接口文档】 | 是 | **没有官方界面时是否会卡在点赞** |
 | 结算 | /lol-end-of-game/v1/eog-stats-block | 是 | 是 | 国服字段是否一致 |
-| 商城、充值、活动、战利品 | 不做 | | | 点“切回官方界面” |
+
+
+### 战利品、任务、商城（0.2.0 新增）
+
+| 功能 | 接口 | 依据 | 必须实测 |
+| --- | --- | --- | --- |
+| 战利品列表 | GET /lol-loot/v1/player-loot-map | LeagueAkari；Seraphine 的 Rust 版在国服 16.24 实测过 | 国服物品编号和分类 |
+| 可做的操作与花费 | GET /lol-loot/v1/recipes/initial-item/{编号} | 同上 | 无特殊 |
+| 分解、合成 | POST /lol-loot/v1/recipes/{配方}/craft?repeat=1 | **国服有人实测过这两种** | 返回内容是否一致 |
+| 开箱、重铸、钥匙碎片合成 | 同一个接口，配方不同 | 开源工具的用法，**没找到国服实测记录** | 是否成功、返回什么 |
+| 任务与领取 | GET /lol-missions/v1/missions，PUT /lol-missions/v1/player/{编号} | LeagueAkari | 领取是否有效 |
+| 待选奖励 | /lol-rewards/v1/grants 及其 select | LeagueAkari | 同上 |
+| 通行证进度与领取 | /lol-event-hub/v1/events 下的 reward-track、claim-all | LeagueAkari。接口只有“全部领取”，没有领单份 | 国服通行证是否出现在这里 |
+| 商城目录 | GET /lol-store/v1/catalog | 两个国服工具在用，见下一节 | 目录是否完整 |
+| 购买 | POST /lol-purchase-widget/v2/purchaseItems | 同上 | **先买最便宜的** |
+| 购买前问价 | GET /lol-purchase-widget/v1/purchasable-item | 只在接口文档里有，**国服没有实测记录**；没有就退回用刚读到的目录价 | 国服是否存在 |
+
+## 国服商城走哪里
+
+**结论：游戏内商城走本机接口，可以做。腾讯网页上的是另一家店。**
+
+- 国服客户端启动命令行里带着商城服务器地址，形如 hnX-sr.lol.qq.com:8443（LeagueCustomLobby 和 TencentRiotApiReversing 的记录）。本机后台收到购买请求后，再转发给这台服务器。【有来源】
+- 两个面向国服的开源工具 lol-blue-essence-shop、lol-chroma-buyer，用的就是上表的目录和购买接口。【有来源】
+- 道聚城（daoju.qq.com）是单独的网页商城，部分商品不在客户端目录里，这里看不到。
+- 已知国服返回 404 的：/lol-store/v1 下的 promos、wallet、items、get-store-tabs，以及 /lol-purchase-widget/v1/products。所以没有用它们。
+- 余额不足之类的失败，后台只回笼统的 500；连续买约 8 件后购买服务可能卡住。所以程序自己先查余额，失败后不重试。
+
+没做：充值、礼包、宝箱、经验加成、购买通行证，都要点“切回官方界面”。也没有批量分解。网页活动不内嵌，只给“浏览器打开活动页”和“官方界面”两个按钮。
+
+## 图标从哪来
+
+真客户端里的图都从本机后台读取，程序不带任何官方图片。路径尽量用后台数据里自带的，不自己拼。
+
+| 类别 | 路径来自 | 依据 |
+| --- | --- | --- |
+| 英雄头像 | champion-summary.json 的 squarePortraitPath | LeagueAkari 在用；客户端资源镜像里存在 |
+| 装备 | items.json 的 iconPath | 同上 |
+| 召唤师技能 | summoner-spells.json 的 iconPath | 同上 |
+| 符文 | perks.json、perkstyles.json 的 iconPath | 同上 |
+| 头像 | v1/profile-icons/{编号}.jpg | 同上 |
+| 皮肤大图、炫彩 | skins.json 的 tilePath、chromaPath；选人时用后台给的路径 | 客户端资源镜像 |
+| 战利品 | 物品自带的 tilePath；没有就按编号查 loot.json 的 image，再没有就按文件名到 ASSETS/Loot 下找 | /fe/lol-loot 开头的路径在国服返回 404，所以换掉 |
+| 商城里的守卫、表情 | ward-skins.json 的 wardImagePath、summoner-emotes.json 的 inventoryIcon | 客户端资源镜像 |
+| 任务与通行证奖励 | 接口返回的图片地址 | LeagueAkari |
+| 段位徽章 | /fe/lol-static-assets/images/ranked-emblem/emblem-{段位}.png | **把握最小**：文件存在，但能否这样读取没有验证 |
+
+取不到图时显示一枚“棋子”：圆环里放名字的首字，不留空白。
+
+**第一版的问题：** 英雄大图用的 v1/champion-tiles 路径在当前客户端资源里已经不存在，真机上那些位置会是空的。0.2.0 已改用 skins.json 里的路径。英雄头像不受影响。
 
 ## 同类开源项目与踩过的坑
 
@@ -92,6 +140,8 @@ flowchart LR
 
 ## 接口来源
 
+- 战利品与商城：Seraphine 的 Rust 版、lol-blue-essence-shop、lol-chroma-buyer、LeagueCustomLobby、TencentRiotApiReversing。
+- 客户端资源路径：CommunityDragon 镜像（2026-12-22 核对）。
 - LeagueAkari 源码：国服可用，冲突时以它为准。
 - [KebsCS/lcu-and-riotclient-api](https://github.com/KebsCS/lcu-and-riotclient-api)：2026-10-18 的接口文档，1298 条路径，有换楼层、换位置等新接口。
 - [mingweisamuel/lcu-schema](https://github.com/MingweiSamuel/lcu-schema)：970 条路径，较旧，缺少上述新接口，只作对照。

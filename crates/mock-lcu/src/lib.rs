@@ -5,6 +5,8 @@
 
 mod art;
 mod data;
+mod ddragon;
+mod shelf;
 mod world;
 
 use std::{
@@ -150,6 +152,11 @@ impl Mock {
         self.shared.with(|w| w.jump(scene, freeze));
     }
 
+    /// 改动商城和库存，用来验证确认期间的变化：涨价、没钱、没有单件报价、空钱包。
+    pub fn tweak(&self, what: &str) {
+        self.shared.with(|w| w.tweak(what));
+    }
+
     /// 让官方界面再弹出来一次。
     pub fn rebound(&self) {
         self.shared.with(World::rebound);
@@ -254,10 +261,18 @@ async fn serve(shared: Arc<Shared>, mut req: Request<Incoming>) -> Result<Respon
     let (method, path) = (req.method().to_string(), req.uri().path().to_string());
     if method == "GET" {
         if path.starts_with("/lol-game-data/assets/") && !path.ends_with(".json") {
-            let bytes = tokio::task::spawn_blocking(move || art::png(&path)).await.unwrap_or_default();
+            let real = shared.world.lock().unwrap().script.real_art;
+            let found = if real { ddragon::image(&path).await } else { ddragon::Found::Offline };
+            let bytes = match found {
+                ddragon::Found::Image(bytes) => bytes,
+                // 让界面自己画占位，和真客户端缺图时一样
+                ddragon::Found::None => return Ok(reply(404, &json!({ "message": "RESOURCE_NOT_FOUND" }))),
+                ddragon::Found::Offline => tokio::task::spawn_blocking(move || art::png(&path)).await.unwrap_or_default(),
+            };
             return Ok(Response::new(Full::new(Bytes::from(bytes))));
         }
-        let (status, body) = shared.world.lock().unwrap().read(&path);
+        let query = req.uri().query().unwrap_or_default().to_string();
+        let (status, body) = shared.world.lock().unwrap().read(&path, &query);
         return Ok(reply(status, &body));
     }
     let body = req.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();

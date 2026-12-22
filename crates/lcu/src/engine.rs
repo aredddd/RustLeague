@@ -9,6 +9,7 @@ use tokio::{sync::Semaphore, task::spawn_blocking, time::interval};
 use crate::{
     Credentials, HttpError, LcuHttp, Method,
     discover::{Probe, ProcessSource, probe},
+    slim,
     ws::{LcuSocket, WsEvent},
 };
 
@@ -211,7 +212,7 @@ impl Worker {
         tokio::spawn(async move {
             let event = match command {
                 Command::Fetch { uri, rev } => {
-                    let result = http.get(&uri).await;
+                    let result = if slim::applies(&uri) { bulk(&http, &uri).await } else { http.get(&uri).await };
                     EngineEvent::Fetched { uri, rev, result }
                 }
                 Command::Send { op, method, path, body } => {
@@ -228,6 +229,13 @@ impl Worker {
             let _ = events.try_send(event);
         });
     }
+}
+
+/// 几兆大的清单在线程池里边解析边丢弃不用的字段，不占后台线程，也不让整份内容进界面。
+async fn bulk(http: &LcuHttp, uri: &str) -> FetchResult {
+    let bytes = http.get_bytes(uri).await?;
+    let uri = uri.to_string();
+    spawn_blocking(move || slim::reduce(&uri, &bytes)).await.ok().flatten().ok_or(HttpError::BadBody)
 }
 
 async fn connect(creds: &Credentials) -> Option<(Arc<LcuHttp>, LcuSocket)> {

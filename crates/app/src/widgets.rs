@@ -5,10 +5,13 @@ use std::{sync::Arc, time::Duration};
 use gpui::{
     Animation, AnimationExt, AnyElement, App, ClickEvent, Div, ElementId, FontWeight, IntoElement, ObjectFit, Pixels,
     RenderImage, Rgba, SharedString, Stateful, Window, div, ease_out_quint, img, linear_color_stop, linear_gradient, prelude::*,
-    px, relative,
+    px, relative, rgb,
 };
 
-use crate::{store::Store, theme::*};
+use crate::{
+    store::{Look, Store},
+    theme::*,
+};
 
 pub fn row() -> Div {
     div().flex().items_center()
@@ -120,6 +123,35 @@ pub fn tile(image: Option<Arc<RenderImage>>, size: Pixels, radius: Pixels) -> Di
         .children(image.map(|i| cover(i).rounded(radius)))
 }
 
+/// 缺图时的占位：一枚写着字的棋子，和整体的对弈主题一致，也看得出这里本来是什么。
+pub fn stone(label: &str, side: Pixels, color: Rgba) -> Div {
+    let letter: String = label.chars().find(|c| c.is_alphabetic()).map(String::from).unwrap_or_default();
+    let ring = side * 0.7;
+    div().size(side).flex_none().flex().items_center().justify_center().child(
+        row()
+            .justify_center()
+            .size(ring)
+            .rounded_full()
+            .bg(alpha(ink0(), 0.55))
+            .border(px((f32::from(side) / 42.).clamp(1., 2.5)))
+            .border_color(alpha(color, 0.45))
+            .text_color(alpha(color, 0.9))
+            .font_family(DISPLAY)
+            .text_size(ring * 0.5)
+            .line_height(relative(1.))
+            .child(letter),
+    )
+}
+
+/// 带占位的方图。
+pub fn pic(look: Look, label: &str, side: Pixels, radius: Pixels) -> Div {
+    match look {
+        Look::Ready(image) => tile(Some(image), side, radius),
+        Look::Loading => tile(None, side, radius),
+        Look::Missing => tile(None, side, radius).child(stone(label, side, fog())),
+    }
+}
+
 /// 铺满父级（父级须是 `relative` 或 `absolute`）。绝对定位才能保证高度跟父级走，而不是跟图片比例走。
 pub fn cover(image: Arc<RenderImage>) -> gpui::Img {
     img(image).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Cover)
@@ -150,22 +182,70 @@ pub fn fade_up(color: Rgba, from: f32, to: f32) -> Div {
 }
 
 pub fn spell(store: &Store, id: i64, size: Pixels) -> Div {
-    let path = store.model.spells.get(&id).map_or("", |s| s.icon_path.as_str());
-    tile(store.picture(path), size, RADIUS_S)
+    let found = store.model.spells.get(&id);
+    pic(store.look(found.map_or("", |s| &s.icon_path)), found.map_or("技", |s| &s.name), size, RADIUS_S)
 }
 
 pub fn item(store: &Store, id: i64, size: Pixels) -> Div {
-    let path = store.model.items.get(&id).map_or("", |s| s.icon_path.as_str());
-    tile(store.picture(path), size, px(4.)).when(id == 0, |d| d.bg(alpha(ink0(), 0.6)))
+    if id == 0 {
+        return tile(None, size, px(4.)).bg(alpha(ink0(), 0.6));
+    }
+    let found = store.model.items.get(&id);
+    pic(store.look(found.map_or("", |s| &s.icon_path)), found.map_or("装", |s| &s.name), size, px(4.))
 }
 
 pub fn perk(store: &Store, id: i64, size: Pixels) -> Div {
-    let path = store.model.perks.get(&id).map_or("", |s| s.icon_path.as_str());
-    div().size(size).flex_none().children(store.picture(path).map(|i| img(i).size_full()))
+    let found = store.model.perks.get(&id);
+    let base = div().size(size).flex_none();
+    match store.look(found.map_or("", |s| &s.icon_path)) {
+        Look::Ready(i) => base.child(img(i).size_full()),
+        Look::Loading => base,
+        Look::Missing => base.child(stone(found.map_or("符", |s| &s.name), size, fog())),
+    }
 }
 
 pub fn champion(store: &Store, id: i64, size: Pixels) -> Div {
-    tile(store.champion_icon(id), size, RADIUS_S)
+    if id <= 0 {
+        return tile(None, size, RADIUS_S);
+    }
+    let path = store.model.champions.get(&id).map_or("", |c| &c.square_portrait_path);
+    pic(store.look(path), store.model.champion_name(id), size, RADIUS_S)
+}
+
+/// 段位徽记。客户端没有稳定的公开取图路径（见 docs/feasibility.md），先试官方图，取不到就用同色棋子。
+pub fn emblem(store: &Store, tier: &str, side: Pixels) -> Div {
+    let tint = rgb(match tier {
+        "IRON" => 0x8b8583,
+        "BRONZE" => 0xb07a56,
+        "SILVER" => 0xa9b4bc,
+        "GOLD" => 0xd9ab55,
+        "PLATINUM" => 0x6fb7b0,
+        "EMERALD" => 0x5bbd84,
+        "DIAMOND" => 0x86a4e0,
+        "MASTER" => 0xb583d6,
+        "GRANDMASTER" => 0xdc6a5b,
+        "CHALLENGER" => 0xe9d08c,
+        _ => 0x6c6a66,
+    });
+    // 徽记取段位名里最有辨识度的那个字
+    let letter = crate::text::tier(tier).chars().nth(2).map(String::from).unwrap_or_default();
+    let path = match tier {
+        "" | "NONE" => String::new(),
+        t => format!("/fe/lol-static-assets/images/ranked-emblem/emblem-{}.png", t.to_lowercase()),
+    };
+    match store.look(&path) {
+        // 官方图是 1280×720，徽记只占正中一小块，放大后裁出来
+        Look::Ready(i) => {
+            let (w, h) = (side * 4.0, side * 2.25);
+            div()
+                .relative()
+                .size(side)
+                .flex_none()
+                .overflow_hidden()
+                .child(img(i).absolute().left((side - w) * 0.5).top((side - h) * 0.5).w(w).h(h).object_fit(ObjectFit::Contain))
+        }
+        _ => stone(&letter, side, tint),
+    }
 }
 
 /// 入场：轻微上移加淡入，180 毫秒，只播一次。
@@ -175,6 +255,23 @@ pub fn enter(id: impl Into<ElementId>, element: Div) -> AnyElement {
         .with_animation(id, Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()), |e, t| {
             e.opacity(t).top(px((1.0 - t) * 10.0))
         })
+        .into_any_element()
+}
+
+/// 左侧网格放几列、每张多宽：窗口宽减去好友栏、右侧详情和边距，余下的平分，不留空条。
+pub fn grid(window: &Window, side: f32, least: f32) -> (usize, f32) {
+    let room = f32::from(window.viewport_size().width) - crate::social::WIDTH - side - 28. * 2. - 20.;
+    let columns = (((room + 8.) / (least + 8.)) as usize).max(2);
+    (columns, (room + 8.) / columns as f32 - 8.)
+}
+
+/// 整块内容读失败时的说明与重试。
+pub fn failed(why: &str, retry: Click) -> AnyElement {
+    col()
+        .gap(px(10.))
+        .child(div().text_color(cinnabar_hi()).child("读取失败"))
+        .child(note(why.to_string()))
+        .child(row().child(button("reload", "再试一次", Tone::Outline, Some(retry))))
         .into_any_element()
 }
 

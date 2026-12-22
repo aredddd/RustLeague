@@ -73,19 +73,22 @@ impl Social {
             .cursor_pointer()
             .hover(|s| s.bg(ink2()))
             .when(offline, |d| d.opacity(0.45))
-            .child(div().relative().child(tile(store.profile_icon(f.icon), px(32.), px(16.))).when(!offline, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .right_0()
-                        .bottom_0()
-                        .size(px(10.))
-                        .rounded_full()
-                        .border_2()
-                        .border_color(ink1())
-                        .bg(if free { celadon() } else { ochre() }),
-                )
-            }))
+            .child(div().relative().child(pic(store.profile_icon(f.icon), f.display_name(), px(32.), px(16.))).when(
+                !offline,
+                |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .right_0()
+                            .bottom_0()
+                            .size(px(10.))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(ink1())
+                            .bg(if free { celadon() } else { ochre() }),
+                    )
+                },
+            ))
             .child(
                 col()
                     .flex_1()

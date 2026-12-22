@@ -2,12 +2,16 @@
 //! 要做的事都以 [`Effect`] 返回。这里没有时钟、线程和网络，时间由调用方传入，方便测试。
 
 pub mod champ;
+pub mod deal;
+pub mod goods;
 pub mod model;
 pub mod ops;
 pub mod runes;
 pub mod ux;
 
 pub use champ::{Board, Seat, Stage, SwapKind};
+pub use deal::{Deal, DealKind, Step};
+pub use goods::{Goods, Section};
 pub use model::{Effect, Intent, Model, Phase, Toast, ToastKind, wanted};
 pub use ops::{OpKey, OpState, Ops};
 pub use runes::RuneDraft;

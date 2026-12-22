@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use crate::{
     Millis,
     champ::{Board, Stage, SwapKind, deadline},
+    deal::{DEAL_BIT, Deal, DealKind},
+    goods::{self, Goods, Section},
     ops::{OpKey, OpState, Ops},
     runes::RuneDraft,
     ux::{UxGuard, UxMode},
@@ -48,7 +50,7 @@ pub mod uri {
     pub const SUMMONER: &str = "/lol-summoner/v1/summoners/";
 }
 
-/// 事件流里只解析这些前缀，其余（商城、战利品、任务等）直接丢弃。
+/// 事件流里只解析这些前缀，其余直接丢弃。
 pub fn wanted(u: &str) -> bool {
     const PREFIXES: [&str; 13] = [
         uri::PHASE,
@@ -65,7 +67,19 @@ pub fn wanted(u: &str) -> bool {
         uri::EOG,
         uri::HONOR_STEP,
     ];
-    const EXACT: [&str; 6] = [uri::SESSION, uri::PICKABLE, uri::BANNABLE, uri::SKINS, uri::PAGES, uri::PERK_INVENTORY];
+    const EXACT: [&str; 11] = [
+        uri::SESSION,
+        uri::PICKABLE,
+        uri::BANNABLE,
+        uri::SKINS,
+        uri::PAGES,
+        uri::PERK_INVENTORY,
+        goods::uri::LOOT,
+        goods::uri::MISSIONS,
+        goods::uri::GRANTS_PUSH,
+        goods::uri::EVENTS,
+        goods::uri::WALLET_PUSH,
+    ];
     EXACT.contains(&u) || PREFIXES.iter().any(|p| u.starts_with(p))
 }
 
@@ -183,6 +197,15 @@ pub enum Intent {
     LoadHistory,
     OpenGame(i64),
     DismissToast(u64),
+    /// 打开战利品、任务或商城页时读取
+    Load(Section),
+    LoadRecipes(String),
+    LoadTrack(String),
+    /// 准备一笔不可撤销的操作，先出确认单
+    Prepare(DealKind),
+    /// 在确认单上点了确认
+    Commit,
+    CloseDeal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,6 +279,14 @@ pub struct Model {
     pub styles: Vec<PerkStyle>,
     pub items: HashMap<i64, Item>,
 
+    pub goods: Goods,
+    pub deal: Option<Deal>,
+    pub(crate) deal_seq: u64,
+    /// 做完一笔后再刷新一次的时刻
+    pub(crate) goods_again: Option<Millis>,
+    /// 墙上时间减单调时钟，判断限时折扣用
+    epoch_offset: f64,
+
     pub ops: Ops,
     pub toasts: Vec<Toast>,
     next_toast: u64,
@@ -266,18 +297,19 @@ pub struct Model {
     static_retry: Option<Millis>,
 }
 
-type Effects = Vec<Effect>;
+pub(crate) type Effects = Vec<Effect>;
 
 const TOAST_MS: Millis = 4_500;
 const ERROR_MS: Millis = 9_000;
 const RECHECK_MS: Millis = 1_000;
-const STATIC: [&str; 6] = [uri::CHAMPIONS, uri::SPELLS, uri::PERKS, uri::STYLES, uri::ITEMS, uri::QUEUES];
+const STATIC: [&str; 7] = [uri::CHAMPIONS, uri::SPELLS, uri::PERKS, uri::STYLES, uri::ITEMS, uri::QUEUES, lcu::slim::SKINS];
 
 impl Model {
     // ---------------------------------------------------------------- 输入
 
     pub fn on_event(&mut self, event: EngineEvent, now: Millis, epoch_ms: f64) -> Effects {
         let mut fx = Vec::new();
+        self.epoch_offset = epoch_ms - now as f64;
         match event {
             EngineEvent::Probe(p) => {
                 self.client_running = p.client_pid.is_some();
@@ -313,20 +345,23 @@ impl Model {
                 *self.revs.entry(e.uri.clone()).or_default() += 1;
                 let data = (e.kind != EventKind::Delete).then_some(e.data);
                 self.resource(&e.uri, data, now, epoch_ms, false, &mut fx);
+                self.deal_seen(&e.uri, true, now, &mut fx);
             }
             EngineEvent::Fetched { uri, rev, result } => {
                 // 读取期间已经有更新的推送到达，这份结果就是旧的。
                 if self.revs.get(&uri).copied().unwrap_or(0) != rev {
                     return fx;
                 }
+                let ok = result.is_ok();
                 match result {
                     Ok(value) => self.resource(&uri, Some(value), now, epoch_ms, true, &mut fx),
                     Err(HttpError::Status { status: 404, .. }) => self.resource(&uri, None, now, epoch_ms, true, &mut fx),
                     Err(e) if uri == uri::HISTORY => self.history_error = Some(e.to_string()),
                     Err(e) if uri.starts_with(uri::GAME) => self.error(format!("对局详情读取失败：{e}"), now),
                     Err(_) if STATIC.contains(&uri.as_str()) => self.static_retry = Some(now + 2_000),
-                    Err(_) => {}
+                    Err(e) => self.goods_failed(&uri, e.to_string()),
                 }
+                self.deal_seen(&uri, ok, now, &mut fx);
             }
             EngineEvent::Sent { op, result } => self.sent(op, result, now, &mut fx),
             EngineEvent::Asset { .. } => {}
@@ -342,6 +377,7 @@ impl Model {
         if self.connected && now >= self.recheck_at && self.ops.checking().next().is_some() {
             self.recheck(now, &mut fx);
         }
+        self.deal_tick(now, &mut fx);
         if self.connected && self.static_retry.is_some_and(|t| now >= t) {
             self.static_retry = None;
             self.fetch_static(&mut fx);
@@ -353,12 +389,21 @@ impl Model {
         let toast = self.toasts.iter().map(|t| t.until).min();
         let check = self.ops.checking().next().map(|_| self.recheck_at.max(now + 50));
         let ux = if self.connected { self.ux.next_check(now) } else { None };
-        [toast, check, ux, self.static_retry].into_iter().flatten().min()
+        [toast, check, ux, self.static_retry, self.deal_wake(now)].into_iter().flatten().min()
     }
 
     // ---------------------------------------------------------------- 资源
 
-    fn fetch(&self, uri: &str, fx: &mut Effects) {
+    /// 让这个地址之前在途的读取全部作废。
+    pub(crate) fn bump(&mut self, uri: &str) {
+        *self.revs.entry(uri.into()).or_default() += 1;
+    }
+
+    pub(crate) fn epoch(&self, now: Millis) -> f64 {
+        now as f64 + self.epoch_offset
+    }
+
+    pub(crate) fn fetch(&self, uri: &str, fx: &mut Effects) {
         let rev = self.revs.get(uri).copied().unwrap_or(0);
         fx.push(Effect::Fetch { uri: uri.into(), rev });
     }
@@ -371,17 +416,21 @@ impl Model {
             self.styles.is_empty(),
             self.items.is_empty(),
             self.queues.is_empty(),
+            !self.goods.art.keys().any(|k| k.starts_with("skin:")),
         ];
         for (u, _) in STATIC.iter().zip(missing).filter(|(_, m)| *m) {
             self.fetch(u, fx);
         }
     }
 
-    fn resource(&mut self, u: &str, data: Option<Value>, now: Millis, epoch_ms: f64, fetched: bool, fx: &mut Effects) {
+    fn resource(&mut self, u: &str, mut data: Option<Value>, now: Millis, epoch_ms: f64, fetched: bool, fx: &mut Effects) {
+        if self.goods_resource(u, &mut data, fetched, now, fx) {
+            return;
+        }
         match u {
             uri::PHASE => {
                 let phase = data.as_ref().and_then(Value::as_str).map_or(Phase::None, Phase::parse);
-                self.set_phase(phase, fx);
+                self.set_phase(phase, now, fx);
             }
             uri::ME => {
                 self.me = self.take(data, now);
@@ -528,7 +577,7 @@ impl Model {
         }
     }
 
-    fn take<T: DeserializeOwned>(&mut self, data: Option<Value>, now: Millis) -> Option<T> {
+    pub(crate) fn take<T: DeserializeOwned>(&mut self, data: Option<Value>, now: Millis) -> Option<T> {
         match parse(data.filter(|d| !d.is_null())?) {
             Ok(value) => Some(value),
             Err(e) => {
@@ -541,10 +590,13 @@ impl Model {
 
     // ---------------------------------------------------------------- 阶段
 
-    fn set_phase(&mut self, phase: Phase, fx: &mut Effects) {
+    fn set_phase(&mut self, phase: Phase, now: Millis, fx: &mut Effects) {
         let old = std::mem::replace(&mut self.phase, phase);
         if old == phase {
             return;
+        }
+        if phase == Phase::ChampSelect || phase.in_game() {
+            self.deal_interrupt(now);
         }
         match phase {
             Phase::GameStart | Phase::InGame if !old.in_game() => {
@@ -668,6 +720,10 @@ impl Model {
     /// 断线：实时状态全部作废，静态数据和已读过的战绩保留。
     fn reset_live(&mut self) {
         self.connected = false;
+        self.deal_offline();
+        // 换账号也走这里，上一个账号的东西不能留
+        let art = std::mem::take(&mut self.goods.art);
+        self.goods = Goods { art, ..Default::default() };
         self.end_champ_select();
         self.phase = Phase::None;
         self.me = None;
@@ -875,6 +931,16 @@ impl Model {
                 }
             }
             Intent::DismissToast(id) => self.toasts.retain(|t| t.id != id),
+            Intent::Load(section) => self.load_section(section, f),
+            Intent::LoadRecipes(id) => self.fetch(&format!("{}{id}", goods::uri::RECIPES), f),
+            Intent::LoadTrack(event) => {
+                for part in ["items", "bonus-items", "xp"] {
+                    self.fetch(&goods::uri::track(&event, part), f);
+                }
+            }
+            Intent::Prepare(kind) => self.deal_open(kind, now, f),
+            Intent::Commit => self.deal_commit(now, f),
+            Intent::CloseDeal => self.deal_close(f),
         }
         fx
     }
@@ -957,6 +1023,9 @@ impl Model {
                 self.error(format!("选择英雄失败：{e}"), now);
             }
             return;
+        }
+        if op & DEAL_BIT != 0 {
+            return self.deal_sent(op, result, now, fx);
         }
         let Some((key, state)) = self.ops.finish(op, result.as_ref().map(drop), now) else { return };
         match state {

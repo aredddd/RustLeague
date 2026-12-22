@@ -8,14 +8,14 @@ use std::{
 };
 
 use app::{root::Root, store::Store};
-use flow::Intent;
+use flow::{DealKind, Intent, Section};
 use gpui::{AppContext, HeadlessAppContext, px, size};
 use lcu::{Engine, discover::DirSource, engine::EngineConfig};
 use mock_lcu::{Mock, Script};
 
-const SCENES: [&str; 16] = [
+const SCENES: [&str; 24] = [
     "connect", "modes", "lobby", "queue", "penalty", "history", "ready", "planning", "ban", "pick", "hover", "wait", "final",
-    "runes", "eog", "error",
+    "runes", "eog", "error", "loot", "reroll", "confirm", "opened", "missions", "shop", "buy", "changed",
 ];
 
 fn main() -> anyhow::Result<()> {
@@ -62,7 +62,21 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
         "error" => "planning",
         s => s,
     };
-    if !matches!(base, "connect" | "modes" | "history" | "lobby") {
+    if !matches!(
+        base,
+        "connect"
+            | "modes"
+            | "history"
+            | "lobby"
+            | "loot"
+            | "reroll"
+            | "confirm"
+            | "opened"
+            | "missions"
+            | "shop"
+            | "buy"
+            | "changed"
+    ) {
         mock.jump(base, true);
         settle(&mut cx, &store, |s| s.model.phase != flow::Phase::None && s.model.lobby.is_some());
     }
@@ -96,6 +110,75 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
             champ.update(cx, |c, cx| c.open_runes(page, cx));
             anyhow::Ok(())
         })?,
+        "loot" | "reroll" | "confirm" | "opened" => {
+            open(&mut cx, &window, &store, app::root::Tab::Loot, Section::Loot)?;
+            let pick = match scene {
+                "opened" => "CHEST_generic",
+                "reroll" => "CHAMPION_SKIN_RENTAL_21004",
+                _ => "CHAMPION_SKIN_RENTAL_103015",
+            };
+            let loot = cx.update(|cx| window.read(cx).map(|r| r.loot.clone()))?;
+            cx.update(|cx| loot.update(cx, |l, cx| l.select(pick.into(), cx)));
+            settle(&mut cx, &store, |s| s.model.goods.recipes.contains_key(pick));
+            if scene == "reroll" {
+                cx.update(|cx| {
+                    loot.update(cx, |l, cx| {
+                        l.rerolling = true;
+                        l.select("CHAMPION_SKIN_RENTAL_92004".into(), cx);
+                    })
+                });
+            }
+            let craft = |recipe: &str, picks: &[&str]| DealKind::Craft {
+                recipe: recipe.into(),
+                picks: picks.iter().map(|p| p.to_string()).collect(),
+            };
+            match scene {
+                "confirm" => prepare(&mut cx, &store, craft("SKIN_upgrade", &[pick, "CURRENCY_cosmetic"])),
+                "opened" => {
+                    prepare(&mut cx, &store, craft("CHEST_generic_OPEN", &[pick, "MATERIAL_key"]));
+                    cx.update(|cx| store.update(cx, |s, cx| s.act(Intent::Commit, cx)));
+                    settle(&mut cx, &store, |s| s.model.deal.as_ref().is_some_and(|d| d.over()));
+                }
+                _ => {}
+            }
+        }
+        "missions" => {
+            open(&mut cx, &window, &store, app::root::Tab::Missions, Section::Missions)?;
+            settle(&mut cx, &store, |s| s.model.goods.tracks.values().any(|t| !t.items.is_empty() && t.xp.total_level_xp > 0));
+            let missions = cx.update(|cx| window.read(cx).map(|r| r.missions.clone()))?;
+            cx.update(|cx| missions.update(cx, |m, _| m.picks.insert("grant-1".into(), vec!["pick-a".into()])));
+        }
+        "shop" | "buy" | "changed" => {
+            open(&mut cx, &window, &store, app::root::Tab::Shop, Section::Store)?;
+            settle(&mut cx, &store, |s| s.model.goods.balance("RP").is_some() && s.model.goods.owned.len() == 5);
+            let id = cx.update(|cx| {
+                let g = &store.read(cx).model.goods;
+                let fits = |c: &&lcu::types::CatalogItem| {
+                    c.sub_inventory_type.is_empty()
+                        && c.inventory_type == "CHAMPION_SKIN"
+                        && !g.has("CHAMPION_SKIN", c.item_id)
+                        && g.has("CHAMPION", c.item_id / 1000)
+                        && c.prices[0].cost == 1350
+                };
+                let newest = |c: &&lcu::types::CatalogItem| flow::goods::moment(&c.release_date).unwrap_or(0.) as i64;
+                g.catalog.iter().filter(fits).max_by_key(newest).map_or(0, |c| c.item_id)
+            });
+            let shop = cx.update(|cx| window.read(cx).map(|r| r.shop.clone()))?;
+            cx.update(|cx| {
+                shop.update(cx, |s, cx| {
+                    s.selected = Some(("CHAMPION_SKIN".into(), id));
+                    cx.notify();
+                })
+            });
+            if scene != "shop" {
+                prepare(&mut cx, &store, DealKind::Buy { kind: "CHAMPION_SKIN".into(), id, currency: "RP".into() });
+            }
+            if scene == "changed" {
+                mock.tweak("price");
+                cx.update(|cx| store.update(cx, |s, cx| s.act(Intent::Commit, cx)));
+                settle(&mut cx, &store, |s| s.model.deal.as_ref().is_some_and(|d| d.over()));
+            }
+        }
         _ => {}
     }
     // 触发一次绘制以请求图片，再等图片到齐
@@ -103,7 +186,12 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
         cx.capture_screenshot(window.into())?;
         settle(&mut cx, &store, |s| s.pictures_pending() == 0);
     }
+    // 入场动画按真实时间走，等它播完
+    std::thread::sleep(Duration::from_millis(250));
     cx.advance_clock(Duration::from_millis(400));
+    // 截图取的是最近画好的一帧，动画结束后要重画一次
+    cx.update(|cx| window.update(cx, |_, window, _| window.refresh()))?;
+    cx.run_until_parked();
     cx.capture_screenshot(window.into())?.save(out.join(format!("{scene}.png")))?;
     cx.update(|cx| store.read(cx).shutdown());
     let _ = std::fs::remove_dir_all(dir);
@@ -119,6 +207,29 @@ fn settle(cx: &mut HeadlessAppContext, store: &gpui::Entity<Store>, done: impl F
         quiet = if cx.update(|cx| done(store.read(cx))) { quiet + 1 } else { 0 };
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+fn open(
+    cx: &mut HeadlessAppContext,
+    window: &gpui::WindowHandle<Root>,
+    store: &gpui::Entity<Store>,
+    tab: app::root::Tab,
+    section: Section,
+) -> anyhow::Result<()> {
+    cx.update(|cx| {
+        let root = window.entity(cx)?;
+        root.update(cx, |r, cx| r.show(tab, cx));
+        anyhow::Ok(())
+    })?;
+    settle(cx, store, |s| *s.model.goods.load(section) == flow::goods::Load::Ready);
+    settle(cx, store, |s| s.model.goods.art.keys().any(|k| k.starts_with("loot:")));
+    Ok(())
+}
+
+/// 打开确认单，并等到确认按钮亮起来。
+fn prepare(cx: &mut HeadlessAppContext, store: &gpui::Entity<Store>, kind: DealKind) {
+    cx.update(|cx| store.update(cx, |s, cx| s.act(Intent::Prepare(kind), cx)));
+    settle(cx, store, |s| s.model.deal.as_ref().is_some_and(|d| d.armed(s.now())));
 }
 
 fn window_size() -> gpui::Size<gpui::Pixels> {
