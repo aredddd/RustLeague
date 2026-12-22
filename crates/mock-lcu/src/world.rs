@@ -31,6 +31,8 @@ pub struct Script {
     pub backdrop: i64,
     /// 路径里含有这段文字的读取一律失败，空表示都正常
     pub broken: &'static str,
+    /// 离开和建立房间要多少毫秒，真客户端大约一两秒
+    pub room_ms: u64,
 }
 
 impl Default for Script {
@@ -45,6 +47,7 @@ impl Default for Script {
             native: true,
             backdrop: 412000,
             broken: "",
+            room_ms: 0,
         }
     }
 }

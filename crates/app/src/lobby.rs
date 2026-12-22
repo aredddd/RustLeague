@@ -1,9 +1,11 @@
 //! 大厅：选模式、组队、选位置、排队。
 
-use flow::{Intent, OpKey, Phase};
+use std::time::Duration;
+
+use flow::{Hall, Intent, OpKey, Phase};
 use gpui::{
-    AnyElement, Context, Div, Entity, IntoElement, Render, Stateful, Window, div, linear_color_stop, linear_gradient, prelude::*,
-    px, relative,
+    Animation, AnimationExt, AnyElement, Context, Div, Entity, IntoElement, Render, Stateful, Styled, Window, div,
+    ease_out_quint, linear_color_stop, linear_gradient, prelude::*, px, relative,
 };
 use lcu::types::{Lobby, LobbyMember, Queue};
 
@@ -54,11 +56,10 @@ impl LobbyView {
     fn modes(&self, cx: &Context<Self>) -> AnyElement {
         let store = self.store.read(cx);
         let model = &store.model;
-        let busy = model.ops.busy(OpKey::CreateLobby);
         let mut queues: Vec<_> =
             model.queues.iter().filter(|q| q.is_visible && !q.is_custom && q.queue_availability == "Available").collect();
         queues.sort_by_key(|q| (FAVOURITES.iter().position(|&f| f == q.id).unwrap_or(99), q.id));
-        let open = |intent: Intent| if busy { None } else { Some(self.act(intent)) };
+        let open = |intent: Intent| Some(self.act(intent));
         let (ranked, rest): (Vec<_>, Vec<_>) = queues.into_iter().partition(|q| q.is_ranked);
         // 模式多的时候每行最多五张
         let per = rest.len().clamp(1, 5);
@@ -81,22 +82,22 @@ impl LobbyView {
                 )
             })
             .when(!ranked.is_empty(), |d| {
-                d.child(div().flex().flex_grow(1.).flex_basis(px(300.)).min_h(px(250.)).gap(px(14.)).children(ranked.iter().map(
-                    |q| {
+                d.child(div().flex().flex_grow(1.).flex_basis(px(300.)).min_h(px(250.)).gap(px(14.)).children(
+                    ranked.iter().enumerate().map(|(i, q)| {
                         let kind = if q.id == 440 { "RANKED_FLEX_SR" } else { "RANKED_SOLO_5x5" };
-                        self.ranked_poster(store, q, kind, open(Intent::CreateQueue(q.id)))
-                    },
-                )))
+                        rise("ranked", i, self.ranked_poster(store, q, kind, open(Intent::CreateQueue(q.id))))
+                    }),
+                ))
             })
-            .children(rest.chunks(per).map(|line| {
+            .children(rest.chunks(per).enumerate().map(|(n, line)| {
                 div()
                     .flex()
                     .flex_grow(1.)
                     .flex_basis(px(220.))
                     .min_h(px(170.))
                     .gap(px(14.))
-                    .children(line.iter().map(|q| {
-                        poster(
+                    .children(line.iter().enumerate().map(|(i, q)| {
+                        let card = poster(
                             store,
                             format!("q{}", q.id),
                             &art::mode(q.id, &q.game_mode, q.map_id),
@@ -125,7 +126,8 @@ impl LobbyView {
                                 .bottom(px(14.))
                                 .gap(px(1.))
                                 .child(bold(title(q), px(24.)).truncate().text_color(snow_hi())),
-                        )
+                        );
+                        rise("mode", 1 + n * per + i, card)
                     }))
                     // 最后一行不满时补空位，海报宽度保持一致
                     .children((line.len()..per).map(|_| div().flex_1()))
@@ -182,7 +184,7 @@ impl LobbyView {
         )
     }
 
-    fn member(&self, lobby: &Lobby, m: &LobbyMember, cx: &Context<Self>) -> impl IntoElement {
+    fn member(&self, lobby: &Lobby, m: &LobbyMember, entering: bool, cx: &Context<Self>) -> Stateful<Div> {
         let store = self.store.read(cx);
         let model = &store.model;
         let me = m.summoner_id == lobby.local_member.summoner_id && !m.is_bot;
@@ -236,6 +238,7 @@ impl LobbyView {
                     .child(note(format!("{} 级{}", m.summoner_level, if m.is_leader { "，房主" } else { "" })))
                     .when(lobby.game_config.show_position_selector, |d| {
                         d.child(row().h(px(26.)).pt(px(6.)).gap(px(10.)).map(|d| match places.is_empty() {
+                            true if entering => d,
                             true => d.child(note("未选位置").text_color(warn())),
                             false => d.children(places.iter().map(|p| {
                                 row()
@@ -297,7 +300,7 @@ impl LobbyView {
             .child(line("次选", 1).when(first == "FILL", |d| d.opacity(0.35)))
     }
 
-    fn party(&self, lobby: &Lobby, cx: &Context<Self>) -> AnyElement {
+    fn party(&self, lobby: &Lobby, entering: bool, cx: &Context<Self>) -> AnyElement {
         let store = self.store.read(cx);
         let model = &store.model;
         let config = &lobby.game_config;
@@ -336,50 +339,65 @@ impl LobbyView {
         let rank = model.ranked.queues.iter().find(|r| r.queue_type == kind);
 
         let start = {
-            let ready =
-                leader && !punished && !model.ops.busy(OpKey::StartSearch) && (config.is_custom || lobby.can_start_activity);
+            let ready = !entering
+                && leader
+                && !punished
+                && !model.ops.busy(OpKey::StartSearch)
+                && (config.is_custom || lobby.can_start_activity);
             let intent = if config.is_custom { Intent::StartCustom } else { Intent::StartSearch };
             let label = match () {
+                _ if entering => "正在进入…",
                 _ if !leader => "等待房主",
                 _ if config.is_custom => "进入选人",
                 _ => "开始匹配",
             };
             hero_button("start", label, Tone::Gold, ready.then(|| self.act(intent))).w(px(300.)).h(px(84.)).text_size(px(38.))
         };
-        let deck = row().flex_none().min_h(px(116.)).px(EDGE).py(px(16.)).gap(px(24.)).bg(glass()).map(|d| {
-            if searching {
-                let estimate = model.search.as_ref().map_or(0, |s| s.estimated_queue_time as u64);
-                d.child(self.timer.clone())
-                    .child(
-                        col()
-                            .flex_1()
-                            .gap(px(2.))
-                            .child(bold("正在匹配", px(18.)))
-                            .child(note(format!("预计 {}", text::clock(estimate)))),
-                    )
-                    .child(
-                        hero_button(
-                            "cancel",
-                            "取消匹配",
-                            Tone::Outline,
-                            (!model.ops.busy(OpKey::CancelSearch)).then(|| self.act(Intent::CancelSearch)),
+        let deck = row()
+            .relative()
+            .flex_none()
+            .min_h(px(116.))
+            .px(EDGE)
+            .py(px(16.))
+            .gap(px(24.))
+            .bg(glass())
+            .when(entering, |d| d.child(glide()))
+            .map(|d| {
+                if searching {
+                    let estimate = model.search.as_ref().map_or(0, |s| s.estimated_queue_time as u64);
+                    d.child(self.timer.clone())
+                        .child(
+                            col()
+                                .flex_1()
+                                .gap(px(2.))
+                                .child(bold("正在匹配", px(18.)))
+                                .child(note(format!("预计 {}", text::clock(estimate)))),
                         )
-                        .w(px(300.))
-                        .h(px(84.)),
-                    )
-            } else {
-                d.when(config.show_position_selector, |d| d.child(self.positions(lobby, searching)))
-                    .child(div().flex_1().min_w_0().flex().justify_end().text_right().map(|d| match blocked {
-                        _ if punished => d.child(self.penalty.clone()),
-                        Some(why) => d.child(div().text_color(warn()).child(why)),
-                        None => d,
-                    }))
-                    .child(start)
-            }
-        });
+                        .child(
+                            hero_button(
+                                "cancel",
+                                "取消匹配",
+                                Tone::Outline,
+                                (!model.ops.busy(OpKey::CancelSearch)).then(|| self.act(Intent::CancelSearch)),
+                            )
+                            .w(px(300.))
+                            .h(px(84.)),
+                        )
+                } else {
+                    d.when(config.show_position_selector, |d| d.child(self.positions(lobby, searching || entering)))
+                        .child(div().flex_1().min_w_0().flex().justify_end().text_right().map(|d| match blocked {
+                            _ if punished => d.child(self.penalty.clone()),
+                            Some(why) => d.child(div().text_color(warn()).child(why)),
+                            None => d,
+                        }))
+                        .child(start)
+                }
+            });
         col()
             .size_full()
-            .child(
+            .child(rise(
+                "title",
+                0,
                 row()
                     .items_start()
                     .px(EDGE)
@@ -400,9 +418,10 @@ impl LobbyView {
                         ),
                     )
                     .child(
-                        button("leave", "换模式", Tone::Outline, (!searching).then(|| self.act(Intent::LeaveLobby))).bg(glass()),
+                        button("leave", "换模式", Tone::Outline, (!searching && !entering).then(|| self.act(Intent::LeaveLobby)))
+                            .bg(glass()),
                     ),
-            )
+            ))
             .child(div().flex_1())
             .when(!waiting.is_empty(), |d| {
                 d.child(note(format!("已邀请：{}", waiting.join("、"))).px(EDGE).pb(px(10.)).text_color(warn()))
@@ -413,11 +432,13 @@ impl LobbyView {
                     .px(EDGE)
                     .pb(px(20.))
                     .gap(px(12.))
-                    .children(members.iter().take(5).map(|m| self.member(lobby, m, cx)))
+                    .children(
+                        members.iter().take(5).enumerate().map(|(i, m)| rise("seat", i, self.member(lobby, m, entering, cx))),
+                    )
                     .children((members.len()..max).map(|i| {
                         // 点空位就把光标放进好友搜索框
                         let store = self.store.clone();
-                        slot()
+                        let hole = slot()
                             .id(("empty", i))
                             .cursor_pointer()
                             .hover(|s| s.bg(alpha(ink2(), 0.7)).border_color(fog()))
@@ -427,10 +448,11 @@ impl LobbyView {
                             .border_1()
                             .border_dashed()
                             .border_color(alpha(fog(), 0.3))
-                            .child(bold("+", px(48.)).text_color(alpha(fog(), 0.7)))
+                            .child(bold("+", px(48.)).text_color(alpha(fog(), 0.7)));
+                        rise("hole", i, hole)
                     })),
             )
-            .child(deck)
+            .child(rise("deck", 0, deck))
             .into_any_element()
     }
 }
@@ -497,12 +519,38 @@ fn title(q: &lcu::types::Queue) -> String {
     }
 }
 
+/// 换页时依次升上来，第 `nth` 个晚一点到。只播一次。
+fn rise<E: Styled + IntoElement + 'static>(id: &'static str, nth: usize, element: E) -> impl IntoElement {
+    let total = 260. + 45. * nth as f32;
+    let late = 45. * nth as f32 / total;
+    element.with_animation((id, nth), Animation::new(Duration::from_millis(total as u64)).with_max_fps(60.), move |e, t| {
+        let t = ease_out_quint()(((t - late) / (1. - late)).clamp(0., 1.));
+        e.opacity(t).top(px((1. - t) * 28.))
+    })
+}
+
+/// 房间还在建：按钮上方一道来回走的金线。真房间一到就撤掉。
+fn glide() -> impl IntoElement {
+    div().absolute().top_0().left_0().right_0().h(px(2.)).overflow_hidden().child(
+        div()
+            .absolute()
+            .top_0()
+            .h_full()
+            .w(relative(0.3))
+            .bg(linear_gradient(90., linear_color_stop(alpha(gold(), 0.), 0.), linear_color_stop(gold(), 1.)))
+            .with_animation("entering", Animation::new(Duration::from_millis(1_100)).repeat().with_max_fps(30.), |d, t| {
+                d.left(relative(t * 1.3 - 0.3))
+            }),
+    )
+}
+
 impl Render for LobbyView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let lobby = self.store.read(cx).model.lobby.clone();
-        match &lobby {
-            Some(l) => self.party(l, cx),
-            None => self.modes(cx),
+        let model = &self.store.read(cx).model;
+        match (model.hall(), &model.lobby) {
+            (Hall::Entering(sketch), _) => self.party(&sketch, true, cx),
+            (Hall::Party, Some(lobby)) => self.party(lobby, false, cx),
+            _ => self.modes(cx),
         }
     }
 }

@@ -14,6 +14,7 @@ use app::{
     root::{Root, Tab},
     store::Store,
 };
+use flow::model::Intent;
 use gpui::{AppContext, HeadlessAppContext, px, size};
 use lcu::{Engine, discover::DirSource, engine::EngineConfig};
 use mock_lcu::{Mock, Script};
@@ -24,7 +25,7 @@ fn main() -> anyhow::Result<()> {
     let real_art = std::env::args().nth(1).is_none_or(|a| a != "画图");
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let dir = std::env::temp_dir().join(format!("lol-jank-{}", std::process::id()));
-    let script = Script { real_art, social: false, dodges: 0, rebounds: 0, busy: true, ..Script::default() };
+    let script = Script { real_art, social: false, dodges: 0, rebounds: 0, busy: true, room_ms: 1200, ..Script::default() };
     let mock = runtime.block_on(Mock::start(&dir, script))?;
     let platform = gpui_platform::current_platform(true);
     let mut cx =
@@ -57,6 +58,12 @@ fn main() -> anyhow::Result<()> {
         }
     }
     report("连续切页", &flips);
+    // 换模式：退出和创建各慢 1.2 秒，过渡动画盖住这段等待
+    cx.update(|cx| store.update(cx, |s, cx| s.act(Intent::CreateQueue(420), cx)));
+    report("换模式：进房间", &run(&mut cx, 2.0));
+    report("进房间后静止", &run(&mut cx, 2.0));
+    cx.update(|cx| store.update(cx, |s, cx| s.act(Intent::LeaveLobby, cx)));
+    report("换模式：回到选模式", &run(&mut cx, 2.0));
     mock.jump("planning", false);
     report("进选人头 3 秒", &run(&mut cx, 3.0));
     report("选人中（稳定后）", &run(&mut cx, 6.0));

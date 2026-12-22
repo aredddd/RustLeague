@@ -13,7 +13,7 @@ use gpui::{AppContext, HeadlessAppContext, px, size};
 use lcu::{Engine, discover::DirSource, engine::EngineConfig};
 use mock_lcu::{Mock, Script};
 
-const SCENES: [&str; 37] = [
+const SCENES: [&str; 38] = [
     "connect",
     "modes",
     "lobby",
@@ -45,6 +45,7 @@ const SCENES: [&str; 37] = [
     "nocards",
     "odd",
     "coexist",
+    "entering",
     "crowd",
     "fresh",
     "fresh-history",
@@ -76,7 +77,10 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
         "failed" => "catalog",
         _ => "",
     };
-    let mock = runtime.block_on(Mock::start(&dir, Script { broken, ..Script::default() }))?;
+    let mock = runtime.block_on(Mock::start(
+        &dir,
+        Script { broken, room_ms: if scene == "entering" { 60_000 } else { 0 }, ..Script::default() },
+    ))?;
     if scene.starts_with("fresh") {
         mock.tweak("fresh");
     }
@@ -123,6 +127,7 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
             | "buy"
             | "changed"
             | "crowd"
+            | "entering"
             | "fresh"
             | "fresh-history"
             | "noart"
@@ -150,6 +155,8 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
                 anyhow::Ok(())
             })?;
         }
+        // 房间还没建好的样子
+        "entering" => cx.update(|cx| store.update(cx, |s, cx| s.act(Intent::CreateQueue(420), cx))),
         "crowd" => {
             cx.update(|cx| store.update(cx, |s, cx| s.act(Intent::CreateQueue(440), cx)));
             settle(&mut cx, &store, |s| s.model.lobby.is_some());

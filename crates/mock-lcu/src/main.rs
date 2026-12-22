@@ -15,7 +15,8 @@ mock-lcu：模拟的英雄联盟客户端后台
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::io::Result<()> {
-    let mut script = Script::default();
+    // 真客户端换模式要等一两秒，预览时照着来
+    let mut script = Script { room_ms: 1_200, ..Script::default() };
     let (mut dir, mut scene) = (PathBuf::from("mock-run"), None);
     let mut args = std::env::args().skip(1);
     while let Some(key) = args.next() {

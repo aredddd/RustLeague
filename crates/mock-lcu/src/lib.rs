@@ -299,11 +299,15 @@ async fn serve(shared: Arc<Shared>, mut req: Request<Incoming>) -> Result<Respon
     let body = req.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
     let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
     shared.writes.lock().unwrap().push(format!("{method} {path}"));
+    let slow = if path == "/lol-lobby/v2/lobby" { shared.world.lock().unwrap().script.room_ms } else { 0 };
+    tokio::time::sleep(Duration::from_millis(slow)).await;
     match shared.take_fault(&path) {
         Some(FaultKind::LostRequest) => Err(Dropped),
         Some(FaultKind::Reject) => Ok(reply(500, &json!({ "message": "模拟的拒绝" }))),
         fault => {
             let (status, body) = shared.with(|w| w.handle(&method, &path, &body));
+            // 推送先到，答复后到
+            tokio::time::sleep(Duration::from_millis(slow / 4)).await;
             if fault == Some(FaultKind::LostReply) {
                 return Err(Dropped);
             }

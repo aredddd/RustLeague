@@ -257,6 +257,7 @@ pub struct Model {
     /// 个人主页背景皮肤编号，没设置过或读不到时为 0
     pub backdrop: i64,
     pub lobby: Option<Lobby>,
+    pub(crate) switch: crate::room::Switch,
     pub invites: Vec<ReceivedInvitation>,
     pub search: Option<Search>,
     /// 收到排队信息的时刻，用来本地推算已等待时间和惩罚剩余
@@ -402,6 +403,7 @@ impl Model {
             EngineEvent::Sent { op, result } => self.sent(op, result, now, &mut fx),
             EngineEvent::Asset { .. } => {}
         }
+        self.settle_room(now, &mut fx);
         fx
     }
 
@@ -415,6 +417,7 @@ impl Model {
         }
         self.deal_tick(now, &mut fx);
         self.warm_store(now, &mut fx);
+        self.settle_room(now, &mut fx);
         if self.connected && self.cards_retry.is_some_and(|t| now >= t) {
             self.cards_retry = Some(now + 1_000);
             self.fetch(uri::CARDS, &mut fx);
@@ -431,10 +434,20 @@ impl Model {
         let check = self.ops.checking().next().map(|_| self.recheck_at.max(now + 50));
         let ux = if self.connected { self.ux.next_check(now) } else { None };
         let patience = self.session.as_ref().map(|_| self.select_at + PATIENCE).filter(|&t| t > now);
-        [toast, check, ux, self.static_retry, self.cards_retry, patience, self.deal_wake(now), self.warm_wake()]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            toast,
+            check,
+            ux,
+            self.static_retry,
+            self.cards_retry,
+            patience,
+            self.deal_wake(now),
+            self.warm_wake(),
+            self.room_wake(now),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     // ---------------------------------------------------------------- 资源
@@ -818,6 +831,7 @@ impl Model {
         self.me = None;
         self.backdrop = 0;
         self.lobby = None;
+        self.switch = Default::default();
         self.search = None;
         self.ready = None;
         self.invites.clear();
@@ -899,24 +913,12 @@ impl Model {
                 self.ux.keep = keep;
                 self.guard_ux(now, f);
             }
-            Intent::CreateQueue(id) => self.post(OpKey::CreateLobby, uri::LOBBY, Some(json!({ "queueId": id })), now, f),
-            Intent::CreateCustom { draft } => {
-                let body = json!({
-                    "customGameLobby": {
-                        "configuration": {
-                            "gameMode": "CLASSIC", "gameMutator": "", "gameServerRegion": "", "mapId": 11,
-                            "mutators": { "id": if draft { 2 } else { 1 } },
-                            "spectatorPolicy": "AllAllowed", "teamSize": 5
-                        },
-                        "lobbyName": self.me.as_ref().map_or("练习".into(), |m| format!("{}的练习", m.name())),
-                        "lobbyPassword": format!("{:04}", now % 10_000)
-                    },
-                    "isCustom": true
-                });
-                self.post(OpKey::CreateLobby, uri::LOBBY, Some(body), now, f);
-            }
+            Intent::CreateQueue(_) | Intent::CreateCustom { .. } => self.enter_room(intent, now, f),
             Intent::StartCustom => self.post(OpKey::StartSearch, "/lol-lobby/v1/lobby/custom/start-champ-select", None, now, f),
-            Intent::LeaveLobby => self.request(OpKey::LeaveLobby, Method::Delete, uri::LOBBY, None, now, f),
+            Intent::LeaveLobby => {
+                self.request(OpKey::LeaveLobby, Method::Delete, uri::LOBBY, None, now, f);
+                self.leave_room(now);
+            }
             Intent::Positions(first, second) => {
                 let second = if second == first && first != "FILL" { "UNSELECTED".into() } else { second };
                 let body = json!({ "firstPreference": first, "secondPreference": second });
@@ -1200,6 +1202,28 @@ impl Model {
             path: format!("/lol-champ-select/v1/session/actions/{action}"),
             body: Some(json!({ "championId": champion })),
         });
+    }
+
+    pub(crate) fn create_room(&mut self, intent: &Intent, now: Millis, fx: &mut Effects) {
+        match *intent {
+            Intent::CreateQueue(id) => self.post(OpKey::CreateLobby, uri::LOBBY, Some(json!({ "queueId": id })), now, fx),
+            Intent::CreateCustom { draft } => {
+                let body = json!({
+                    "customGameLobby": {
+                        "configuration": {
+                            "gameMode": "CLASSIC", "gameMutator": "", "gameServerRegion": "", "mapId": 11,
+                            "mutators": { "id": if draft { 2 } else { 1 } },
+                            "spectatorPolicy": "AllAllowed", "teamSize": 5
+                        },
+                        "lobbyName": self.me.as_ref().map_or("练习".into(), |m| format!("{}的练习", m.name())),
+                        "lobbyPassword": format!("{:04}", now % 10_000)
+                    },
+                    "isCustom": true
+                });
+                self.post(OpKey::CreateLobby, uri::LOBBY, Some(body), now, fx);
+            }
+            _ => {}
+        }
     }
 
     fn post(&mut self, key: OpKey, path: &str, body: Option<Value>, now: Millis, fx: &mut Effects) {

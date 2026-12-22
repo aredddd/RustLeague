@@ -6,6 +6,7 @@ pub mod deal;
 pub mod goods;
 pub mod model;
 pub mod ops;
+pub mod room;
 pub mod runes;
 pub mod ux;
 
@@ -14,6 +15,7 @@ pub use deal::{Deal, DealKind, Step};
 pub use goods::{Goods, Section};
 pub use model::{Effect, Intent, Model, Phase, Toast, ToastKind, wanted};
 pub use ops::{OpKey, OpState, Ops};
+pub use room::Hall;
 pub use runes::RuneDraft;
 pub use ux::{UxGuard, UxMode};
 

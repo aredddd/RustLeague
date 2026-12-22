@@ -3,7 +3,7 @@
 mod common;
 
 use common::{Rig, fast};
-use flow::{Effect, Form, Intent, OpState, Phase, Stage, UxMode};
+use flow::{Effect, Form, Hall, Intent, OpState, Phase, Stage, UxMode};
 use mock_lcu::{FaultKind, Script};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -258,4 +258,56 @@ async fn unusable_champ_select_offers_a_way_out() {
         rig.act(Intent::HandBack);
         rig.until("官方界面回来", |m| m.ux_running).await;
     }
+}
+
+fn slow_room() -> Script {
+    Script { room_ms: 600, ..fast(1.0) }
+}
+
+fn entering(m: &flow::Model) -> bool {
+    matches!(m.hall(), Hall::Entering(_))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switching_modes_moves_the_screen_at_once() {
+    let mut rig = Rig::new("switch", slow_room()).await;
+    rig.reach_lobby().await;
+    rig.until("进了房间", |m| matches!(m.hall(), Hall::Party)).await;
+    rig.act(Intent::LeaveLobby);
+    assert!(rig.model.lobby.is_some() && matches!(rig.model.hall(), Hall::Modes), "后台还没答应，界面先回模式页");
+    // 离开还没完成就点了新模式，而且手快点了两下
+    rig.act(Intent::CreateQueue(450));
+    rig.act(Intent::CreateQueue(450));
+    let Hall::Entering(sketch) = rig.model.hall() else { panic!("应当马上进房间页") };
+    assert_eq!((sketch.game_config.queue_id, sketch.members.len()), (450, 1));
+    assert!(!sketch.can_start_activity);
+    assert_eq!(rig.sent("POST /lol-lobby/v2/lobby"), 1, "离开完成之前不能发，否则新房间会被一起关掉");
+    // 中途不能闪回旧房间，也不能闪回模式页
+    let start = std::time::Instant::now();
+    while entering(&rig.model) {
+        assert!(start.elapsed().as_secs() < 5);
+        rig.idle(5).await;
+    }
+    assert!(matches!(rig.model.hall(), Hall::Party), "直接换成真房间");
+    assert_eq!(rig.model.lobby.as_ref().unwrap().game_config.queue_id, 450);
+    rig.idle(1_000).await;
+    assert!(matches!(rig.model.hall(), Hall::Party));
+    assert_eq!(rig.sent("POST /lol-lobby/v2/lobby"), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_switch_returns_to_the_truth() {
+    let mut rig = Rig::new("switch-no", slow_room()).await;
+    rig.reach_lobby().await;
+    rig.until("进了房间", |m| matches!(m.hall(), Hall::Party)).await;
+    rig.mock.fault("/lol-lobby/v2/lobby", FaultKind::Reject);
+    rig.act(Intent::LeaveLobby);
+    rig.until("没离开成，回到原来的房间", |m| matches!(m.hall(), Hall::Party)).await;
+    assert!(!rig.model.toasts.is_empty(), "要说一声");
+    rig.act(Intent::LeaveLobby);
+    rig.until("离开了", |m| m.lobby.is_none()).await;
+    rig.mock.fault("/lol-lobby/v2/lobby", FaultKind::Reject);
+    rig.act(Intent::CreateQueue(450));
+    assert!(entering(&rig.model));
+    rig.until("没建成，回到模式页", |m| matches!(m.hall(), Hall::Modes)).await;
 }
