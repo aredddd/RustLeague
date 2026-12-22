@@ -22,10 +22,10 @@ use crate::{
 };
 
 /// 双方座位等高对齐，一眼能对上楼层。
-const SEAT_MIN: f32 = 84.;
+const SEAT_MIN: f32 = 78.;
 const SEAT_MAX: f32 = 118.;
 /// 左下聊天与右下配置等高，两列底边对齐。
-const FOOT: f32 = 172.;
+const FOOT: f32 = 150.;
 
 const ROLES: [(&str, &str); 7] = [
     ("", "全部"),

@@ -3,6 +3,7 @@
 pub mod after;
 pub mod champ;
 pub mod chat;
+pub mod diag;
 pub mod elevate;
 pub mod history;
 pub mod input;

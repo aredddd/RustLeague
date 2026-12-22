@@ -1,3 +1,7 @@
 [build]
 # 本机内存只有 18G，限制并行编译数
 jobs = 4
+
+[target.x86_64-pc-windows-msvc]
+# 运行库静态链接，拷过去就能跑，不要求另装 VC++ 运行库
+rustflags = ["-C", "target-feature=+crt-static"]

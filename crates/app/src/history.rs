@@ -102,7 +102,9 @@ fn verdict(game: &Game) -> Option<(&'static str, gpui::Rgba)> {
 }
 
 impl Render for History {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 窗口窄时详情只剩五百多像素，改用紧凑列宽
+        let compact = window.viewport_size().width < px(1400.);
         let store = self.store.read(cx);
         let model = &store.model;
         let games = model.history.as_deref().unwrap_or_default();
@@ -138,7 +140,7 @@ impl Render for History {
         let right = match detail {
             Some(game) => {
                 let me = model.me.clone().unwrap_or_default();
-                col().child(score::table(store, &score::from_game(game, &me))).into_any_element()
+                col().child(score::table(store, &score::from_game(game, &me), compact)).into_any_element()
             }
             None if self.selected.is_some() => note("正在读取这一局…").into_any_element(),
             None => div().into_any_element(),

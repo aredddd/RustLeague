@@ -59,6 +59,8 @@ impl Root {
             let on = self.tab == which;
             row()
                 .id(label)
+                // 顶栏是拖动区，可点的东西必须挡住它，否则 Windows 上点击会变成拖窗口
+                .occlude()
                 .h_full()
                 .px(px(14.))
                 .relative()
@@ -75,7 +77,8 @@ impl Root {
             Tone::Outline,
             (model.connected && !model.ops.busy(OpKey::LaunchUx)).then(|| self.act(Intent::HandBack)),
         )
-        .h(px(30.));
+        .h(px(30.))
+        .occlude();
         row()
             .h(TOP_BAR)
             .flex_none()
@@ -97,7 +100,7 @@ impl Root {
             }))
             .when(official && model.connected, |d| {
                 let label = if model.ux.mode == UxMode::Official { "关掉官方界面" } else { "再试着关掉官方界面" };
-                d.child(button("take-over", label, Tone::Paper, Some(self.act(Intent::TakeOver))).h(px(30.)).mr(px(8.)))
+                d.child(button("take-over", label, Tone::Paper, Some(self.act(Intent::TakeOver))).h(px(30.)).mr(px(8.)).occlude())
             })
             .child(hand_back)
             .child(div().w(px(12.)))
@@ -182,7 +185,7 @@ impl Root {
 
 /// Windows 自绘标题栏按钮。图形用两三条线拼出来，不依赖图标字体。
 fn window_buttons(window: &Window) -> Vec<AnyElement> {
-    let glyph = |s: &'static str| div().text_size(px(13.)).child(s);
+    let square = |size: f32| div().size(px(size)).border_1().border_color(mist());
     let cell = |area: WindowControlArea, close: bool, inner: gpui::Div| {
         row()
             .id(match area {
@@ -200,11 +203,11 @@ fn window_buttons(window: &Window) -> Vec<AnyElement> {
             .child(inner)
             .into_any_element()
     };
-    let max = if window.is_maximized() { "❐" } else { "☐" };
+    let max = square(if window.is_maximized() { 8. } else { 10. });
     vec![
-        cell(WindowControlArea::Min, false, glyph("—")),
-        cell(WindowControlArea::Max, false, glyph(max)),
-        cell(WindowControlArea::Close, true, glyph("✕")),
+        cell(WindowControlArea::Min, false, div().w(px(10.)).h(px(1.)).bg(mist())),
+        cell(WindowControlArea::Max, false, max),
+        cell(WindowControlArea::Close, true, div().text_size(px(20.)).child("×")),
     ]
 }
 

@@ -13,6 +13,8 @@ use image::Frame;
 use lcu::{Command, Engine, EngineEvent, HttpError};
 use smallvec::smallvec;
 
+use crate::diag;
+
 /// 状态机要求窗口做的事，由 `app` 层落实。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowRequest {
@@ -86,13 +88,21 @@ impl Store {
 
     fn receive(&mut self, batch: Vec<EngineEvent>, cx: &mut Context<Self>) {
         for event in batch {
+            self.trace(&event);
             match event {
                 EngineEvent::Asset { path, result } => self.decode(path, result, cx),
                 event => {
                     if matches!(event, EngineEvent::Connected { .. }) {
                         self.pictures.borrow_mut().retain(|_, p| !matches!(p, Picture::Retry));
                     }
+                    let (phase, ux) = (self.model.phase, self.model.ux.mode);
                     let effects = self.model.on_event(event, self.now(), Self::epoch_ms());
+                    if self.model.phase != phase {
+                        diag::line(format_args!("阶段 {phase:?} -> {:?}", self.model.phase));
+                    }
+                    if self.model.ux.mode != ux {
+                        diag::line(format_args!("界面归属 {ux:?} -> {:?}", self.model.ux.mode));
+                    }
                     self.run(effects, cx);
                 }
             }
@@ -105,11 +115,35 @@ impl Store {
         for effect in effects {
             match effect {
                 Effect::Fetch { uri, rev } => self.engine.send(Command::Fetch { uri, rev }),
-                Effect::Send { op, method, path, body } => self.engine.send(Command::Send { op, method, path, body }),
+                Effect::Send { op, method, path, body } => {
+                    diag::line(format_args!("发送 #{} {method:?} {}", op & 0xffff, diag::mask(&path)));
+                    self.engine.send(Command::Send { op, method, path, body });
+                }
                 Effect::Poll(ms) => self.engine.send(Command::PollEvery(Duration::from_millis(ms))),
                 Effect::Show => cx.emit(WindowRequest::Show),
                 Effect::Hide => cx.emit(WindowRequest::Hide),
             }
+        }
+    }
+
+    fn trace(&self, event: &EngineEvent) {
+        match event {
+            EngineEvent::Probe(p) => diag::line(format_args!(
+                "探测：客户端{}，官方界面{}{}",
+                if p.client_pid.is_some() { "在运行" } else { "没开" },
+                if p.ux_running { "在运行" } else { "没开" },
+                if p.ux_unreadable { "，但没有权限读取" } else { "" }
+            )),
+            EngineEvent::Connected { .. } => diag::line(format_args!("已连上后台")),
+            EngineEvent::Disconnected => diag::line(format_args!("和后台断开")),
+            EngineEvent::Sent { op, result } => match result {
+                Ok(_) => diag::line(format_args!("结果 #{} 成功", op & 0xffff)),
+                Err(e) => diag::line(format_args!("结果 #{} {}", op & 0xffff, brief(e))),
+            },
+            EngineEvent::Fetched { uri, result: Err(e), .. } if !matches!(e, HttpError::Status { status: 404, .. }) => {
+                diag::line(format_args!("读取失败 {} {}", diag::mask(uri), brief(e)))
+            }
+            _ => {}
         }
     }
 
@@ -234,6 +268,16 @@ impl Store {
 
     pub fn profile_icon(&self, id: i64) -> Option<Arc<RenderImage>> {
         self.picture(&format!("/lol-game-data/assets/v1/profile-icons/{id}.jpg"))
+    }
+}
+
+/// 日志里只留错误类别和状态码，不留后台返回的原文。
+fn brief(e: &HttpError) -> String {
+    match e {
+        HttpError::Status { status, .. } => format!("被拒绝，状态码 {status}"),
+        HttpError::NotSent => "没有发出去".into(),
+        HttpError::Unknown => "没收到结果".into(),
+        HttpError::BadBody => "返回内容无法解析".into(),
     }
 }
 

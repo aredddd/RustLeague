@@ -37,8 +37,14 @@ async fn main() -> std::io::Result<()> {
         mock.jump(&scene, false);
     }
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let (mut every, mut shown) = (tokio::time::interval(std::time::Duration::from_millis(200)), 0);
     loop {
         tokio::select! {
+            _ = every.tick() => {
+                let writes = mock.writes();
+                writes[shown..].iter().for_each(|w| println!("收到 {w}"));
+                shown = writes.len();
+            }
             _ = tokio::signal::ctrl_c() => break,
             line = lines.next_line() => match line?.as_deref().map(str::trim) {
                 Some("quit") => break,

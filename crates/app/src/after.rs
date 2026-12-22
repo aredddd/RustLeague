@@ -137,10 +137,17 @@ impl Render for After {
                     ),
             )
             .child(
-                div().id("eog").flex_1().min_h_0().overflow_y_scroll().px(px(36.)).py(px(18.)).child(score::table(store, &sides)),
+                div()
+                    .id("eog")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(36.))
+                    .py(px(18.))
+                    .child(score::table(store, &sides, false)),
             )
             .child(
-                col().flex_none().px(px(36.)).pb(px(24.)).gap(px(12.)).children(skip).child(
+                col().flex_none().px(px(36.)).pt(px(14.)).pb(px(24.)).gap(px(12.)).children(skip).child(
                     row()
                         .justify_end()
                         .gap(px(12.))

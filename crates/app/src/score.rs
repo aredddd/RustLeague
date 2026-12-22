@@ -109,7 +109,8 @@ pub fn thousands(n: i64) -> String {
     if n >= 10_000 { format!("{:.1} 万", n as f64 / 10_000.) } else { n.to_string() }
 }
 
-pub fn table(store: &Store, sides: &[Side]) -> impl IntoElement {
+/// `compact`：窄处使用，各列收窄但仍逐列对齐。
+pub fn table(store: &Store, sides: &[Side], compact: bool) -> impl IntoElement {
     let top = sides.iter().flat_map(|s| &s.lines).map(|l| l.damage).max().unwrap_or(1).max(1);
     col().gap(px(18.)).children(sides.iter().map(|side| {
         let total = side.lines.iter().fold([0; 3], |t, l| [t[0] + l.kda[0], t[1] + l.kda[1], t[2] + l.kda[2]]);
@@ -126,16 +127,17 @@ pub fn table(store: &Store, sides: &[Side]) -> impl IntoElement {
                     .child(div().flex_1())
                     .child(note(format!("击杀 {} · 经济 {}", total[0], thousands(gold)))),
             )
-            .children(side.lines.iter().map(|l| line(store, l, tint, top)))
+            .children(side.lines.iter().map(|l| line(store, l, tint, top, compact)))
     }))
 }
 
-fn line(store: &Store, l: &Line, tint: Rgba, top: i64) -> impl IntoElement {
+fn line(store: &Store, l: &Line, tint: Rgba, top: i64, compact: bool) -> impl IntoElement {
+    let pick = |narrow: f32, wide: f32| px(if compact { narrow } else { wide });
     let bar = l.damage as f32 / top as f32;
     row()
         .h(px(46.))
         .px(px(10.))
-        .gap(px(12.))
+        .gap(pick(8., 12.))
         .rounded(RADIUS_S)
         .bg(if l.me { ink2() } else { ink1() })
         .child(
@@ -156,22 +158,22 @@ fn line(store: &Store, l: &Line, tint: Rgba, top: i64) -> impl IntoElement {
         .child(
             col()
                 .flex_1()
-                .min_w(px(96.))
+                .min_w(pick(60., 96.))
                 .max_w(px(240.))
                 .child(div().truncate().text_size(px(13.)).text_color(if l.me { paper() } else { fog() }).child(l.name.clone()))
                 .child(note(store.model.champion_name(l.champion).to_string()).text_color(mist()).truncate()),
         )
         .child(
             col()
-                .w(px(84.))
+                .flex_none()
+                .w(pick(76., 84.))
                 .items_center()
                 .child(display(format!("{} / {} / {}", l.kda[0], l.kda[1], l.kda[2]), px(16.)))
                 .child(note(kda_ratio(l.kda)).text_size(px(11.)).text_color(mist())),
         )
         .child(
             col()
-                .flex_1()
-                .min_w(px(96.))
+                .map(|d| if compact { d.flex_none().w(px(62.)) } else { d.flex_1().min_w(px(96.)) })
                 .gap(px(4.))
                 .child(div().text_size(px(12.)).text_color(fog()).child(format!("伤害 {}", thousands(l.damage))))
                 .child(
@@ -185,14 +187,20 @@ fn line(store: &Store, l: &Line, tint: Rgba, top: i64) -> impl IntoElement {
         )
         .child(
             col()
-                .w(px(72.))
+                .flex_none()
+                .w(pick(54., 72.))
                 .items_end()
                 .text_size(px(12.))
                 .text_color(fog())
                 .child(thousands(l.gold))
                 .child(div().text_color(mist()).child(format!("补刀 {}", l.cs))),
         )
-        .child(row().gap(px(3.)).children((0..7).map(|i| item(store, l.items.get(i).copied().unwrap_or(0), px(26.)))))
+        .child(
+            row()
+                .flex_none()
+                .gap(pick(2., 3.))
+                .children((0..7).map(|i| item(store, l.items.get(i).copied().unwrap_or(0), pick(20., 26.)))),
+        )
 }
 
 #[cfg(test)]

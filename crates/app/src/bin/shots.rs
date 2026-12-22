@@ -1,5 +1,5 @@
 //! 离屏截图：起模拟后台，跳到指定场景，把真实界面渲染成图片。
-//! 用法：shots <输出目录> [场景…]
+//! 用法：shots <输出目录> [场景…]，窗口大小可用环境变量 SHOT_SIZE=1240x760 指定
 
 use std::{
     path::PathBuf,
@@ -49,7 +49,7 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
     });
     let store = cx.update(|cx| cx.new(|cx| Store::new(engine, events, cx)));
     let s = store.clone();
-    let window = cx.open_window(size(px(1440.), px(900.)), move |_, cx| cx.new(|cx| Root::new(s, cx)))?;
+    let window = cx.open_window(window_size(), move |_, cx| cx.new(|cx| Root::new(s, cx)))?;
     if scene == "connect" {
         settle(&mut cx, &store, |s| !s.model.connected);
     } else {
@@ -119,4 +119,11 @@ fn settle(cx: &mut HeadlessAppContext, store: &gpui::Entity<Store>, done: impl F
         quiet = if cx.update(|cx| done(store.read(cx))) { quiet + 1 } else { 0 };
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+fn window_size() -> gpui::Size<gpui::Pixels> {
+    let given = std::env::var("SHOT_SIZE").ok();
+    let parsed = given.as_deref().and_then(|v| v.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+    let (w, h): (f32, f32) = parsed.unwrap_or((1440., 900.));
+    size(px(w), px(h))
 }

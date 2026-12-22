@@ -37,6 +37,7 @@ enum TrayAction {
 }
 
 pub fn launch(source: Arc<dyn ProcessSource>, cx: &mut App) {
+    crate::diag::start();
     crate::init(cx);
     let dog = Watchdog::spawn();
     let teller = dog.clone();
@@ -93,10 +94,11 @@ pub fn show(cx: &mut App) {
     cx.spawn(async move |cx| match opened.await {
         Ok(window) => cx.update(|cx| {
             cx.global_mut::<Shell>().window = Some(window);
+            crate::diag::line(format_args!("窗口已打开"));
             cx.activate(true);
         }),
         Err(e) => {
-            eprintln!("窗口打开失败：{e}");
+            crate::diag::line(format_args!("窗口打开失败：{e:#}"));
             cx.update(|cx| cx.quit());
         }
     })
@@ -105,6 +107,7 @@ pub fn show(cx: &mut App) {
 
 /// 进入对局：窗口整个关掉，图片全部释放，只剩后台连接和托盘图标。
 fn hide(cx: &mut App) {
+    crate::diag::line(format_args!("进入对局，关闭窗口"));
     #[cfg(target_os = "windows")]
     unsafe {
         // 游戏由后台拉起，提前允许它把自己放到最前面。
