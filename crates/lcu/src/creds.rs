@@ -23,6 +23,11 @@ pub fn parse_command_line(line: &str) -> Option<Credentials> {
     (port != 0).then_some(Credentials { port, token, pid })
 }
 
+/// 大区编号，例如 HN10。国服战绩服务器按它区分。
+pub fn parse_platform(line: &str) -> Option<String> {
+    arg(line, "--rso_platform_id=")
+}
+
 fn arg(line: &str, key: &str) -> Option<String> {
     // 必须是一个完整参数名：前一个字符是行首、空白或引号。
     // 否则 `--app-port=` 可能误命中 `--riotclient-app-port=` 之类的长参数。
@@ -58,6 +63,12 @@ mod tests {
     fn parses_quoted_command_line() {
         let c = parse_command_line(UX).unwrap();
         assert_eq!((c.port, c.token.as_str(), c.pid), (50002, "aB3_x-Yz9", 4321));
+    }
+
+    #[test]
+    fn reads_the_platform() {
+        assert_eq!(parse_platform(UX).as_deref(), Some("HN10"));
+        assert_eq!(parse_platform("LeagueClientUx.exe --app-port=1"), None);
     }
 
     #[test]

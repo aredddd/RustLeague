@@ -59,7 +59,7 @@ async fn main() -> std::io::Result<()> {
             }
         }
     }
-    for file in ["client.pid", "ux.cmdline", "ux.visible", "lockfile"] {
+    for file in ["client.pid", "ux.cmdline", "ux.visible", "lockfile", "remote.url"] {
         let _ = std::fs::remove_file(dir.join(file));
     }
     Ok(())
