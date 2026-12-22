@@ -52,11 +52,20 @@ pub enum HttpError {
     /// 请求可能已经生效，必须先核对状态。
     #[error("请求已发出，但没有收到结果")]
     Unknown,
-    #[error("后台拒绝了请求（{status}）{message}")]
+    #[error("{}", refusal(message))]
     Status { status: u16, message: String },
     #[error("后台返回的内容无法解析")]
     BadBody,
 }
+
+/// 给人看的拒绝原因。后台给的是中文就照用；英文原文不上界面，由日志记。
+pub fn refusal(message: &str) -> &str {
+    let chinese = message.chars().any(|c| matches!(c, '\u{4e00}'..='\u{9fff}'));
+    if chinese && !message.contains(|c: char| c.is_ascii_alphabetic()) { message } else { "客户端没有接受" }
+}
+
+/// 拒绝原因最多留这么多个字，超过的截掉。
+pub const REASON_MAX: usize = 400;
 
 type Stream = TlsStream<TcpStream>;
 type Sender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
@@ -183,7 +192,7 @@ fn to_json(body: Bytes) -> Result<Value, HttpError> {
 fn error_message(body: &[u8]) -> String {
     serde_json::from_slice::<Value>(body)
         .ok()
-        .and_then(|v| v.get("message")?.as_str().map(|s| s.chars().take(160).collect()))
+        .and_then(|v| v.get("message")?.as_str().map(|s| s.chars().take(REASON_MAX).collect()))
         .unwrap_or_default()
 }
 
@@ -286,6 +295,15 @@ mod tests {
     fn encodes_only_unsafe_characters() {
         assert_eq!(encode_path("/a/b?x=1&y=%20"), "/a/b?x=1&y=%20");
         assert_eq!(encode_path("a b/中"), "/a%20b/%E4%B8%AD");
+    }
+
+    #[test]
+    fn english_refusals_stay_off_the_screen() {
+        let refused = |message: &str| HttpError::Status { status: 400, message: message.into() }.to_string();
+        assert_eq!(refused("Could not assign value to 'fromId' because the input is not a string."), "客户端没有接受");
+        assert_eq!(refused(""), "客户端没有接受");
+        assert_eq!(refused("你已被禁言"), "你已被禁言");
+        assert_eq!(refused("fromId 不对"), "客户端没有接受");
     }
 
     #[test]

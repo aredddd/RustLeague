@@ -1,6 +1,6 @@
 //! 聊天框：选人房间和好友私聊共用。
 
-use flow::Intent;
+use flow::{Intent, OpKey, OpState};
 use gpui::{Context, Entity, IntoElement, Render, ScrollHandle, Subscription, Window, div, prelude::*, px};
 
 use crate::{
@@ -12,11 +12,13 @@ use crate::{
 
 pub struct ChatBox {
     store: Entity<Store>,
-    input: Entity<TextInput>,
+    pub input: Entity<TextInput>,
     /// 空表示当前选人房间
     target: Option<String>,
     scroll: ScrollHandle,
     seen: usize,
+    /// 已发出、还没有结果的那句
+    sending: Option<(OpKey, String)>,
     _watch: [Subscription; 2],
 }
 
@@ -32,26 +34,49 @@ impl ChatBox {
     fn new(store: Entity<Store>, target: Option<String>, hint: &'static str, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| TextInput::new(hint, cx));
         let watch = [
-            cx.observe(&store, |_, _, cx| cx.notify()),
+            cx.observe(&store, |this: &mut Self, _, cx| {
+                this.settle(cx);
+                cx.notify();
+            }),
             cx.subscribe(&input, |this: &mut Self, _, event, cx| {
                 if *event == InputEvent::Submit {
                     this.send(cx);
                 }
             }),
         ];
-        Self { store, input, target, scroll: ScrollHandle::new(), seen: 0, _watch: watch }
+        Self { store, input, target, scroll: ScrollHandle::new(), seen: 0, sending: None, _watch: watch }
     }
 
     fn conversation(&self, cx: &Context<Self>) -> Option<String> {
         self.target.clone().or_else(|| self.store.read(cx).model.room_id().cloned())
     }
 
-    fn send(&mut self, cx: &mut Context<Self>) {
+    pub fn send(&mut self, cx: &mut Context<Self>) {
         let body = self.input.read(cx).text().trim().to_string();
-        let Some(conversation) = self.conversation(cx).filter(|_| !body.is_empty()) else { return };
-        self.store.update(cx, |s, cx| s.act(Intent::Chat { conversation, body }, cx));
-        self.input.update(cx, |i, cx| i.set_text("", cx));
+        let Some(conversation) = self.conversation(cx).filter(|_| !body.is_empty() && self.sending.is_none()) else { return };
+        self.store.update(cx, |s, cx| s.act(Intent::Chat { conversation, body: body.clone() }, cx));
+        let model = &self.store.read(cx).model;
+        // 没连上时根本不会发，字留着
+        if model.ops.busy(model.last_chat()) {
+            self.sending = Some((model.last_chat(), body));
+        }
     }
+
+    /// 后台收下了才清空输入框；没发成就让字留着。
+    fn settle(&mut self, cx: &mut Context<Self>) {
+        let ops = &self.store.read(cx).model.ops;
+        let Some((key, body)) = self.sending.take_if(|(key, _)| !ops.busy(*key)) else { return };
+        if ops.state(key) == Some(&OpState::Done)
+            && let Some(rest) = after_sent(&body, self.input.read(cx).text()).map(String::from)
+        {
+            self.input.update(cx, |i, cx| i.set_text(rest, cx));
+        }
+    }
+}
+
+/// 发成之后输入框该剩什么。等结果时又接着打的字要留下；整句改过就不动。
+fn after_sent<'a>(sent: &str, now: &'a str) -> Option<&'a str> {
+    now.trim_start().strip_prefix(sent).map(str::trim_start)
 }
 
 impl Render for ChatBox {
@@ -126,5 +151,17 @@ impl Render for ChatBox {
                     .text_size(px(13.))
                     .child(self.input.clone()),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_sent_part_is_cleared() {
+        assert_eq!(after_sent("来一把", " 来一把 "), Some(""));
+        assert_eq!(after_sent("来一把", "来一把 我打野"), Some("我打野"));
+        assert_eq!(after_sent("来一把", "算了"), None);
     }
 }

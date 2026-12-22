@@ -320,6 +320,8 @@ pub struct Model {
     pub toasts: Vec<Toast>,
     next_toast: u64,
     chat_seq: u64,
+    /// 最近一次发出的聊天
+    last_chat: u64,
     revs: HashMap<String, u64>,
     recheck_at: Millis,
     /// 静态数据没取到时重试的时刻
@@ -642,6 +644,11 @@ impl Model {
         let id = self.me.as_ref().map_or(0, |s| s.summoner_id);
         (m.from_summoner_id != 0 && m.from_summoner_id == id)
             || self.chat_me.as_ref().is_some_and(|c| !c.id.is_empty() && c.id == m.from_id)
+    }
+
+    /// 最近一次发出的聊天，输入框据此决定清空还是留着。
+    pub fn last_chat(&self) -> OpKey {
+        OpKey::Chat(self.last_chat)
     }
 
     /// 选人房间的聊天会话。
@@ -1023,11 +1030,9 @@ impl Model {
                 let body = body.trim();
                 if !body.is_empty() {
                     self.chat_seq += 1;
-                    let id = self.me.as_ref().map_or(0, |m| m.summoner_id);
-                    let message = json!({
-                        "body": body, "fromId": id, "fromPid": "", "fromSummonerId": id, "id": conversation,
-                        "isHistorical": false, "timestamp": "", "type": "chat"
-                    });
+                    self.last_chat = self.chat_seq;
+                    // 发送人由后台自己填。fromId 要的是文字，曾经误发成数字，整条被拒
+                    let message = json!({ "body": body, "type": "chat" });
                     self.post(
                         OpKey::Chat(self.chat_seq),
                         &format!("{}/{conversation}/messages", uri::CONVERSATIONS),

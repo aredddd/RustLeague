@@ -311,3 +311,70 @@ async fn a_refused_switch_returns_to_the_truth() {
     assert!(entering(&rig.model));
     rig.until("没建成，回到模式页", |m| matches!(m.hall(), Hall::Modes)).await;
 }
+
+const FRIEND: &str = "2001@hn10.pvp.net";
+
+fn chat(conversation: &str, body: &str) -> Intent {
+    Intent::Chat { conversation: conversation.into(), body: body.into() }
+}
+
+fn heard(m: &flow::Model, conversation: &str, body: &str) -> bool {
+    m.messages.get(conversation).is_some_and(|l| l.iter().any(|x| x.body == body && m.is_mine(x)))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn friend_message_is_accepted() {
+    let mut rig = Rig::new("chat-friend", fast(5.0)).await;
+    rig.reach_lobby().await;
+    rig.act(chat(FRIEND, "来一把"));
+    rig.until("好友私聊发出", |m| heard(m, FRIEND, "来一把")).await;
+    assert!(rig.model.toasts.is_empty(), "{:?}", rig.model.toasts);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn champ_select_message_is_accepted() {
+    let mut rig = Rig::new("chat-room", fast(5.0)).await;
+    rig.reach_lobby().await;
+    rig.mock.jump("planning", true);
+    rig.until("选人房间", |m| m.room_id().is_some()).await;
+    let room = rig.model.room_id().unwrap().clone();
+    rig.act(chat(&room, "我玩上单"));
+    rig.until("选人聊天发出", |m| heard(m, &room, "我玩上单")).await;
+    assert!(rig.model.toasts.is_empty(), "{:?}", rig.model.toasts);
+}
+
+/// 没有别的测试发到的几种请求体，也要过一遍类型校验。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_room_and_rune_pages_have_the_right_types() {
+    let mut rig = Rig::new("shapes", fast(5.0)).await;
+    rig.until("登录数据", |m| m.me.is_some() && !m.pages.is_empty() && !m.styles.is_empty()).await;
+    rig.act(Intent::CreateCustom { draft: true });
+    rig.until("自定义房间", |m| m.phase == Phase::Lobby && m.lobby.is_some()).await;
+    let page = rig.model.pages.iter().find(|p| !p.current).unwrap().id;
+    rig.act(Intent::SelectPage(page));
+    rig.until("切换符文页", |m| m.current_page().is_some_and(|p| p.id == page)).await;
+    let count = rig.model.pages.len();
+    let mut draft = flow::RuneDraft::from_page(rig.model.current_page().unwrap());
+    draft.page_id = 0;
+    rig.act(Intent::SavePage(draft));
+    rig.until("新建符文页", |m| m.pages.len() == count + 1).await;
+    rig.act(Intent::StartCustom);
+    rig.until("自定义选人", |m| m.session.is_some()).await;
+    rig.act(Intent::Dodge);
+    rig.until("退出选人", |m| m.session.is_none()).await;
+    assert!(rig.model.toasts.is_empty(), "{:?}", rig.model.toasts);
+}
+
+/// 界面只说一句中文，状态是失败，输入框据此把字留着。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_message_is_reported_in_chinese_and_not_resent() {
+    let mut rig = Rig::new("chat-refused", fast(5.0)).await;
+    rig.reach_lobby().await;
+    rig.mock.fault("/messages", FaultKind::Reject);
+    rig.act(chat(FRIEND, "来一把"));
+    let key = rig.model.last_chat();
+    rig.until("发送失败", |m| matches!(m.ops.state(key), Some(OpState::Failed(_)))).await;
+    assert_eq!(rig.model.toasts.last().unwrap().text, "发送消息失败：客户端没有接受");
+    rig.idle(500).await;
+    assert_eq!(rig.sent("/messages"), 1, "失败后不自动重发");
+}

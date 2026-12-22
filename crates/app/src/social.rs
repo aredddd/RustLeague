@@ -11,7 +11,7 @@ pub const WIDTH: f32 = 284.;
 pub struct Social {
     store: Entity<Store>,
     filter: Entity<TextInput>,
-    chat: Option<(String, Entity<ChatBox>)>,
+    pub chat: Option<(String, Entity<ChatBox>)>,
     show_offline: bool,
 }
 

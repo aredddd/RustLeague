@@ -13,7 +13,7 @@ use gpui::{AppContext, HeadlessAppContext, px, size};
 use lcu::{Engine, discover::DirSource, engine::EngineConfig};
 use mock_lcu::{Mock, Script};
 
-const SCENES: [&str; 38] = [
+const SCENES: [&str; 40] = [
     "connect",
     "modes",
     "lobby",
@@ -52,6 +52,8 @@ const SCENES: [&str; 38] = [
     "noart",
     "failed",
     "loading",
+    "chat-sent",
+    "chat-refused",
 ];
 
 fn main() -> anyhow::Result<()> {
@@ -133,6 +135,8 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
             | "noart"
             | "failed"
             | "loading"
+            | "chat-sent"
+            | "chat-refused"
     ) {
         mock.jump(base, true);
         settle(&mut cx, &store, |s| s.model.phase != flow::Phase::None && s.model.lobby.is_some());
@@ -143,7 +147,7 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
             root.update(cx, |r, cx| r.show(app::root::Tab::History, cx));
             anyhow::Ok(())
         })?,
-        "lobby" => {
+        "lobby" | "chat-sent" | "chat-refused" => {
             cx.update(|cx| store.update(cx, |s, cx| s.act(Intent::CreateQueue(420), cx)));
             settle(&mut cx, &store, |s| s.model.lobby.is_some());
             cx.update(|cx| {
@@ -154,6 +158,9 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
                 }
                 anyhow::Ok(())
             })?;
+            if scene != "lobby" {
+                say(&mut cx, &window, &store, &mock, scene == "chat-refused")?;
+            }
         }
         // 房间还没建好的样子
         "entering" => cx.update(|cx| store.update(cx, |s, cx| s.act(Intent::CreateQueue(420), cx))),
@@ -296,6 +303,33 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
     cx.capture_screenshot(window.into())?.save(out.join(format!("{scene}.png")))?;
     cx.update(|cx| store.read(cx).shutdown());
     let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+/// 在好友聊天框里打字并发送。被拒时字要留着，发成了要清空。
+fn say(
+    cx: &mut HeadlessAppContext,
+    window: &gpui::WindowHandle<Root>,
+    store: &gpui::Entity<Store>,
+    mock: &Mock,
+    refuse: bool,
+) -> anyhow::Result<()> {
+    if refuse {
+        mock.fault("/messages", mock_lcu::FaultKind::Reject);
+    }
+    let social = cx.update(|cx| window.read(cx).map(|r| r.social.clone()))?;
+    let chat = cx.update(|cx| social.read(cx).chat.as_ref().map(|(_, chat)| chat.clone())).expect("聊天框已打开");
+    cx.update(|cx| {
+        chat.update(cx, |c, cx| {
+            c.input.update(cx, |i, cx| i.set_text("来一把，我打野", cx));
+            c.send(cx);
+            c.send(cx);
+        })
+    });
+    settle(cx, store, |s| s.model.ops.state(s.model.last_chat()).is_some() && !s.model.ops.busy(s.model.last_chat()));
+    let left = cx.update(|cx| chat.read(cx).input.read(cx).text().to_string());
+    assert_eq!(left, if refuse { "来一把，我打野" } else { "" });
+    assert_eq!(mock.writes().iter().filter(|w| w.ends_with("/messages")).count(), 1, "连按两次只发一次");
     Ok(())
 }
 

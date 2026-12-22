@@ -61,6 +61,8 @@ pub struct Store {
     repaint: Option<Task<()>>,
     /// 已经写进日志的选人字段与概况
     fields: BTreeSet<String>,
+    /// 在途请求里带的文字，只用来从拒绝原因里抹掉它们，不写进日志
+    said: HashMap<u64, Vec<String>>,
     brief: Option<String>,
     _pump: Task<()>,
 }
@@ -130,6 +132,7 @@ impl Store {
             wake: None,
             repaint: None,
             fields: BTreeSet::new(),
+            said: HashMap::new(),
             brief: None,
             _pump: pump,
         }
@@ -206,6 +209,7 @@ impl Store {
                 Effect::Fetch { uri, rev } => self.engine.send(Command::Fetch { uri, rev }),
                 Effect::Send { op, method, path, body } => {
                     diag::line(format_args!("发送 #{} {method:?} {}", op & 0xffff, diag::mask(&path)));
+                    self.said.insert(op, body.as_ref().map(trace::texts).unwrap_or_default());
                     self.engine.send(Command::Send { op, method, path, body });
                 }
                 Effect::Poll(ms) => self.engine.send(Command::PollEvery(Duration::from_millis(ms))),
@@ -251,10 +255,19 @@ impl Store {
             )),
             EngineEvent::Connected { .. } => diag::line(format_args!("已连上后台")),
             EngineEvent::Disconnected => diag::line(format_args!("和后台断开")),
-            EngineEvent::Sent { op, result } => match result {
-                Ok(_) => diag::line(format_args!("结果 #{} 成功", op & 0xffff)),
-                Err(e) => diag::line(format_args!("结果 #{} {}", op & 0xffff, brief(e))),
-            },
+            EngineEvent::Sent { op, result } => {
+                let said = self.said.remove(op).unwrap_or_default();
+                match result {
+                    Ok(_) => diag::line(format_args!("结果 #{} 成功", op & 0xffff)),
+                    Err(e) => {
+                        let why = match e {
+                            HttpError::Status { message, .. } => trace::complaint(message, &said),
+                            _ => String::new(),
+                        };
+                        diag::line(format_args!("结果 #{} {} {why}", op & 0xffff, brief(e)))
+                    }
+                }
+            }
             EngineEvent::Fetched { uri, result: Err(e), .. } if !matches!(e, HttpError::Status { status: 404, .. }) => {
                 diag::line(format_args!("读取失败 {} {}", diag::mask(uri), brief(e)))
             }

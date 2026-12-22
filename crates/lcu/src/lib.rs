@@ -15,4 +15,4 @@ pub mod ws;
 
 pub use creds::Credentials;
 pub use engine::{Command, Engine, EngineEvent, FetchResult};
-pub use http::{HttpError, LcuHttp, Method};
+pub use http::{HttpError, LcuHttp, Method, REASON_MAX, refusal};

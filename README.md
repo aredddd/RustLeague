@@ -2,7 +2,7 @@
 
 自用项目，只在本地，未发布。用 Rust 写的英雄联盟国服客户端界面，替代官方界面进程。不含浏览器内核。只和本机客户端后台通信，不读写游戏内存、不注入、不改客户端文件、不做对局内功能，也不自动接受对局或自动选英雄。
 
-当前版本 0.3.2：商城目录在登录后就在后台读好；换模式时画面立刻切过去，不再干等后台。0.3.1 去掉了界面里的解释文字，放大了选人时的交换按钮。包含 0.2.1 对选人卡顿、官方界面来回跳、大乱斗没有卡片的修复。这些只在 Mac 上配模拟后台验证过，**还没在真机上确认**。实测步骤见 [docs/windows-test.md](docs/windows-test.md)。
+当前版本 0.3.3：修了发不出聊天消息的问题，没发成时字会留在输入框里。0.3.2 起商城目录在登录后就在后台读好；换模式时画面立刻切过去，不再干等后台。0.3.1 去掉了界面里的解释文字，放大了选人时的交换按钮。包含 0.2.1 对选人卡顿、官方界面来回跳、大乱斗没有卡片的修复。这些只在 Mac 上配模拟后台验证过，**还没在真机上确认**。实测步骤见 [docs/windows-test.md](docs/windows-test.md)。
 
 ![大厅](docs/screenshots/lobby.jpg)
 
@@ -56,7 +56,7 @@ cargo fmt --all --check
 ```sh
 export PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH"
 cargo xwin build --release -p app --bin RustLeague --target x86_64-pc-windows-msvc -j4
-mkdir -p dist && cp target/x86_64-pc-windows-msvc/release/RustLeague.exe dist/RustLeague-0.3.2.exe
+mkdir -p dist && cp target/x86_64-pc-windows-msvc/release/RustLeague.exe dist/RustLeague-0.3.3.exe
 ```
 
 ## 代码结构
@@ -91,4 +91,4 @@ cargo run --release -p app --features shots --bin jank
 
 ## 诊断日志
 
-Windows 上在 %LOCALAPPDATA%\RustLeague\log.txt，上一次的是同目录 log.old.txt。旧目录 qingduan 里的设置第一次启动时会带过来，旧目录不删。记阶段变化、接口路径和结果、官方界面的出现与关闭、队列和模式、选人数据的字段名和类型、慢帧。不记端口、密码、聊天内容、召唤师名和玩家编号。
+Windows 上在 %LOCALAPPDATA%\RustLeague\log.txt，上一次的是同目录 log.old.txt。旧目录 qingduan 里的设置第一次启动时会带过来，旧目录不删。记阶段变化、接口路径和结果、官方界面的出现与关闭、队列和模式、选人数据的字段名和类型、慢帧，以及后台拒绝操作时的原文（先抹掉请求里带的文字、名字和编号）。不记端口、密码、聊天内容、召唤师名和玩家编号。

@@ -320,6 +320,10 @@ impl Model {
             }
             DealKind::Grant { id, picks } => {
                 let group = self.goods.grants.iter().find(|g| g.info.id == *id).map(|g| g.reward_group.id.clone());
+                // 少了奖励组编号就不发，不拿空值去试
+                let Some(group) = group.filter(|g| !g.is_empty()) else {
+                    return self.deal_fail("读不到最新数据");
+                };
                 let body = json!({ "grantId": id, "rewardGroupId": group, "selections": picks });
                 (Method::Post, format!("/lol-rewards/v1/grants/{id}/select"), Some(body))
             }
@@ -748,7 +752,7 @@ pub fn auto_picks(goods: &goods::Goods, recipe: &LootRecipe, from: &str) -> Opti
         .collect()
 }
 
-/// 后台的拒绝原因翻成大白话；认不出的原样带上错误码，方便反馈。
+/// 后台的拒绝原因翻成大白话；认不出的只说没接受，原文在日志里。
 fn reason(message: &str) -> String {
     let lower = message.to_ascii_lowercase();
     let known = [
@@ -761,10 +765,7 @@ fn reason(message: &str) -> String {
         ("ratelimit", "操作太频繁"),
         ("max_quantity", "超过了限购数量"),
     ];
-    known.iter().find(|(k, _)| lower.contains(k)).map_or_else(
-        || if message.is_empty() { "后台拒绝，没有给出原因".into() } else { format!("后台拒绝（{message}）") },
-        |(_, text)| text.to_string(),
-    )
+    known.iter().find(|(k, _)| lower.contains(k)).map_or_else(|| lcu::refusal(message).to_string(), |(_, text)| text.to_string())
 }
 
 #[cfg(test)]

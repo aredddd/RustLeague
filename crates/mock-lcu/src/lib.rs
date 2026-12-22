@@ -6,6 +6,7 @@
 mod art;
 mod data;
 mod ddragon;
+mod shape;
 mod shelf;
 mod world;
 
@@ -303,9 +304,10 @@ async fn serve(shared: Arc<Shared>, mut req: Request<Incoming>) -> Result<Respon
     tokio::time::sleep(Duration::from_millis(slow)).await;
     match shared.take_fault(&path) {
         Some(FaultKind::LostRequest) => Err(Dropped),
-        Some(FaultKind::Reject) => Ok(reply(500, &json!({ "message": "模拟的拒绝" }))),
+        Some(FaultKind::Reject) => Ok(reply(500, &json!({ "message": "Simulated refusal." }))),
         fault => {
-            let (status, body) = shared.with(|w| w.handle(&method, &path, &body));
+            let refused = shape::refuse(&method, &path, &body).map(|why| (400, why));
+            let (status, body) = refused.unwrap_or_else(|| shared.with(|w| w.handle(&method, &path, &body)));
             // 推送先到，答复后到
             tokio::time::sleep(Duration::from_millis(slow / 4)).await;
             if fault == Some(FaultKind::LostReply) {

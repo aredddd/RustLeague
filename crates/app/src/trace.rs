@@ -42,6 +42,36 @@ pub fn word(value: &str) -> &str {
     if plain { value } else { "其他" }
 }
 
+/// 请求体里的所有文字。类型一类的固定词除外。
+pub fn texts(body: &Value) -> Vec<String> {
+    match body {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(list) => list.iter().flat_map(texts).collect(),
+        Value::Object(map) => map.iter().filter(|(k, _)| *k != "type").flat_map(|(_, v)| texts(v)).collect(),
+        _ => vec![],
+    }
+}
+
+/// 后台的拒绝原文，抹掉可能涉及人的部分：请求里带的文字、非英文、账号和长编号，都换成 *。
+pub fn complaint(message: &str, said: &[String]) -> String {
+    let inner = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '@' | '%' | '#');
+    let secret: BTreeSet<String> =
+        said.iter().flat_map(|s| s.split(|c| !inner(c))).filter(|w| !w.is_empty()).map(|w| w.to_ascii_lowercase()).collect();
+    let mut out = String::new();
+    // 太长的会被截断，最后半个词可能对不上，直接丢掉
+    let whole = if message.chars().count() < lcu::REASON_MAX { message } else { message.trim_end_matches(inner) };
+    for part in whole.split_inclusive(|c| !inner(c)) {
+        let word = part.trim_end_matches(|c| !inner(c));
+        let person = !word.is_ascii()
+            || word.contains(['@', '%', '#'])
+            || word.chars().filter(char::is_ascii_digit).count() >= 4
+            || secret.contains(&word.to_ascii_lowercase());
+        out.push_str(if person && !word.is_empty() { "*" } else { word });
+        out.extend(part[word.len()..].chars().map(|c| if c.is_control() || !c.is_ascii() { ' ' } else { c }));
+    }
+    out
+}
+
 /// 当前选人情况的一句话，有变化才写日志。
 pub fn brief(model: &Model) -> Option<String> {
     let (s, board) = (model.session.as_ref()?, model.board.as_ref()?);
@@ -106,6 +136,20 @@ mod tests {
             text,
             "*:真假 benchChampions:空表 myTeam[].gameName:字 myTeam[].puuid:字 myTeam[].summonerId:数 myTeam[].wardSkinId:数 timer.phase:字"
         );
+    }
+
+    #[test]
+    fn complaints_keep_the_field_but_not_the_person() {
+        let why = "Could not assign value to 'fromId' because the input is not a string.";
+        let said = texts(&json!({ "body": "gg 你好 Nice", "type": "chat" }));
+        assert_eq!(complaint(why, &said), why);
+        assert_eq!(
+            complaint("lol-chat: \"gg 你好 nice\" from 张三#123 to ab-1@hn10.pvp.net id 4007123456, code 400\n", &said),
+            "lol-chat: \"* * *\" from * to *.pvp.net id *, code 400 "
+        );
+        let long = format!("{} secre", "x ".repeat(197));
+        assert_eq!(long.len(), lcu::REASON_MAX);
+        assert!(!complaint(&long, &["secret".into()]).contains("secre"));
     }
 
     #[test]
