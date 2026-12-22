@@ -7,13 +7,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use app::{root::Root, store::Store};
+use app::{
+    insight::{self, Insight, Switch},
+    root::Root,
+    store::Store,
+};
 use flow::{DealKind, Intent, Section};
 use gpui::{AppContext, HeadlessAppContext, px, size};
 use lcu::{Engine, discover::DirSource, engine::EngineConfig};
 use mock_lcu::{Mock, Script};
 
-const SCENES: [&str; 46] = [
+const SCENES: [&str; 58] = [
     "connect",
     "modes",
     "lobby",
@@ -60,6 +64,18 @@ const SCENES: [&str; 46] = [
     "pages",
     "quit",
     "tip",
+    "advice",
+    "advice-wide",
+    "advice-ally",
+    "advice-lane",
+    "versus",
+    "versus-wide",
+    "mate",
+    "lookup",
+    "kiwi",
+    "switches",
+    "auto-ready",
+    "playing",
 ];
 
 fn main() -> anyhow::Result<()> {
@@ -97,15 +113,17 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
         HeadlessAppContext::with_platform(platform.text_system(), Arc::new(()), gpui_platform::current_headless_renderer);
     cx.allow_parking();
     cx.update(app::init);
+    let feed = insight::feed(Arc::new(DirSource(dir.clone())), Some(dir.join("data")), Some(&dir));
     let (engine, events) = Engine::spawn(EngineConfig {
         // 等待页要看“客户端没开”的样子，所以指向一个不存在的目录
         source: Arc::new(DirSource(if scene == "connect" { dir.join("none") } else { dir.clone() })),
         wanted: flow::model::wanted,
-        on_credentials: Box::new(|_| {}),
+        on_credentials: feed.hook,
     });
     let store = cx.update(|cx| cx.new(|cx| Store::new(engine, events, cx)));
-    let s = store.clone();
-    let window = cx.open_window(window_size(), move |_, cx| cx.new(|cx| Root::new(s, cx)))?;
+    let insight = cx.update(|cx| cx.new(|cx| Insight::new(store.clone(), feed.insights, feed.updates, None, cx)));
+    let (s, i) = (store.clone(), insight.clone());
+    let window = cx.open_window(window_size(), move |_, cx| cx.new(|cx| Root::new(s, i, cx)))?;
     if scene == "connect" {
         settle(&mut cx, &store, |s| !s.model.connected);
     } else {
@@ -121,6 +139,10 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
         "spells" | "pages" | "quit" => "final",
         "tip" => "planning",
         "coexist" => "ban",
+        "advice" | "advice-ally" | "advice-lane" | "advice-wide" | "mate" => "pick",
+        "versus" | "versus-wide" => "final",
+        "kiwi" => "bench",
+        "auto-ready" => "ready",
         s => s,
     };
     if !matches!(
@@ -146,11 +168,114 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
             | "loading"
             | "chat-sent"
             | "chat-refused"
+            | "lookup"
+            | "switches"
+            | "playing"
     ) {
+        if scene == "auto-ready" {
+            cx.update(|cx| insight.update(cx, |i, cx| i.toggle(Switch::Accept, cx)));
+        }
         mock.jump(base, true);
         settle(&mut cx, &store, |s| s.model.phase != flow::Phase::None && s.model.lobby.is_some());
     }
+    use app::side::Tab as SideTab;
+    let panel = |cx: &mut HeadlessAppContext, tab: SideTab, wide: bool| {
+        cx.update(|cx| {
+            let side = window.read(cx).map(|r| r.side.clone())?;
+            side.update(cx, |s, cx| s.show(tab, wide, cx));
+            anyhow::Ok(())
+        })
+    };
+    let look = |cx: &mut HeadlessAppContext, cell: i64| cx.update(|cx| insight.update(cx, |i, cx| i.look(cell, cx)));
+    // 数据层也要到齐，截出来的才是稳定的样子
+    if store_has_board(&mut cx, &store) && scene != "connect" {
+        settle_on(&mut cx, |cx| {
+            let i = insight.read(cx);
+            let hall = i.hall.mode.is_none() || !i.hall.rates.is_empty();
+            hall && i
+                .players
+                .allies
+                .iter()
+                .all(|c| c.hidden || !matches!(c.status, insights::Status::Loading | insights::Status::Idle))
+        });
+    }
     match scene {
+        "advice" | "advice-wide" => {
+            // 把对面第一个人改到上路，就有对位可看
+            settle_on(&mut cx, |cx| !insight.read(cx).draft.enemies.is_empty());
+            cx.update(|cx| {
+                let i = insight.read(cx);
+                i.lane(i.draft.enemies[0].cell, Some(insights::Lane::Top));
+            });
+            settle_on(&mut cx, |cx| {
+                let list = insight.read(cx).draft.me().map(|m| m.candidates.clone());
+                list.is_some_and(|l| l.iter().any(|c| c.matchup.is_some()) && l.iter().any(|c| c.cn.is_some()))
+            });
+            if scene == "advice-wide" {
+                panel(&mut cx, SideTab::Picks, true)?;
+            }
+        }
+        "advice-ally" => look(&mut cx, 3),
+        "advice-lane" => cx.update(|cx| {
+            let crew = window.read(cx).map(|r| r.crew.clone())?;
+            let cell = insight.read(cx).draft.enemies.first().map_or(0, |e| e.cell);
+            crew.update(cx, |c, cx| c.edit(cell, cx));
+            anyhow::Ok(())
+        })?,
+        "versus" => settle_on(&mut cx, |cx| insight.read(cx).loadout.status == insights::Status::Ready),
+        "versus-wide" => {
+            settle_on(&mut cx, |cx| insight.read(cx).loadout.status == insights::Status::Ready);
+            let set = cx.update(|cx| insight.read(cx).loadout.runes.options[0].what.clone());
+            let side = cx.update(|cx| window.read(cx).map(|r| r.side.clone()))?;
+            cx.update(|cx| side.update(cx, |s, cx| s.wear(&set, cx)));
+            settle(&mut cx, &store, |s| s.model.current_page().is_some_and(|p| p.name == insights::RUNE_PAGE));
+            panel(&mut cx, SideTab::Build, true)?;
+        }
+        "mate" => {
+            look(&mut cx, 1);
+            let (id, name) = cx.update(|cx| insight.read(cx).card(1).map(|c| (c.puuid.clone(), c.name.clone()))).expect("有队友");
+            cx.update(|cx| insight.update(cx, |i, _| i.note(&id, &name, "打得稳，会报点")));
+            settle_on(&mut cx, |cx| !insight.read(cx).notes.is_empty());
+            panel(&mut cx, SideTab::Record, true)?;
+        }
+        "kiwi" => {
+            settle_on(&mut cx, |cx| insight.read(cx).hall.build.as_ref().is_some_and(|b| !b.augments.is_empty()));
+            panel(&mut cx, SideTab::Build, true)?;
+        }
+        "switches" => {
+            cx.update(|cx| store.update(cx, |s, cx| s.act(Intent::CreateQueue(420), cx)));
+            settle(&mut cx, &store, |s| s.model.lobby.is_some());
+            cx.update(|cx| insight.update(cx, |i, cx| i.toggle(Switch::Accept, cx)));
+        }
+        "auto-ready" => {
+            settle_on(&mut cx, |cx| insight.read(cx).counting()[0].is_some());
+        }
+        "playing" => {
+            mock.jump("final", true);
+            settle(&mut cx, &store, |s| s.model.board.is_some());
+            mock.jump("game", true);
+            settle(&mut cx, &store, |s| s.model.phase == flow::Phase::InGame);
+            settle_on(&mut cx, |cx| {
+                let p = &insight.read(cx).players;
+                !p.enemies.is_empty() && p.enemies.iter().all(|c| c.status == insights::Status::Ready)
+            });
+        }
+        "lookup" => {
+            cx.update(|cx| {
+                let root = window.entity(cx)?;
+                root.update(cx, |r, cx| r.show(app::root::Tab::History, cx));
+                let history = root.read(cx).history.clone();
+                history.update(cx, |h, cx| {
+                    h.type_in("别追我没闪#8848", None, cx);
+                    h.search(cx);
+                });
+                anyhow::Ok(())
+            })?;
+            settle_on(&mut cx, |cx| {
+                let h = &insight.read(cx).history;
+                h.status == insights::Status::Ready && h.query.as_ref().is_some_and(|q| q.who != insights::Who::Me)
+            });
+        }
         "history" | "fresh-history" => cx.update(|cx| {
             let root = window.entity(cx)?;
             root.update(cx, |r, cx| r.show(app::root::Tab::History, cx));
@@ -345,6 +470,16 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
     cx.update(|cx| window.update(cx, |_, window, _| window.refresh()))?;
     cx.run_until_parked();
     cx.capture_screenshot(window.into())?.save(out.join(format!("{scene}.png")))?;
+    if scene == "auto-ready" {
+        // 倒计时走完只接受一次
+        for _ in 0..45 {
+            std::thread::sleep(Duration::from_millis(100));
+            cx.advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+        }
+        let sent = mock.writes().iter().filter(|w| w.ends_with("/ready-check/accept")).count();
+        assert_eq!(sent, 1, "自动接受应当只发一次");
+    }
     cx.update(|cx| store.read(cx).shutdown());
     let _ = std::fs::remove_dir_all(dir);
     Ok(())
@@ -397,6 +532,22 @@ fn say(
     assert_eq!(left, if refuse { "来一把，我打野" } else { "" });
     assert_eq!(mock.writes().iter().filter(|w| w.ends_with("/messages")).count(), 1, "连按两次只发一次");
     Ok(())
+}
+
+fn store_has_board(cx: &mut HeadlessAppContext, store: &gpui::Entity<Store>) -> bool {
+    cx.update(|cx| store.read(cx).model.board.is_some())
+}
+
+/// 同 [`settle`]，条件可以看任何东西。
+fn settle_on(cx: &mut HeadlessAppContext, done: impl Fn(&gpui::App) -> bool) {
+    let limit = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < limit {
+        cx.run_until_parked();
+        if cx.update(|cx| done(cx)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 /// 后台线程的消息走真实时间，所以这里边等边驱动界面，直到条件满足。

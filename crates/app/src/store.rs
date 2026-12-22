@@ -51,6 +51,7 @@ pub struct Store {
     /// 背景正在用的两张，不能淘汰
     pinned: RefCell<[String; 2]>,
     clock: Cell<u64>,
+    waits: Cell<u32>,
     /// 大图按使用先后淘汰，避免内存只涨不落
     large: VecDeque<String>,
     wake: Option<Task<()>>,
@@ -123,6 +124,7 @@ impl Store {
             pictures: RefCell::default(),
             thumbs: RefCell::default(),
             clock: Cell::new(0),
+            waits: Cell::new(0),
             large: VecDeque::new(),
             wake: None,
             repaint: None,
@@ -308,7 +310,16 @@ impl Store {
             return Look::Missing;
         }
         self.picture(path);
-        self.pictures.borrow().get(path).map_or(Look::Loading, Look::from)
+        let look = self.pictures.borrow().get(path).map_or(Look::Loading, Look::from);
+        if matches!(look, Look::Loading) {
+            self.waits.set(self.waits.get() + 1);
+        }
+        look
+    }
+
+    /// 到目前为止有多少次要图时图还没到。画之前和之后各取一次，不一样就说明这块画面缺图。
+    pub fn waits(&self) -> u32 {
+        self.waits.get()
     }
 
     /// 网格里的小图，解码时就缩小。
@@ -343,8 +354,13 @@ impl Store {
         let mut thumbs = self.thumbs.borrow_mut();
         if let Some(thumb) = thumbs.get_mut(path) {
             thumb.used = tick;
-            return Look::from(&thumb.picture);
+            let look = Look::from(&thumb.picture);
+            if matches!(look, Look::Loading) {
+                self.waits.set(self.waits.get() + 1);
+            }
+            return look;
         }
+        self.waits.set(self.waits.get() + 1);
         thumbs.insert(path.into(), Thumb { picture: Picture::Loading, used: tick, side });
         self.engine.send(Command::Asset { path: path.into() });
         Look::Loading
@@ -465,6 +481,7 @@ impl Store {
     }
 
     fn keep_thumb(&mut self, path: &str, image: Option<Arc<RenderImage>>, cx: &mut Context<Self>) {
+        self.icons += 1;
         self.repaint_soon(cx);
         let mut thumbs = self.thumbs.borrow_mut();
         if let Some(slot) = thumbs.get_mut(path) {

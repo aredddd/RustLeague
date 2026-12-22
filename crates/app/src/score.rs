@@ -1,6 +1,7 @@
 //! 对局双方数据表，战绩详情和结算页共用。
 
-use gpui::{IntoElement, Rgba, div, prelude::*, px, relative};
+use gpui::{IntoElement, Rgba, SharedString, div, prelude::*, px, relative};
+use insights::{GameRecord, Outcome};
 use lcu::types::{EndOfGame, Game, Summoner};
 
 use crate::{store::Store, theme::*, widgets::*};
@@ -11,6 +12,8 @@ pub struct Line {
     pub level: i64,
     pub name: String,
     pub me: bool,
+    /// 点名字查他的战绩用，不显示。不知道就空着
+    pub puuid: String,
     pub kda: [i64; 3],
     pub damage: i64,
     pub gold: i64,
@@ -42,6 +45,7 @@ pub fn from_game(game: &Game, me: &Summoner) -> Vec<Side> {
                     let s = &p.stats;
                     let line = Line {
                         champion: p.champion_id,
+                        puuid: who.map_or(String::new(), |w| w.puuid.clone()),
                         level: s.champ_level,
                         name: who.map_or(String::new(), |w| w.display_name().to_string()),
                         me: who.is_some_and(|w| {
@@ -83,6 +87,7 @@ pub fn from_eog(eog: &EndOfGame) -> Vec<Side> {
                 .iter()
                 .map(|p| Line {
                     champion: p.champion_id,
+                    puuid: String::new(),
                     level: p.level.max(p.stat("LEVEL")),
                     name: p.display_name().to_string(),
                     me: p.is_local_player || (p.summoner_id != 0 && p.summoner_id == eog.local_player.summoner_id),
@@ -101,6 +106,41 @@ pub fn from_eog(eog: &EndOfGame) -> Vec<Side> {
     sides
 }
 
+/// 数据层的一局。`puuid` 是正在看的那个人，他那边排前面。
+pub fn from_record(game: &GameRecord, puuid: &str) -> Vec<Side> {
+    let mut teams: Vec<i64> = game.players.iter().map(|p| p.team).collect();
+    teams.sort_unstable();
+    teams.dedup();
+    let mut sides: Vec<Side> = teams
+        .into_iter()
+        .map(|team| {
+            let mates = || game.players.iter().filter(|p| p.team == team);
+            Side {
+                won: mates().any(|p| p.outcome == Outcome::Win),
+                ours: mates().any(|p| p.puuid == puuid),
+                lines: mates()
+                    .map(|p| Line {
+                        champion: p.champion,
+                        level: p.level,
+                        name: p.name.clone(),
+                        me: p.puuid == puuid,
+                        puuid: p.puuid.clone(),
+                        kda: [p.kills, p.deaths, p.assists],
+                        damage: p.damage,
+                        gold: p.gold,
+                        cs: p.cs,
+                        vision: p.vision,
+                        spells: p.spells,
+                        items: p.items.to_vec(),
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+    sides.sort_by_key(|s| !s.ours);
+    sides
+}
+
 pub fn kda_ratio([k, d, a]: [i64; 3]) -> String {
     if d == 0 && k + a > 0 { "完美".into() } else { format!("{:.1}", (k + a) as f64 / d.max(1) as f64) }
 }
@@ -109,8 +149,8 @@ pub fn thousands(n: i64) -> String {
     if n >= 10_000 { format!("{:.1} 万", n as f64 / 10_000.) } else { n.to_string() }
 }
 
-/// `compact`：窄处使用，各列收窄但仍逐列对齐。
-pub fn table(store: &Store, sides: &[Side], compact: bool) -> impl IntoElement {
+/// `compact`：窄处使用，各列收窄但仍逐列对齐。`open` 给了就能点名字去看那个人的战绩。
+pub fn table(store: &Store, sides: &[Side], compact: bool, open: Option<&dyn Fn(&Line) -> Click>) -> impl IntoElement {
     let top = sides.iter().flat_map(|s| &s.lines).map(|l| l.damage).max().unwrap_or(1).max(1);
     col().max_w(px(1360.)).gap(px(18.)).children(sides.iter().map(|side| {
         let total = side.lines.iter().fold([0; 3], |t, l| [t[0] + l.kda[0], t[1] + l.kda[1], t[2] + l.kda[2]]);
@@ -127,11 +167,11 @@ pub fn table(store: &Store, sides: &[Side], compact: bool) -> impl IntoElement {
                     .child(div().flex_1())
                     .child(note(format!("{} 击杀，{} 经济", total[0], thousands(gold)))),
             )
-            .children(side.lines.iter().map(|l| line(store, l, tint, top, compact)))
+            .children(side.lines.iter().map(|l| line(store, l, tint, top, compact, open)))
     }))
 }
 
-fn line(store: &Store, l: &Line, tint: Rgba, top: i64, compact: bool) -> impl IntoElement {
+fn line(store: &Store, l: &Line, tint: Rgba, top: i64, compact: bool, open: Option<&dyn Fn(&Line) -> Click>) -> impl IntoElement {
     let pick = |narrow: f32, wide: f32| px(if compact { narrow } else { wide });
     let bar = l.damage as f32 / top as f32;
     row()
@@ -161,7 +201,15 @@ fn line(store: &Store, l: &Line, tint: Rgba, top: i64, compact: bool) -> impl In
                 .min_w(pick(60., 96.))
                 .max_w(px(340.))
                 .child(
-                    div().truncate().text_size(px(13.)).text_color(if l.me { snow_hi() } else { snow() }).child(l.name.clone()),
+                    div()
+                        .id(SharedString::from(format!("who-{}-{}", l.champion, l.puuid)))
+                        .truncate()
+                        .text_size(px(13.))
+                        .text_color(if l.me { snow_hi() } else { snow() })
+                        .child(l.name.clone())
+                        .when_some(open.filter(|_| !l.me && !l.puuid.is_empty()), |d, open| {
+                            d.cursor_pointer().hover(|s| s.text_color(gold())).on_click(open(l))
+                        }),
                 )
                 .child(note(store.model.champion_name(l.champion).to_string()).text_color(mist()).truncate()),
         )
@@ -218,6 +266,17 @@ mod tests {
         assert_eq!(kda_ratio([5, 4, 7]), "3.0");
         assert_eq!(thousands(9_999), "9999");
         assert_eq!(thousands(23_456), "2.3 万");
+    }
+
+    #[test]
+    fn a_record_puts_the_searched_player_first() {
+        let player =
+            |puuid: &str, team, outcome| insights::PlayerRecord { puuid: puuid.into(), team, outcome, ..Default::default() };
+        let game =
+            GameRecord { players: vec![player("a", 100, Outcome::Win), player("b", 200, Outcome::Loss)], ..Default::default() };
+        let sides = from_record(&game, "b");
+        assert!(sides[0].ours && !sides[0].won && sides[0].lines[0].me);
+        assert!(sides[1].won && !sides[1].lines[0].me);
     }
 
     #[test]

@@ -285,6 +285,62 @@ pub fn face(store: &Store, id: i64, size: Pixels, radius: Pixels) -> Div {
     pic(look, store.model.champion_name(id), size, radius).when(ready, |d| d.bg(gpui::transparent_black()))
 }
 
+/// 把一块画面放进同一个绘制层：里面的方块和图标共用一个叠放次序，倒计时每次重画时只登记一次，不用逐个算。
+/// 同一层里先画方块、再画单色图形和字、最后画图片，所以只能用在图片上面不再压东西的画面；要压的东西自己再套一层，套在里面的总在外面的上方。
+pub fn flat(inner: impl IntoElement) -> impl IntoElement {
+    Flat(inner.into_any_element())
+}
+
+struct Flat(AnyElement);
+
+impl gpui::Element for Flat {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> (gpui::LayoutId, ()) {
+        (self.0.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        self.0.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        window.paint_layer(|window| self.0.paint(window, cx));
+    }
+}
+
 /// 被禁用的英雄头上一道斜杠。
 pub fn strike(side: Pixels) -> impl IntoElement {
     canvas(
@@ -295,7 +351,8 @@ pub fn strike(side: Pixels) -> impl IntoElement {
             p.move_to(point(b.left() + gap, b.bottom() - gap));
             p.line_to(point(b.right() - gap, b.top() + gap));
             if let Ok(p) = p.build() {
-                window.paint_path(p, foe());
+                // 自成一层，才能压在同层的头像上
+                window.paint_layer(|window| window.paint_path(p, foe()));
             }
         },
     )

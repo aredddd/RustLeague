@@ -1,7 +1,7 @@
 //! 聊天框：选人房间和好友私聊共用。
 
 use flow::{Intent, OpKey, OpState};
-use gpui::{Context, Entity, IntoElement, Render, ScrollHandle, Subscription, Window, div, prelude::*, px};
+use gpui::{Context, Entity, IntoElement, Render, ScrollHandle, SharedString, Subscription, Window, div, prelude::*, px};
 
 use crate::{
     input::{InputEvent, TextInput},
@@ -17,6 +17,7 @@ pub struct ChatBox {
     target: Option<String>,
     scroll: ScrollHandle,
     seen: usize,
+    lines: Vec<(bool, SharedString, SharedString)>,
     /// 已发出、还没有结果的那句
     sending: Option<(OpKey, String)>,
     _watch: [Subscription; 2],
@@ -34,9 +35,14 @@ impl ChatBox {
     fn new(store: Entity<Store>, target: Option<String>, hint: &'static str, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| TextInput::new(hint, cx));
         let watch = [
+            // 选人时后台每秒都有消息，对话没变就不用重画
             cx.observe(&store, |this: &mut Self, _, cx| {
                 this.settle(cx);
-                cx.notify();
+                let now = this.gather(cx);
+                if now != this.lines {
+                    this.lines = now;
+                    cx.notify();
+                }
             }),
             cx.subscribe(&input, |this: &mut Self, _, event, cx| {
                 if *event == InputEvent::Submit {
@@ -44,7 +50,40 @@ impl ChatBox {
                 }
             }),
         ];
-        Self { store, input, target, scroll: ScrollHandle::new(), seen: 0, sending: None, _watch: watch }
+        let mut this =
+            Self { store, input, target, scroll: ScrollHandle::new(), seen: 0, lines: vec![], sending: None, _watch: watch };
+        this.lines = this.gather(cx);
+        this
+    }
+
+    /// 要显示的每一句：是不是我说的、谁说的、内容。
+    fn gather(&self, cx: &Context<Self>) -> Vec<(bool, SharedString, SharedString)> {
+        let conversation = self.conversation(cx);
+        let model = &self.store.read(cx).model;
+        let Some(messages) = conversation.and_then(|c| model.messages.get(&c)) else { return vec![] };
+        let name = |id: i64| -> String {
+            let ally = model
+                .board
+                .iter()
+                .flat_map(|b| &b.allies)
+                .zip(model.session.iter().flat_map(|s| &s.my_team))
+                .find(|(_, m)| m.summoner_id == id && id != 0);
+            match ally {
+                Some((seat, _)) if seat.name.is_empty() => format!("{} 楼", seat.floor),
+                Some((seat, _)) => seat.name.clone(),
+                None => {
+                    model.friends.iter().find(|f| f.summoner_id == id).map_or("队友".into(), |f| f.display_name().to_string())
+                }
+            }
+        };
+        messages
+            .iter()
+            .filter(|m| matches!(m.kind.as_str(), "chat" | "groupchat") && !m.body.is_empty())
+            .map(|m| {
+                let mine = model.is_mine(m);
+                (mine, if mine { "我".into() } else { name(m.from_summoner_id).into() }, m.body.clone().into())
+            })
+            .collect()
     }
 
     fn conversation(&self, cx: &Context<Self>) -> Option<String> {
@@ -80,33 +119,13 @@ fn after_sent<'a>(sent: &str, now: &'a str) -> Option<&'a str> {
 }
 
 impl Render for ChatBox {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let conversation = self.conversation(cx);
-        let model = &self.store.read(cx).model;
-        let empty = Vec::new();
-        let messages = conversation.as_ref().and_then(|c| model.messages.get(c)).unwrap_or(&empty);
-        let shown: Vec<_> =
-            messages.iter().filter(|m| matches!(m.kind.as_str(), "chat" | "groupchat") && !m.body.is_empty()).collect();
-        let name = |id: i64| -> String {
-            let ally = model
-                .board
-                .iter()
-                .flat_map(|b| &b.allies)
-                .zip(model.session.iter().flat_map(|s| &s.my_team))
-                .find(|(_, m)| m.summoner_id == id && id != 0);
-            match ally {
-                Some((seat, _)) if seat.name.is_empty() => format!("{} 楼", seat.floor),
-                Some((seat, _)) => seat.name.clone(),
-                None => {
-                    model.friends.iter().find(|f| f.summoner_id == id).map_or("队友".into(), |f| f.display_name().to_string())
-                }
-            }
-        };
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let room = self.target.is_none();
-        let lines: Vec<_> = shown
+        let lines: Vec<_> = self
+            .lines
             .iter()
-            .map(|m| {
-                let mine = model.is_mine(m);
+            .map(|(mine, name, body)| {
+                let (mine, name, body) = (*mine, name.clone(), body.clone());
                 div()
                     .text_size(px(if room { 14. } else { 13. }))
                     .line_height(px(if room { 22. } else { 20. }))
@@ -114,14 +133,9 @@ impl Render for ChatBox {
                     .items_start()
                     .gap(px(6.))
                     .child(
-                        div()
-                            .flex_none()
-                            .max_w(px(110.))
-                            .truncate()
-                            .text_color(if mine { snow() } else { ally() })
-                            .child(if mine { "我".into() } else { name(m.from_summoner_id) }),
+                        div().flex_none().max_w(px(110.)).truncate().text_color(if mine { snow() } else { ally() }).child(name),
                     )
-                    .child(div().flex_1().min_w_0().text_color(if mine { snow() } else { fog() }).child(m.body.clone()))
+                    .child(div().flex_1().min_w_0().text_color(if mine { snow() } else { fog() }).child(body))
             })
             .collect();
         if lines.len() != self.seen {

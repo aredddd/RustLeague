@@ -1,8 +1,12 @@
 # RustLeague
 
-自用项目，只在本地，未发布。用 Rust 写的英雄联盟国服客户端界面，替代官方界面进程。不含浏览器内核。只和本机客户端后台通信，不读写游戏内存、不注入、不改客户端文件、不做对局内功能，也不自动接受对局或自动选英雄。
+自用项目，只在本地，未发布。用 Rust 写的英雄联盟国服客户端界面，替代官方界面进程。不含浏览器内核。不读写游戏内存、不注入、不改客户端文件、不做对局内功能，不自动选英雄、不自动点赞。
 
-当前版本 0.4.0：选人和海斗整页重做，布局照官方习惯，直接打字就能搜英雄，海斗点卡片直接选定，常用操作换成图标。0.3.3 修了发不出聊天消息的问题。0.3.2 起商城目录在后台读好，换模式时画面立刻切过去。包含 0.2.1 对选人卡顿、官方界面来回跳、大乱斗没有卡片的修复。这些只在 Mac 上配模拟后台验证过，**还没在真机上确认**。实测步骤见 [docs/windows-test.md](docs/windows-test.md)。
+自动接受对局和自动再来一局是两个开关，默认都关，在大厅里开；开了以后倒数时可以只取消这一次。
+
+操作只发给本机客户端后台。选人数据和战绩另外读取几个网站：OP.GG（国际服）、掌盟（国服）和国服战绩服务。发给前两个的只有英雄、分路、段位；战绩服务用的是你登录客户端时已有的凭证。
+
+当前版本 0.5.0：选人时有推荐、对位胜率、出装和一键套用符文，双方阵容旁有近期战绩、组队和备注；海斗卡片和备战席标胜率，选定后有强化推荐；战绩页可以查别人；加了自动接受和自动再来一局两个开关。0.4.0 把选人和海斗整页重做，布局照官方习惯，直接打字就能搜英雄，海斗点卡片直接选定，常用操作换成图标。0.3.3 修了发不出聊天消息的问题。0.3.2 起商城目录在后台读好，换模式时画面立刻切过去。包含 0.2.1 对选人卡顿、官方界面来回跳、大乱斗没有卡片的修复。这些只在 Mac 上配模拟后台验证过，**还没在真机上确认**。实测步骤见 [docs/windows-test.md](docs/windows-test.md)。
 
 ![大厅](docs/screenshots/lobby.jpg)
 
@@ -30,7 +34,7 @@ cargo run -p app --bin RustLeague -- --mock mock-run
 
 模拟后台第一次运行会从 Riot 公开的 Data Dragon 下载图标，存在 ~/Library/Caches/RustLeague-preview（以前下载过的话沿用旧目录 lol-client-preview），不进仓库也不进程序，可以随时删。没网或加 --offline 时用几何占位图。段位徽章、模式图、宝箱等 Data Dragon 没有的，从公开镜像 CommunityDragon 取。
 
-想直接跳到某一屏，在模拟后台的终端里输入下面的词再回车：queue、ready、planning、ban、pick、wait、final、eog、penalty，以及大乱斗的 cards、bench、swap（有人请求换英雄）、nocards（读不到卡片）、odd（不认识的选人动作）。另外 restart 模拟后台重启换端口，ux 模拟官方界面弹回，quit 退出。
+想直接跳到某一屏，在模拟后台的终端里输入下面的词再回车：queue、ready、planning、ban、pick、wait、final、eog、penalty，以及大乱斗的 cards、bench、swap（有人请求换英雄）、nocards（读不到卡片）、odd（不认识的选人动作）、game（对局中）。另外 restart 模拟后台重启换端口，ux 模拟官方界面弹回，quit 退出。
 
 ## 重新生成截图
 
@@ -56,7 +60,7 @@ cargo fmt --all --check
 ```sh
 export PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH"
 cargo xwin build --release -p app --bin RustLeague --target x86_64-pc-windows-msvc -j4
-mkdir -p dist && cp target/x86_64-pc-windows-msvc/release/RustLeague.exe dist/RustLeague-0.4.0.exe
+mkdir -p dist && cp target/x86_64-pc-windows-msvc/release/RustLeague.exe dist/RustLeague-0.5.0.exe
 ```
 
 ## 代码结构
@@ -66,7 +70,7 @@ mkdir -p dist && cp target/x86_64-pc-windows-msvc/release/RustLeague.exe dist/Ru
 | crates/lcu | 找到后台、HTTPS 与 WebSocket 连接、数据类型 |
 | crates/flow | 状态机：阶段、选人、确认单、关闭官方界面的防循环、一次性操作 |
 | crates/app | 界面、托盘、看门狗、诊断日志 |
-| crates/insights | 数据层：推荐选人、出装符文、战绩、组队、海斗数据、备注、自动接受。界面还没接，见 docs/insights.md |
+| crates/insights | 数据层：推荐选人、出装符文、战绩、组队、海斗数据、备注、自动接受。见 docs/insights.md |
 | crates/mock-lcu | 模拟后台，真实的 HTTPS 与 WebSocket，自签证书 |
 | vendor/gpui_renderer_d3d11 | 图形库补丁，改为启动时编译着色器，因为 Mac 上没有微软的编译器 |
 
@@ -93,3 +97,5 @@ cargo run --release -p app --features shots --bin jank
 ## 诊断日志
 
 Windows 上在 %LOCALAPPDATA%\RustLeague\log.txt，上一次的是同目录 log.old.txt。旧目录 qingduan 里的设置第一次启动时会带过来，旧目录不删。记阶段变化、接口路径和结果、官方界面的出现与关闭、队列和模式、选人数据的字段名和类型、慢帧，以及后台拒绝操作时的原文（先抹掉请求里带的文字、名字和编号）。不记端口、密码、聊天内容、召唤师名和玩家编号。
+
+同目录还有三样只留在本机的东西：insights 是数据缓存，notes.json 是你写的玩家备注（含对方的编号和名字），auto.json 是两个开关的状态。发日志时不要把 notes.json 一起发。

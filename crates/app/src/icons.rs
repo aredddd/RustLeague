@@ -33,6 +33,10 @@ pub enum Icon {
     CloseOfficial,
     Random,
     Up,
+    Down,
+    /// 换一页
+    Before,
+    After,
 }
 
 impl Icon {
@@ -124,6 +128,9 @@ fn drawing(icon: Icon) -> Drawing {
             dots: &[(8.4, 8.4, 1.5), (15.6, 8.4, 1.5), (12., 12., 1.5), (8.4, 15.6, 1.5), (15.6, 15.6, 1.5)],
         },
         Icon::Up => lines(&[&[(5., 15.), (12., 8.), (19., 15.)]]),
+        Icon::Down => lines(&[&[(5., 9.), (12., 16.), (19., 9.)]]),
+        Icon::Before => lines(&[&[(15., 5.), (8., 12.), (15., 19.)]]),
+        Icon::After => lines(&[&[(9., 5.), (16., 12.), (9., 19.)]]),
     }
 }
 

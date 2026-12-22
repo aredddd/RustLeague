@@ -1,22 +1,24 @@
 //! 选人界面。左边己方与聊天，右边敌方，中间一列选英雄；锁定后原画露出来，底下一排皮肤。
 //! 尺寸都按 1440×900 的稿子写，[`Fit`] 按窗口大小统一缩放。
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use flow::{
     Form, Intent, OpKey, OpState, Stage, UxMode,
     champ::{Acting, Board, Seat, Swap, SwapState},
 };
 use gpui::{
-    Animation, AnimationExt, Context, Div, Entity, EventEmitter, IntoElement, Pixels, Render, SharedString, Window, div,
-    linear_color_stop, linear_gradient, prelude::*, px, relative, rgb,
+    Animation, AnimationExt, Context, Div, Entity, EventEmitter, IntoElement, Pixels, Render, SharedString, Window, canvas, div,
+    fill, linear_color_stop, linear_gradient, prelude::*, px, relative, rgb,
 };
+use insights::{FEW_BASE, HallView};
 use lcu::types::CarouselSkin;
 
 use crate::{
     chat::ChatBox,
     grid::Grid,
     icons::{Icon, icon, icon_button, named},
+    insight::Insight,
     runes::RuneEditor,
     store::Store,
     text,
@@ -25,9 +27,9 @@ use crate::{
 };
 
 /// 备战席的格数，和官方一致
-const BENCH: usize = 10;
-const SEAT_TOP: f32 = 120.;
-const SEAT_STEP: f32 = 100.;
+pub const BENCH: usize = 10;
+pub const SEAT_TOP: f32 = 120.;
+pub const SEAT_STEP: f32 = 100.;
 
 /// 稿子到窗口的换算。`w`、`h` 是换算后的窗口大小，窗口比稿子更宽或更高时大于 1440、900。
 #[derive(Clone, Copy)]
@@ -35,11 +37,14 @@ pub struct Fit {
     k: f32,
     pub w: f32,
     pub h: f32,
-    /// 中间一列的宽度；两侧各占剩下的一半，留有余地以后放别的
+    /// 中间一列的宽度；两侧各占剩下的一半
     pub centre: f32,
 }
 
 impl Fit {
+    /// 不缩放，给选人以外的页面用。
+    pub const PLAIN: Self = Self { k: 1., w: 1440., h: 900., centre: 744. };
+
     pub fn new(window: &Window) -> Self {
         let size = window.viewport_size();
         Self::of(f32::from(size.width), f32::from(size.height))
@@ -69,9 +74,62 @@ pub struct ChampSelect {
     store: Entity<Store>,
     pub grid: Entity<Grid>,
     pub cards: Entity<Cards>,
-    chat: Entity<ChatBox>,
+    pub chat: Entity<ChatBox>,
     pub runes: Option<Entity<RuneEditor>>,
     pub menu: Option<Entity<Menu>>,
+    /// 上次画的是什么；那时缺不缺图、图到了第几批
+    seen: Scene,
+    hungry: bool,
+    icons: i64,
+}
+
+/// 选人页画了什么。后台每秒都在推会话，这些没变就不用重建整页。
+/// `render` 里新读了模型的哪一项，这里就要跟着加。
+#[derive(PartialEq, Default)]
+struct Scene {
+    board: Option<Board>,
+    trouble: Option<&'static str>,
+    bench: Option<Vec<(i64, bool)>>,
+    selected: Option<i64>,
+    lockable: bool,
+    locking: Option<std::mem::Discriminant<OpState>>,
+    swapping: Vec<i64>,
+    opening: bool,
+    official: bool,
+    /// 当前符文页：编号、名称、能不能改、主系第一个符文
+    page: Option<(i64, String, bool, Option<i64>)>,
+    /// 皮肤：编号、解锁、停用、炫彩个数
+    skins: Vec<(i64, bool, bool, usize)>,
+    /// 英雄、技能、符文资料到了多少
+    known: [usize; 3],
+}
+
+impl Scene {
+    fn of(store: &Store) -> Self {
+        let (model, now) = (&store.model, store.now());
+        let Some(board) = &model.board else { return Self::default() };
+        let session = model.session.as_ref().filter(|s| s.bench_enabled);
+        let swaps = board.allies.iter().flat_map(|a| &a.swaps).map(|s| s.id);
+        Self {
+            trouble: model.trouble(now),
+            bench: session
+                .map(|s| s.bench_champions.iter().map(|b| (b.champion_id, model.bench_open(b.champion_id, now))).collect()),
+            selected: model.selected(),
+            lockable: model.lock_target().is_some(),
+            locking: board
+                .my_action
+                .as_ref()
+                .and_then(|a| model.ops.state(OpKey::CompleteAction(a.id)))
+                .map(std::mem::discriminant),
+            swapping: swaps.filter(|&id| model.ops.busy(OpKey::Swap(id))).collect(),
+            opening: opening(store),
+            official: matches!(model.ux.mode, UxMode::Official | UxMode::GaveUp),
+            page: model.current_page().map(|p| (p.id, p.name.clone(), p.is_editable, p.selected_perk_ids.first().copied())),
+            skins: model.skins.iter().map(|s| (s.id, s.unlocked, s.disabled, s.child_skins.len())).collect(),
+            known: [model.champions.len(), model.spells.len(), model.perks.len()],
+            board: Some(board.clone()),
+        }
+    }
 }
 
 fn act(store: &Entity<Store>, intent: Intent) -> Click {
@@ -80,20 +138,27 @@ fn act(store: &Entity<Store>, intent: Intent) -> Click {
 }
 
 impl ChampSelect {
-    pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
+    pub fn new(store: Entity<Store>, insight: Entity<Insight>, cx: &mut Context<Self>) -> Self {
         let grid = cx.new(|cx| Grid::new(store.clone(), cx));
-        let cards = cx.new(|cx| Cards::new(store.clone(), cx));
+        let cards = cx.new(|cx| Cards::new(store.clone(), insight, cx));
         cx.observe(&store, |this, store, cx| {
             // 离开选人后清掉这一局的临时状态
             if store.read(cx).model.board.is_none() {
                 this.menu = None;
                 this.runes = None;
             }
-            cx.notify();
+            let store = store.read(cx);
+            let now = Scene::of(store);
+            // 缺图时，来了新图才重画
+            let fed = this.hungry && store.icons_epoch() != this.icons;
+            if fed || now != this.seen {
+                this.seen = now;
+                cx.notify();
+            }
         })
         .detach();
         let chat = cx.new(|cx| ChatBox::room(store.clone(), cx));
-        Self { store, grid, cards, chat, runes: None, menu: None }
+        Self { store, grid, cards, chat, runes: None, menu: None, seen: Scene::default(), hungry: false, icons: 0 }
     }
 
     fn act(&self, intent: Intent) -> Click {
@@ -143,6 +208,15 @@ impl ChampSelect {
             origin: gpui::point(fit.p(fit.side()), fit.p(104.)),
             size: gpui::size(fit.p(fit.centre), fit.p(fit.lock() - 5. - 104.)),
         })
+    }
+
+    /// 聊天放在左下。也由外壳单独画，对话没变时不跟着重画。
+    pub fn chat_place(window: &Window) -> gpui::Bounds<Pixels> {
+        let fit = Fit::new(window);
+        gpui::Bounds {
+            origin: gpui::point(fit.p(20.), fit.p(646.)),
+            size: gpui::size(fit.p(fit.side() - 40.), fit.p(fit.h - 670.)),
+        }
     }
 
     /// 这一刻要不要摆出海斗的卡片，同样由外壳单独画。
@@ -634,22 +708,14 @@ impl Render for ChampSelect {
         let me = locked(board);
         let choosing = board.form == Form::Cards && board.my_action.is_some();
         let stuck = way_out.is_some();
-        div()
+        let (before, icons) = (store.waits(), store.icons_epoch());
+        let page = div()
             .relative()
             .size_full()
             .children(self.bans(board, fit, cx))
             .children(self.bench(fit, cx))
             .children(board.allies.iter().enumerate().map(|(i, s)| self.ally(i, s, fit, cx)))
             .children(board.enemies.iter().enumerate().map(|(i, s)| self.enemy(i, s, fit, cx)))
-            .child(
-                div()
-                    .absolute()
-                    .left(fit.p(20.))
-                    .bottom(fit.p(24.))
-                    .w(fit.p(fit.side() - 40.))
-                    .h(fit.p(fit.h - 670.))
-                    .child(self.chat.clone()),
-            )
             .when(choosing && !stuck, |d| {
                 d.child(
                     div()
@@ -667,7 +733,10 @@ impl Render for ChampSelect {
             .when(!stuck, |d| d.children(self.lock(board, fit, cx)))
             // 选卡片时先不摆符文，免得抢眼
             .when(!choosing, |d| d.child(self.kit(fit, cx)))
-            .child(self.exits(fit, cx))
+            .child(self.exits(fit, cx));
+        let hungry = store.waits() != before;
+        (self.hungry, self.icons) = (hungry, icons);
+        page
     }
 }
 
@@ -809,12 +878,47 @@ impl Render for Menu {
 /// 单独成一个视图：鼠标在卡片上来回时，座位和备战席不用跟着重画。
 pub struct Cards {
     store: Entity<Store>,
+    hall: Arc<HallView>,
+    dealt: Dealt,
 }
 
+/// 画面由这些决定：已经点了哪张、共有几个英雄的资料，每张卡的英雄、能不能点、用的是哪张图。
+type Dealt = (Option<i64>, usize, Vec<(i64, bool, Option<gpui::ImageId>)>);
+
 impl Cards {
-    fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        Self { store }
+    fn new(store: Entity<Store>, insight: Entity<Insight>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&store, |this: &mut Self, store, cx| {
+            let now = Self::dealt(store.read(cx));
+            if now != this.dealt {
+                this.dealt = now;
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe(&insight, |this: &mut Self, insight, cx| {
+            let hall = &insight.read(cx).hall;
+            if !Arc::ptr_eq(hall, &this.hall) {
+                this.hall = hall.clone();
+                cx.notify();
+            }
+        })
+        .detach();
+        let dealt = Self::dealt(store.read(cx));
+        Self { store, hall: Arc::default(), dealt }
+    }
+
+    fn dealt(store: &Store) -> Dealt {
+        let model = &store.model;
+        let action = model.board.as_ref().and_then(|b| b.my_action.as_ref()).map(|a| a.id);
+        let taken = action.is_some_and(|id| {
+            matches!(
+                model.ops.state(OpKey::CompleteAction(id)),
+                Some(OpState::InFlight { .. } | OpState::Checking { .. } | OpState::Done)
+            )
+        });
+        let chosen = model.selected().filter(|_| taken);
+        let card = |&id: &i64| (id, chosen.is_none() && model.can_pick(id), store.champion_tile(id, 0).map(|i| i.id));
+        (chosen, model.champions.len(), model.cards.iter().map(card).collect())
     }
 }
 
@@ -823,22 +927,15 @@ impl Render for Cards {
         let fit = Fit::new(window);
         let store = self.store.read(cx);
         let model = &store.model;
-        let action = model.board.as_ref().and_then(|b| b.my_action.as_ref()).map(|a| a.id);
-        let taken = action.filter(|&id| {
-            matches!(
-                model.ops.state(OpKey::CompleteAction(id)),
-                Some(OpState::InFlight { .. } | OpState::Checking { .. } | OpState::Done)
-            )
-        });
-        let chosen = taken.and_then(|_| model.selected());
+        let (chosen, _, cards) = Self::dealt(store);
         let top = 225. + (fit.h - 900.) / 2.;
         // 张数按后台给的来；万一很多就缩窄，保证放得下
-        let count = model.cards.len().max(1) as f32;
+        let count = cards.len().max(1) as f32;
         let width = ((fit.centre - 20. * (count - 1.)) / count).min(250.);
         row().absolute().left_0().right_0().top(fit.p(top)).justify_center().gap(fit.p(20.)).children(
-            model.cards.iter().enumerate().map(|(nth, &id)| {
+            cards.into_iter().enumerate().map(|(nth, (id, live, _))| {
                 let on = chosen == Some(id);
-                let click = (chosen.is_none() && model.can_pick(id)).then(|| act(&self.store, Intent::Take(id)));
+                let click = live.then(|| act(&self.store, Intent::Take(id)));
                 let tags = model.champions.get(&id).map(|c| c.roles.iter().map(|r| text::role(r)).collect::<Vec<_>>());
                 let face = div()
                     .id(("card", id as u64))
@@ -861,6 +958,30 @@ impl Render for Cards {
                             .child(div().text_size(fit.p(15.)).text_color(fog()).child(tags.unwrap_or_default().join(" ")))
                             .child(bold(model.champion_name(id).to_string(), fit.p(24.)).truncate().text_color(snow_hi())),
                     )
+                    // 胜率压在左上角，没有数据就空着，名字不用让位
+                    .children(self.hall.rate(id).map(|sample| {
+                        let small = sample.games < FEW_BASE;
+                        col()
+                            .absolute()
+                            .left(fit.p(12.))
+                            .top(fit.p(12.))
+                            .px(fit.p(10.))
+                            .py(fit.p(5.))
+                            .rounded(fit.p(8.))
+                            .bg(alpha(ink0(), 0.82))
+                            .child(bold(text::percent(sample.win_rate), fit.p(22.)).text_color(if small {
+                                fog()
+                            } else {
+                                snow_hi()
+                            }))
+                            .child(
+                                div()
+                                    .text_size(fit.p(13.))
+                                    .line_height(fit.p(17.))
+                                    .text_color(if small { mist() } else { fog() })
+                                    .child(text::games(sample.games)),
+                            )
+                    }))
                     .child(
                         div()
                             .absolute()
@@ -958,15 +1079,25 @@ impl Render for Countdown {
             let text: SharedString = if deadline.is_some() { seconds.to_string() } else { "—".into() }.into();
             let color = if urgent { foe_hi() } else { tone };
             let share = (left / total as f32).clamp(0., 1.);
+            // 一根条最多两个方块，直接画，不给每个方块单独建元素
             let bar = |right: bool, on: bool, color: gpui::Rgba| {
-                div()
-                    .w(fit.p(270.))
-                    .h(fit.p(4.))
-                    .flex()
-                    .when(!right, |d| d.justify_end())
-                    .rounded_full()
-                    .bg(alpha(fog(), 0.22))
-                    .when(on, |d| d.child(div().h_full().rounded_full().bg(color).w(relative(share))))
+                let radius = fit.p(2.);
+                canvas(
+                    |_, _, _| (),
+                    move |b, _, window, _| {
+                        window.paint_quad(fill(b, alpha(fog(), 0.22)).corner_radii(radius));
+                        if on {
+                            let mut lit = b;
+                            lit.size.width = b.size.width * share;
+                            if !right {
+                                lit.origin.x = b.right() - lit.size.width;
+                            }
+                            window.paint_quad(fill(lit, color).corner_radii(radius));
+                        }
+                    },
+                )
+                .w(fit.p(270.))
+                .h(fit.p(4.))
             };
             let titled = !title.is_empty();
             div()

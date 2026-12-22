@@ -1,4 +1,4 @@
-//! 就位确认浮层。必须由用户自己点，没有任何自动接受。
+//! 就位确认浮层。默认由用户自己点；开了自动接受时，按钮下面有倒计时，可以取消这一次。
 
 use std::time::Duration;
 
@@ -10,6 +10,7 @@ use gpui::{
 
 use crate::{
     art,
+    insight::Insight,
     store::{Look, Store},
     text,
     theme::*,
@@ -21,12 +22,14 @@ const WINDOW_MS: f32 = 12_000.;
 
 pub struct ReadyCheck {
     store: Entity<Store>,
+    insight: Entity<Insight>,
 }
 
 impl ReadyCheck {
-    pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
+    pub fn new(store: Entity<Store>, insight: Entity<Insight>, cx: &mut Context<Self>) -> Self {
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        Self { store }
+        cx.observe(&insight, |_, _, cx| cx.notify()).detach();
+        Self { store, insight }
     }
 
     pub fn visible(store: &Store) -> bool {
@@ -68,6 +71,9 @@ impl Render for ReadyCheck {
             Look::Ready(image) => Some(image),
             _ => None,
         };
+        let counting = self.insight.read(cx).counting()[0].filter(|_| open);
+        let insight = self.insight.clone();
+        let skip = Box::new(move |_: &_, _: &mut _, cx: &mut gpui::App| insight.update(cx, |i, cx| i.skip(cx)));
         div()
             .absolute()
             .inset_0()
@@ -111,10 +117,17 @@ impl Render for ReadyCheck {
                                         .w(px(150.))
                                         .h(px(80.)),
                                 )
-                            })),
+                            }))
+                            // 高度一直留着，倒计时出现和取消时按钮不跳
+                            .child(row().h(px(40.)).gap(px(14.)).children(counting.map(|s| {
+                                row()
+                                    .gap(px(14.))
+                                    .child(bold(format!("{s} 秒后自动接受"), px(17.)))
+                                    .child(button("skip-accept", "这次不接受", Tone::Outline, Some(skip)).h(px(40.)))
+                            }))),
                     )
                     .with_animation("ready", Animation::new(Duration::from_millis(280)).with_easing(ease_out_quint()), |d, t| {
-                        d.h(px(440. * t))
+                        d.h(px(480. * t))
                     }),
             )
             .into_any_element()

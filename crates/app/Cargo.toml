@@ -31,6 +31,7 @@ required-features = ["shots"]
 [dependencies]
 lcu.workspace = true
 flow.workspace = true
+insights.workspace = true
 mock-lcu = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 anyhow.workspace = true

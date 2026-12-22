@@ -18,8 +18,10 @@ fn main() {
             }
         }
     }
-    let source = source(mock);
-    gpui_platform::application().with_quit_mode(QuitMode::Explicit).run(move |cx| app::shell::launch(source, cx));
+    // 国服客户端只有 Windows 版，其他系统上只能连模拟后台
+    let mock = mock.or((!cfg!(windows)).then(|| "mock-run".into()));
+    let source = source(mock.clone());
+    gpui_platform::application().with_quit_mode(QuitMode::Explicit).run(move |cx| app::shell::launch(source, mock, cx));
 }
 
 #[cfg(windows)]
@@ -30,7 +32,6 @@ fn source(mock: Option<PathBuf>) -> Arc<dyn ProcessSource> {
     }
 }
 
-/// 国服客户端只有 Windows 版，其他系统上只能连模拟后台。
 #[cfg(not(windows))]
 fn source(mock: Option<PathBuf>) -> Arc<dyn ProcessSource> {
     Arc::new(DirSource(mock.unwrap_or("mock-run".into())))

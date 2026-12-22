@@ -4,7 +4,7 @@ exclude = ["vendor"]
 members = ["crates/lcu", "crates/flow", "crates/insights", "crates/mock-lcu", "crates/app"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -12,6 +12,7 @@ publish = false
 [workspace.dependencies]
 lcu = { path = "crates/lcu" }
 flow = { path = "crates/flow" }
+insights = { path = "crates/insights" }
 mock-lcu = { path = "crates/mock-lcu" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

@@ -84,6 +84,20 @@ pub fn queue(id: i64) -> &'static str {
     }
 }
 
+/// 胜率，参数是 0 到 1。
+pub fn percent(rate: f64) -> String {
+    format!("{:.1}%", rate * 100.)
+}
+
+/// 场次。上万的写成万，窄处也放得下。
+pub fn games(n: u64) -> String {
+    match n {
+        0..10_000 => format!("{n} 场"),
+        10_000..1_000_000 => format!("{:.1} 万场", n as f64 / 10_000.),
+        _ => format!("{} 万场", n / 10_000),
+    }
+}
+
 pub fn role(r: &str) -> &'static str {
     match r {
         "tank" => "坦克",
@@ -141,6 +155,8 @@ mod tests {
         assert_eq!(rank("EMERALD", "II"), "流光翡翠 II");
         assert_eq!(rank("MASTER", "I"), "超凡大师");
         assert_eq!(rank("", ""), "未定级");
+        assert_eq!(percent(0.5234), "52.3%");
+        assert_eq!([games(812), games(12_340), games(2_345_678)], ["812 场", "1.2 万场", "234 万场"]);
         assert_eq!(ago(0, 3 * 3_600_000), "3 小时前");
     }
 }

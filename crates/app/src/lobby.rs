@@ -11,6 +11,7 @@ use lcu::types::{Lobby, LobbyMember, Queue};
 
 use crate::{
     art,
+    insight::{Insight, Switch},
     store::{Look, Store},
     text,
     theme::*,
@@ -24,13 +25,25 @@ const POSITIONS: [&str; 6] = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY", "F
 
 pub struct LobbyView {
     store: Entity<Store>,
+    insight: Entity<Insight>,
+    /// 两个开关上次画出来的样子
+    switches: [bool; 2],
     timer: Entity<Ticker>,
     penalty: Entity<Ticker>,
 }
 
 impl LobbyView {
-    pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
+    pub fn new(store: Entity<Store>, insight: Entity<Insight>, cx: &mut Context<Self>) -> Self {
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        cx.observe(&insight, |this: &mut Self, insight, cx| {
+            let now = switches(insight.read(cx));
+            if now != this.switches {
+                this.switches = now;
+                cx.notify();
+            }
+        })
+        .detach();
+        let known = switches(insight.read(cx));
         let timer = cx.new(|cx| {
             Ticker::new(store.clone(), cx, |s| {
                 (s.model.phase == Phase::Matchmaking).then(|| {
@@ -45,12 +58,42 @@ impl LobbyView {
                 Some(row().gap(px(14.)).child(bold(text::clock(left), px(34.)).text_color(warn())).child(why).into_any_element())
             })
         });
-        Self { store, timer, penalty }
+        Self { store, insight, switches: known, timer, penalty }
     }
 
     fn act(&self, intent: Intent) -> Click {
         let store = self.store.clone();
         Box::new(move |_, _, cx| store.update(cx, |s, cx| s.act(intent.clone(), cx)))
+    }
+
+    /// 自动接受和自动再来一局。选模式和房间里都在，开没开一眼看得见。
+    fn toggles(&self) -> Div {
+        row().flex_none().gap(px(8.)).children(Switch::ALL.into_iter().zip(self.switches).map(|(which, on)| {
+            let insight = self.insight.clone();
+            row()
+                .id(which.label())
+                .h(px(40.))
+                .px(px(12.))
+                .gap(px(9.))
+                .rounded(RADIUS_S)
+                .cursor_pointer()
+                .hover(|s| s.bg(ink2()))
+                .text_size(px(14.))
+                .whitespace_nowrap()
+                .text_color(if on { snow_hi() } else { fog() })
+                .child(
+                    row()
+                        .w(px(34.))
+                        .h(px(18.))
+                        .p(px(2.))
+                        .rounded_full()
+                        .bg(if on { gold() } else { ink3() })
+                        .when(on, |d| d.justify_end())
+                        .child(div().size(px(14.)).rounded_full().bg(if on { gold_ink() } else { fog() })),
+                )
+                .child(which.label())
+                .on_click(move |_, _, cx| insight.update(cx, |i, cx| i.toggle(which, cx)))
+        }))
     }
 
     fn modes(&self, cx: &Context<Self>) -> AnyElement {
@@ -140,8 +183,9 @@ impl LobbyView {
                     .gap(px(10.))
                     .rounded(RADIUS)
                     .bg(glass())
-                    .child(bold("自定义房间", px(15.)))
+                    .child(self.toggles())
                     .child(div().flex_1())
+                    .child(bold("自定义房间", px(15.)))
                     .child(button("draft", "征召", Tone::Outline, open(Intent::CreateCustom { draft: true })))
                     .child(button("blind", "盲选", Tone::Outline, open(Intent::CreateCustom { draft: false }))),
             )
@@ -417,8 +461,10 @@ impl LobbyView {
                             },
                         ),
                     )
+                    .child(self.toggles().rounded(RADIUS_S).bg(glass()))
                     .child(
                         button("leave", "换模式", Tone::Outline, (!searching && !entering).then(|| self.act(Intent::LeaveLobby)))
+                            .h(px(40.))
                             .bg(glass()),
                     ),
             ))
@@ -455,6 +501,11 @@ impl LobbyView {
             .child(rise("deck", 0, deck))
             .into_any_element()
     }
+}
+
+fn switches(insight: &Insight) -> [bool; 2] {
+    let mut settings = insight.auto.settings;
+    Switch::ALL.map(|s| *s.of(&mut settings))
 }
 
 /// 房间里的一个位置，竖着的一张牌。

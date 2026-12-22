@@ -1,6 +1,6 @@
 //! 应用层：窗口的打开与关闭、托盘、和看门狗的配合。
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use flow::{Intent, UxMode};
 use gpui::{
@@ -14,6 +14,7 @@ use tray_icon::{
 };
 
 use crate::{
+    insight::{self, Feed, Insight},
     root::Root,
     store::{Store, WindowRequest},
     watchdog::Watchdog,
@@ -21,6 +22,7 @@ use crate::{
 
 struct Shell {
     store: Entity<Store>,
+    insight: Entity<Insight>,
     window: Option<WindowHandle<Root>>,
     /// 缩到托盘前的位置，回来时还在原处
     bounds: Option<WindowBounds>,
@@ -43,17 +45,24 @@ fn keep_file() -> std::path::PathBuf {
     crate::diag::path().with_file_name(crate::diag::KEEP)
 }
 
-pub fn launch(source: Arc<dyn ProcessSource>, cx: &mut App) {
+/// `mock` 是模拟后台的目录，真客户端为空。
+pub fn launch(source: Arc<dyn ProcessSource>, mock: Option<PathBuf>, cx: &mut App) {
     crate::diag::start();
     crate::init(cx);
     let dog = Watchdog::spawn();
     let teller = dog.clone();
+    let data = crate::diag::path().parent().map(|p| p.to_path_buf());
+    let Feed { insights, updates, hook } = insight::feed(source.clone(), data.clone(), mock.as_deref());
     let (engine, events) = Engine::spawn(EngineConfig {
         source,
         wanted: flow::model::wanted,
-        on_credentials: Box::new(move |c| teller.credentials(c)),
+        on_credentials: Box::new(move |c| {
+            teller.credentials(c);
+            hook(c);
+        }),
     });
     let store = cx.new(|cx| Store::new(engine, events, cx));
+    let insight = cx.new(|cx| Insight::new(store.clone(), insights, updates, data.map(|d| d.join("auto.json")), cx));
     if keep_file().exists() {
         crate::diag::line(format_args!("设置：官方界面只收起不关闭"));
         store.update(cx, |s, cx| s.act(Intent::KeepUx(true), cx));
@@ -68,7 +77,7 @@ pub fn launch(source: Arc<dyn ProcessSource>, cx: &mut App) {
         }),
     ];
     let tray = tray(cx).inspect_err(|e| eprintln!("托盘图标创建失败：{e}")).ok();
-    cx.set_global(Shell { store, window: None, bounds: None, _tray: tray, _watch: watch });
+    cx.set_global(Shell { store, insight, window: None, bounds: None, _tray: tray, _watch: watch });
     show(true, cx);
 }
 
@@ -91,7 +100,7 @@ pub fn show(focus: bool, cx: &mut App) {
         return;
     }
     let shell = cx.global::<Shell>();
-    let (store, saved) = (shell.store.clone(), shell.bounds);
+    let (store, insight, saved) = (shell.store.clone(), shell.insight.clone(), shell.bounds);
     let options = WindowOptions {
         window_bounds: Some(
             saved.unwrap_or_else(|| WindowBounds::Windowed(Bounds::centered(None, size(px(1440.), px(900.)), cx))),
@@ -111,7 +120,7 @@ pub fn show(focus: bool, cx: &mut App) {
             cx.quit();
             true
         });
-        cx.new(|cx| Root::new(store, cx))
+        cx.new(|cx| Root::new(store, insight, cx))
     });
     cx.spawn(async move |cx| match opened.await {
         Ok(window) => cx.update(|cx| {

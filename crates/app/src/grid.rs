@@ -218,7 +218,7 @@ impl Grid {
                     .child(face(store, id, side, fit.p(9.)).when(!can, |d| d.opacity(0.25)))
                     .when(banned, |d| d.child(strike(side)))
                     .when(wanted, |d| {
-                        d.child(
+                        d.child(flat(
                             div()
                                 .absolute()
                                 .bottom(fit.p(4.))
@@ -229,7 +229,7 @@ impl Grid {
                                 .text_size(fit.p(12.))
                                 .text_color(ink0())
                                 .child("队友"),
-                        )
+                        ))
                     }),
             )
             .child(name(

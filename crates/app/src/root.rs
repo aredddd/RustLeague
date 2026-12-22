@@ -4,21 +4,24 @@ use std::time::Duration;
 
 use flow::{Intent, OpKey, Phase, Section, UxMode, goods::Load, model::ToastKind};
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, Entity, IntoElement, Render, StyleRefinement, Window, WindowControlArea, div,
-    prelude::*, px,
+    Animation, AnimationExt, AnyElement, Bounds, Context, Entity, IntoElement, Pixels, Render, StyleRefinement, Window,
+    WindowControlArea, div, prelude::*, px,
 };
 
 use crate::{
     after::After,
     champ::{ChampSelect, Countdown, Fit},
+    crew::Crew,
     deal::DealView,
     history::History,
     icons::{Icon, icon_button},
+    insight::Insight,
     lobby::LobbyView,
     loot::LootView,
     missions::MissionsView,
     ready::ReadyCheck,
     shop::ShopView,
+    side::Side,
     social::Social,
     stage::Stage,
     store::Store,
@@ -50,11 +53,13 @@ impl Tab {
 pub struct Root {
     store: Entity<Store>,
     pub champ: Entity<ChampSelect>,
-    clock: Entity<Countdown>,
+    pub crew: Entity<Crew>,
+    pub side: Entity<Side>,
+    pub clock: Entity<Countdown>,
     stage: Entity<Stage>,
     pub social: Entity<Social>,
     lobby: Entity<LobbyView>,
-    history: Entity<History>,
+    pub history: Entity<History>,
     after: Entity<After>,
     ready: Entity<ReadyCheck>,
     pub loot: Entity<LootView>,
@@ -68,7 +73,7 @@ pub struct Root {
 }
 
 impl Root {
-    pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
+    pub fn new(store: Entity<Store>, insight: Entity<Insight>, cx: &mut Context<Self>) -> Self {
         cx.observe(&store, |this: &mut Self, store, cx| {
             // 断线重连后内容清空了，停在这一页时自动重新读
             let model = &store.read(cx).model;
@@ -82,15 +87,28 @@ impl Root {
             cx.notify();
         })
         .detach();
+        let champ = cx.new(|cx| ChampSelect::new(store.clone(), insight.clone(), cx));
+        cx.observe(&champ, |this: &mut Self, champ, cx| {
+            let covered = champ.read(cx).runes.is_some();
+            this.clock.update(cx, |c, cx| {
+                if c.covered != covered {
+                    c.covered = covered;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         Self {
-            champ: cx.new(|cx| ChampSelect::new(store.clone(), cx)),
+            champ,
+            crew: cx.new(|cx| Crew::new(store.clone(), insight.clone(), cx)),
+            side: cx.new(|cx| Side::new(store.clone(), insight.clone(), cx)),
             clock: cx.new(|cx| Countdown::new(store.clone(), cx)),
             stage: cx.new(|cx| Stage::new(store.clone(), cx)),
             social: cx.new(|cx| Social::new(store.clone(), cx)),
-            lobby: cx.new(|cx| LobbyView::new(store.clone(), cx)),
-            history: cx.new(|cx| History::new(store.clone(), cx)),
-            after: cx.new(|cx| After::new(store.clone(), cx)),
-            ready: cx.new(|cx| ReadyCheck::new(store.clone(), cx)),
+            lobby: cx.new(|cx| LobbyView::new(store.clone(), insight.clone(), cx)),
+            history: cx.new(|cx| History::new(store.clone(), insight.clone(), cx)),
+            after: cx.new(|cx| After::new(store.clone(), insight.clone(), cx)),
+            ready: cx.new(|cx| ReadyCheck::new(store.clone(), insight.clone(), cx)),
             loot: cx.new(|cx| LootView::new(store.clone(), cx)),
             missions: cx.new(|cx| MissionsView::new(store.clone(), cx)),
             shop: cx.new(|cx| ShopView::new(store.clone(), cx)),
@@ -303,6 +321,7 @@ impl Root {
     fn selecting(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let champ = self.champ.read(cx);
         let cards = champ.dealing(cx).then(|| champ.cards.clone());
+        let chat = champ.chat.clone();
         let (place, runes, menu, grid) =
             (champ.grid_place(window, cx), champ.runes.clone(), champ.menu.clone(), champ.grid.clone());
         if place.is_some() && !self.picking {
@@ -310,8 +329,8 @@ impl Root {
             window.defer(cx, move |window, cx| this.update(cx, |this, cx| this.seek(window, cx)));
         }
         self.picking = place.is_some();
-        self.clock.update(cx, |c, _| c.covered = runes.is_some());
         let ready = ReadyCheck::visible(self.store.read(cx));
+        let side = self.side.read(cx).place(window);
         div()
             .size_full()
             .relative()
@@ -319,16 +338,18 @@ impl Root {
             .text_color(snow())
             .font_family(BODY)
             .text_size(size::BODY)
-            .child(div().absolute().inset_0().child(self.stage.clone()))
+            .child(over(self.stage.clone()))
             .child(div().absolute().top_0().left_0().right_0().h(px(36.)).window_control_area(WindowControlArea::Drag))
-            .child(div().absolute().inset_0().child(still(self.champ.clone())))
-            .children(place.map(|at| {
-                div().absolute().left(at.origin.x).top(at.origin.y).w(at.size.width).h(at.size.height).child(still(grid))
-            }))
-            .children(cards.map(|c| div().absolute().inset_0().child(still(c))))
+            .child(flat(over(self.champ.clone())))
+            .child(flat(still_at(chat, ChampSelect::chat_place(window))))
+            // 数据面板和座位上的小字各自成一层：数据到达时只重画它们
+            .child(flat(over(self.crew.clone())))
+            .child(flat(still_at(self.side.clone(), side)))
+            .children(place.map(|at| flat(still_at(grid, at))))
+            .children(cards.map(over))
             .children(menu)
             .children(runes)
-            .child(div().absolute().inset_0().child(self.clock.clone()))
+            .child(over(self.clock.clone()))
             .when(cfg!(target_os = "windows"), |d| {
                 d.child(row().absolute().top_0().right_0().h(px(32.)).children(window_buttons(window)))
             })
@@ -358,6 +379,16 @@ fn veil(id: impl Into<gpui::ElementId>) -> impl IntoElement {
 /// 缓存整块画面：别处在动的时候，它不用跟着重画。
 fn still<V: Render>(view: Entity<V>) -> impl IntoElement {
     view.cached(StyleRefinement::default().size_full())
+}
+
+/// 同上，铺满整个父级，压在前面的兄弟上面。
+fn over<V: Render>(view: Entity<V>) -> impl IntoElement {
+    view.cached(StyleRefinement::default().absolute().inset_0())
+}
+
+/// 同上，摆在指定的位置。
+fn still_at<V: Render>(view: Entity<V>, at: Bounds<Pixels>) -> impl IntoElement {
+    view.cached(StyleRefinement::default().absolute().left(at.origin.x).top(at.origin.y).w(at.size.width).h(at.size.height))
 }
 
 /// Windows 自绘标题栏按钮。图形用两三条线拼出来，不依赖图标字体。

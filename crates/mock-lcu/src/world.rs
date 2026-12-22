@@ -1461,6 +1461,10 @@ impl World {
             "queue" => self.begin_search(now, false),
             "ready" => self.begin_ready(now),
             "eog" => self.finish_game(),
+            "game" => {
+                self.set_phase("InProgress");
+                self.until = Some(now + Duration::from_secs(600));
+            }
             "penalty" => self.punish(now, "QUEUE_DODGER", 300.0),
             "planning" | "ban" | "pick" | "wait" | "final" => {
                 self.begin_draft(now, false);

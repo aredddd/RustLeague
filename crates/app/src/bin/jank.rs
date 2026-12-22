@@ -1,5 +1,5 @@
 //! 选人帧耗时测量：模拟后台按真客户端的事件频率推送，真界面离屏绘制，逐帧计时。
-//! 用法：jank [真图|画图] [专项]，专项只反复测锁定那一下和悬停卡片。
+//! 用法：jank [真图|画图] [专项|格子|重画]，专项只反复测锁定那一下和悬停卡片，格子只反复测悬停和点选，重画只比静止画面每重画一次的成本。
 //! 和旧版对比时，卡片的高度不一样，用环境变量 CARD_Y 指定鼠标走的那条线。
 //!
 //! 离屏时每处理完一批消息就会画一次，真窗口则是一个刷新周期最多画一次，
@@ -12,6 +12,7 @@ use std::{
 
 use app::{
     frames,
+    insight::{self, Insight},
     root::{Root, Tab},
     store::Store,
 };
@@ -36,16 +37,43 @@ fn main() -> anyhow::Result<()> {
         HeadlessAppContext::with_platform(platform.text_system(), Arc::new(()), gpui_platform::current_headless_renderer);
     cx.allow_parking();
     cx.update(app::init);
+    let feed = insight::feed(Arc::new(DirSource(dir.clone())), None, Some(&dir));
     let (engine, events) = Engine::spawn(EngineConfig {
         source: Arc::new(DirSource(dir.clone())),
         wanted: flow::model::wanted,
-        on_credentials: Box::new(|_| {}),
+        on_credentials: feed.hook,
     });
     let store = cx.update(|cx| cx.new(|cx| Store::new(engine, events, cx)));
-    let s = store.clone();
-    let window = cx.open_window(size(px(1440.), px(900.)), move |_, cx| cx.new(|cx| Root::new(s, cx)))?;
+    let insight = cx.update(|cx| cx.new(|cx| Insight::new(store.clone(), feed.insights, feed.updates, None, cx)));
+    let (s, i) = (store.clone(), insight.clone());
+    let window = cx.open_window(size(px(1440.), px(900.)), move |_, cx| cx.new(|cx| Root::new(s, i, cx)))?;
     frames::collect();
     run(&mut cx, 3.0);
+    if std::env::args().nth(2).is_some_and(|a| a == "重画") {
+        for scene in ["pick", "final", "cards", "bench"] {
+            mock.jump(scene, false);
+            run(&mut cx, 2.5);
+            let clock = cx.update(|cx| window.read(cx).map(|r| r.clock.clone()))?;
+            let mut each = |step: &dyn Fn(&mut gpui::App)| {
+                frames::drain();
+                let start = Instant::now();
+                for _ in 0..600 {
+                    cx.update(step);
+                }
+                let whole = start.elapsed().as_secs_f64() * 1e3 / 600.;
+                let mut took: Vec<f64> = frames::drain().0.iter().map(|d| d.as_secs_f64() * 1e3).collect();
+                took.sort_by(f64::total_cmp);
+                (took[took.len() / 2], whole)
+            };
+            // 倒计时走一步，和后台来一条消息
+            let tick = each(&|cx| clock.update(cx, |_, cx| cx.notify()));
+            let event = each(&|cx| store.update(cx, |_, cx| cx.notify()));
+            println!("{scene}：倒计时一帧 {:.3} 毫秒，来消息一帧 {:.3}（含通知 {:.3}）毫秒", tick.0, event.0, event.1);
+        }
+        cx.update(|cx| store.read(cx).shutdown());
+        let _ = std::fs::remove_dir_all(dir);
+        return Ok(());
+    }
     println!("图片：{}", if real_art { "真图" } else { "自绘占位图（同尺寸）" });
     println!("{:<18}{:>6}{:>9}{:>9}{:>9}{:>9}{:>12}", "场景", "绘制", "中位", "95分位", "最慢", ">16.7ms", "主线程占用");
     report("大厅静止", &run(&mut cx, 2.0));
@@ -109,6 +137,32 @@ fn main() -> anyhow::Result<()> {
     };
     let hover = drive(&mut cx, 5.0, |cx, t| send(cx, window.into(), mouse(sweep(t))));
     report("连续悬停格子", &hover);
+    if std::env::args().nth(2).is_some_and(|a| a == "格子") {
+        let (mut hovers, mut picks) = (vec![], vec![]);
+        for i in 0..5 {
+            hovers.push(drive(&mut cx, 4.0, |cx, t| send(cx, window.into(), mouse(sweep(t)))));
+            let mut step = 0;
+            picks.push(drive(&mut cx, 4.0, |cx, t| {
+                if t >= step as f64 * 0.4 {
+                    let id = [103, 64, 157, 222, 412, 86, 99, 11, 25, 53][(step + i) % 10];
+                    step += 1;
+                    cx.update(|cx| store.update(cx, |s, cx| s.act(Intent::Hover(id), cx)));
+                }
+            }));
+        }
+        for (name, all) in [("反复悬停格子", hovers), ("反复点选英雄", picks)] {
+            let mut sum = Run { seconds: 0., frames: vec![], busy: 0., worst: Default::default() };
+            for one in all {
+                sum.seconds += one.seconds;
+                sum.busy += one.busy;
+                sum.frames.extend(one.frames);
+            }
+            report(name, &sum);
+        }
+        cx.update(|cx| store.read(cx).shutdown());
+        let _ = std::fs::remove_dir_all(dir);
+        return Ok(());
+    }
     let mut dir_down = 0;
     let scroll = drive(&mut cx, 4.0, |cx, _| {
         dir_down += 1;
@@ -133,6 +187,25 @@ fn main() -> anyhow::Result<()> {
         }
     });
     report("连续点选英雄", &pick);
+    // 边悬停边让数据不停地变：每 0.4 秒换一个队友看、改一次对面分路，战绩和出装随之陆续到达
+    mock.remote().slow(150);
+    let mut step = 0;
+    let arriving = drive(&mut cx, 5.0, |cx, t| {
+        if t >= step as f64 * 0.4 {
+            step += 1;
+            cx.update(|cx| {
+                insight.update(cx, |i, cx| {
+                    i.look([0, 1, 3, 4][step % 4], cx);
+                    if let Some(e) = i.draft.enemies.first() {
+                        i.lane(e.cell, Some(insights::Lane::ALL[step % 5]));
+                    }
+                })
+            });
+        }
+        send(cx, window.into(), mouse(sweep(t)));
+    });
+    report("数据到达时悬停", &arriving);
+    mock.remote().slow(0);
     send(&mut cx, window.into(), mouse(point(px(4.), px(4.))));
     mock.jump("final", false);
     report("锁定后（稳定）", &run(&mut cx, 4.0));

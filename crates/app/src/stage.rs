@@ -26,12 +26,30 @@ pub struct Stage {
     /// 已经锁定的英雄；从没有变成有的那一刻扫一道光
     locked: bool,
     sweeps: usize,
+    /// 上次画的是什么样
+    seen: (usize, bool, bool, bool),
 }
 
 impl Stage {
     pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        Self { store, quiet: false, shown: None, before: None, turn: 0, locked: false, sweeps: 0 }
+        cx.observe(&store, |this: &mut Self, _, cx| {
+            this.refresh(cx);
+            let now = this.mood(cx);
+            if now != this.seen {
+                this.seen = now;
+                cx.notify();
+            }
+        })
+        .detach();
+        let seen = (0, false, false, false);
+        Self { store, quiet: false, shown: None, before: None, turn: 0, locked: false, sweeps: 0, seen }
+    }
+
+    /// 第几张画、是否在选人、是否在结算、是否已锁定。这些不变，画面就不变。
+    fn mood(&self, cx: &Context<Self>) -> (usize, bool, bool, bool) {
+        let model = &self.store.read(cx).model;
+        let locked = model.board.as_ref().is_some_and(|b| crate::champ::locked(b).is_some());
+        (self.turn, model.board.is_some(), model.eog.is_some(), locked)
     }
 
     /// 想放的画，按优先顺序。
@@ -142,12 +160,8 @@ fn sweep(turn: usize) -> impl IntoElement {
 impl Render for Stage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh(cx);
-        let store = self.store.read(cx);
-        let board = store.model.board.as_ref();
-        let selecting = board.is_some();
         // 结算页上面压着整张数据表
-        let dim = store.model.eog.is_some();
-        let locked = board.is_some_and(|b| crate::champ::locked(b).is_some());
+        let (_, selecting, dim, locked) = self.mood(cx);
         if locked && !self.locked {
             self.sweeps += 1;
         }
