@@ -40,7 +40,7 @@ impl Rig {
                 Effect::Fetch { uri, rev } => self.engine.send(Command::Fetch { uri, rev }),
                 Effect::Send { op, method, path, body } => self.engine.send(Command::Send { op, method, path, body }),
                 Effect::Poll(ms) => self.engine.send(Command::PollEvery(Duration::from_millis(ms.min(200)))),
-                Effect::Hide | Effect::Show => {}
+                Effect::Hide | Effect::Show { .. } => {}
             }
             self.effects.push(effect);
         }
@@ -69,6 +69,12 @@ impl Rig {
         }
     }
 
+    /// 照常处理消息，过一段时间。
+    pub async fn idle(&mut self, ms: u64) {
+        let end = Instant::now() + Duration::from_millis(ms);
+        self.until("时间过去", |_| Instant::now() >= end).await;
+    }
+
     pub fn sent(&self, part: &str) -> usize {
         self.mock.writes().iter().filter(|w| w.contains(part)).count()
     }
@@ -88,5 +94,5 @@ impl Drop for Rig {
 }
 
 pub fn fast(speed: f64) -> Script {
-    Script { speed, dodges: 0, rebounds: 0, social: false, real_art: false }
+    Script { speed, dodges: 0, rebounds: 0, social: false, real_art: false, busy: false, native: false }
 }

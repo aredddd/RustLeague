@@ -2,10 +2,8 @@
 
 mod common;
 
-use std::time::Duration;
-
 use common::{Rig, fast};
-use flow::{Effect, Intent, OpState, Phase, Stage, UxMode};
+use flow::{Effect, Form, Intent, OpState, Phase, Stage, UxMode};
 use mock_lcu::{FaultKind, Script};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -111,11 +109,11 @@ async fn lock_with_lost_reply_is_sent_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn official_ux_is_closed_and_backend_restart_is_survived() {
     let mut rig = Rig::new("ux", Script { rebounds: 1, ..fast(2.0) }).await;
-    rig.until("接管并关闭官方界面", |m| m.ux.mode == UxMode::Ours && m.connected && !m.ux_running).await;
+    rig.until("在大厅里关闭官方界面", |m| m.ux.mode == UxMode::Ours && m.connected && !m.ux_running).await;
     // 界面进程没了，凭证只在内存里，连接仍在
     rig.until("自己弹回来", |m| m.ux_running).await;
-    rig.until("再次关闭", |m| !m.ux_running).await;
-    assert_eq!(rig.sent("kill-ux"), 2);
+    rig.idle(4_000).await;
+    assert_eq!(rig.sent("kill-ux"), 1, "刚关过又回来，不能马上再关");
 
     let old = rig.mock.port();
     rig.mock.restart().await.unwrap();
@@ -126,10 +124,8 @@ async fn official_ux_is_closed_and_backend_restart_is_survived() {
     rig.act(Intent::HandBack);
     rig.until("切回官方界面", |m| m.ux_running && m.ux.mode == UxMode::Official).await;
     let kills = rig.sent("kill-ux");
-    tokio::time::sleep(Duration::from_millis(2_500)).await;
-    let now = rig.now();
-    let fx = rig.model.tick(now);
-    assert!(fx.is_empty() && rig.sent("kill-ux") == kills, "切回后不能再去关它");
+    rig.idle(4_000).await;
+    assert_eq!(rig.sent("kill-ux"), kills, "切回后不能再去关它");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -155,4 +151,111 @@ async fn swaps_runes_chat_and_invites() {
     rig.until("队内聊天", |m| m.room_id().and_then(|r| m.messages.get(r)).is_some_and(|l| l.len() >= 3)).await;
     rig.act(Intent::Spell { slot: 0, id: 12 });
     rig.until("技能互换", |m| m.board.as_ref().and_then(|b| b.me()).is_some_and(|s| s.spells == [12, 4])).await;
+}
+
+/// 真后台会自己把官方界面拉起来。一整局走下来：选人和对局里一次都不能关，也不能反复收。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn whole_game_never_fights_the_official_ui() {
+    let mut rig = Rig::new("native", Script { native: true, ..fast(4.0) }).await;
+    rig.until("在大厅里关掉", |m| m.connected && m.ux.mode == UxMode::Ours && !m.ux_running).await;
+    rig.reach_lobby().await;
+    rig.act(Intent::StartSearch);
+    rig.until("就位确认", |m| m.ready.is_some()).await;
+    rig.act(Intent::Accept);
+    rig.until("轮到我禁用", |m| m.board.as_ref().is_some_and(|b| b.stage == Stage::MyBan)).await;
+    rig.act(Intent::Hover(122));
+    rig.act(Intent::Lock);
+    rig.until("轮到我选择", |m| m.board.as_ref().is_some_and(|b| b.stage == Stage::MyPick)).await;
+    rig.act(Intent::Hover(86));
+    rig.act(Intent::Lock);
+    rig.until("最后调整", |m| m.board.as_ref().is_some_and(|b| b.stage == Stage::Finalizing)).await;
+    rig.until("进入游戏", |m| m.phase == Phase::InGame).await;
+    assert!(rig.mock.ux_visible(), "选人末尾它又出来，不再动它");
+    rig.until("点赞步骤", |m| m.honor_step.is_some()).await;
+    rig.act(Intent::SkipHonor);
+    rig.until("结算", |m| m.phase == Phase::EndOfGame).await;
+    rig.act(Intent::PlayAgain);
+    rig.until("回到大厅后再关一次", |m| m.phase == Phase::Lobby && !m.ux_running).await;
+    assert!(rig.mock.kills().iter().all(|p| matches!(*p, "None" | "Lobby")), "{:?}", rig.mock.kills());
+    assert_eq!(rig.mock.kills().len(), 2);
+    let tucked = rig.sent("ux-minimize");
+    assert!((1..=3).contains(&tucked), "就位确认、选人、结算各最多一次：{tucked}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn official_mode_never_steals_focus() {
+    let mut rig = Rig::new("focus", Script { native: true, ..fast(4.0) }).await;
+    rig.reach_lobby().await;
+    rig.act(Intent::HandBack);
+    rig.effects.clear();
+    rig.mock.jump("ready", false);
+    rig.until("就位确认", |m| m.phase == Phase::ReadyCheck && m.ready.is_some()).await;
+    rig.act(Intent::Accept);
+    rig.until("选人", |m| m.board.is_some()).await;
+    assert!(rig.effects.contains(&Effect::Show { focus: false }) && !rig.effects.contains(&Effect::Show { focus: true }));
+    assert_eq!(rig.sent("ux-minimize") + rig.sent("kill-ux"), 0);
+}
+
+fn mine(m: &flow::Model) -> i64 {
+    m.board.as_ref().and_then(|b| b.me()).map_or(0, |s| s.champion)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hextech_aram_cards_bench_and_start() {
+    let mut rig = Rig::new("cards", fast(4.0)).await;
+    rig.until("登录数据", |m| m.me.is_some() && !m.queues.is_empty() && !m.champions.is_empty()).await;
+    rig.act(Intent::CreateQueue(2400));
+    rig.until("进入房间", |m| m.phase == Phase::Lobby && m.lobby.is_some()).await;
+    rig.act(Intent::StartSearch);
+    rig.until("就位确认", |m| m.ready.is_some()).await;
+    rig.act(Intent::Accept);
+    // 推送要十几秒才来，卡片必须靠主动读取拿到
+    rig.until("拿到卡片", |m| m.cards.len() == 3).await;
+    let board = rig.model.board.clone().unwrap();
+    assert_eq!((board.form, board.stage, rig.model.game_mode()), (Form::Cards, Stage::MyPick, "KIWI"));
+    let (now, cards) = (rig.now(), rig.model.cards.clone());
+    assert_eq!(rig.model.trouble(now + 60_000), None);
+
+    let stranger = rig.model.pickable.iter().copied().find(|c| !cards.contains(c)).unwrap();
+    rig.act(Intent::Hover(stranger));
+    assert!(rig.model.lock_target().is_none(), "不在手里的英雄不能选");
+    rig.act(Intent::Hover(cards[1]));
+    assert_eq!(rig.sent("/actions/"), 0, "点卡片只是高亮，不提交");
+    rig.act(Intent::Lock);
+    rig.act(Intent::Lock);
+    rig.until("选定", |m| mine(m) > 0).await;
+    assert_eq!((mine(&rig.model), rig.sent("/actions/")), (cards[1], 1));
+
+    let owned = |m: &flow::Model, c: i64| m.pickable.contains(&c);
+    rig.until("其余卡片进备战席", |m| m.session.as_ref().is_some_and(|s| s.bench_champions.len() >= 2)).await;
+    for c in [cards[0], cards[2]] {
+        assert_eq!(rig.model.bench_open(c), owned(&rig.model, c));
+    }
+    rig.until("最后调整", |m| m.board.as_ref().is_some_and(|b| b.stage == Stage::Finalizing)).await;
+    let bench: Vec<i64> = rig.model.session.as_ref().unwrap().bench_champions.iter().map(|b| b.champion_id).collect();
+    let other = bench.into_iter().find(|&c| !cards.contains(&c) && rig.model.bench_open(c)).expect("队友留下的也能换");
+    rig.act(Intent::Bench(other));
+    rig.act(Intent::Bench(other));
+    rig.until("换到备战席英雄", |m| mine(m) == other).await;
+    assert_eq!(rig.sent("bench/swap"), 1);
+    rig.act(Intent::Reroll);
+    assert_eq!(rig.sent("reroll"), 0, "没有次数就不发");
+    rig.until("进入游戏", |m| m.phase == Phase::InGame).await;
+    assert!(rig.model.cards.is_empty(), "不能带到下一局");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unusable_champ_select_offers_a_way_out() {
+    for (scene, word) in [("nocards", "卡片"), ("odd", "不认识")] {
+        let mut rig = Rig::new(scene, fast(1.0)).await;
+        rig.reach_lobby().await;
+        rig.mock.jump(scene, true);
+        let start = std::time::Instant::now();
+        rig.until("说明原因", move |m| {
+            m.trouble(start.elapsed().as_millis() as u64 + 60_000).is_some_and(|t| t.contains(word))
+        })
+        .await;
+        rig.act(Intent::HandBack);
+        rig.until("官方界面回来", |m| m.ux_running).await;
+    }
 }

@@ -2,23 +2,24 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use flow::{Effect, Intent, Millis, Model};
+use flow::{Effect, Intent, Millis, Model, Phase, model::uri};
 use gpui::{App, AppContext, Context, EventEmitter, RenderImage, Task};
 use image::Frame;
 use lcu::{Command, Engine, EngineEvent, HttpError};
 use smallvec::smallvec;
 
-use crate::diag;
+use crate::{diag, frames, trace};
 
 /// 状态机要求窗口做的事，由 `app` 层落实。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowRequest {
-    Show,
+    /// 参数为真才提到前台
+    Show(bool),
     Hide,
 }
 
@@ -41,6 +42,11 @@ pub struct Store {
     /// 大图按使用先后淘汰，避免内存只涨不落
     large: VecDeque<String>,
     wake: Option<Task<()>>,
+    /// 图片一张张到，攒一小会儿再统一重画
+    repaint: Option<Task<()>>,
+    /// 已经写进日志的选人字段与概况
+    fields: BTreeSet<String>,
+    brief: Option<String>,
     _pump: Task<()>,
 }
 
@@ -78,7 +84,15 @@ impl Store {
                 while let Ok(more) = events.try_recv() {
                     batch.push(more);
                 }
-                if this.update(cx, |this, cx| this.receive(batch, cx)).is_err() {
+                let done = this.update(cx, |this, cx| {
+                    // 只有图片时不用马上重画，由图片那边攒着来
+                    let quiet = batch.iter().all(|e| matches!(e, EngineEvent::Asset { .. }));
+                    frames::watch("处理消息", || this.receive(batch, cx));
+                    if !quiet {
+                        cx.notify();
+                    }
+                });
+                if done.is_err() {
                     break;
                 }
             }
@@ -92,6 +106,9 @@ impl Store {
             clock: Cell::new(0),
             large: VecDeque::new(),
             wake: None,
+            repaint: None,
+            fields: BTreeSet::new(),
+            brief: None,
             _pump: pump,
         }
     }
@@ -121,10 +138,31 @@ impl Store {
                         self.pictures.borrow_mut().retain(|_, p| !matches!(p, Picture::Retry));
                         self.thumbs.borrow_mut().retain(|_, p| !matches!(p.0, Picture::Retry));
                     }
-                    let (phase, ux) = (self.model.phase, self.model.ux.mode);
+                    let (phase, ux, yielded) = (self.model.phase, self.model.ux.mode, self.model.ux.yielded);
                     let effects = self.model.on_event(event, self.now(), Self::epoch_ms());
                     if self.model.phase != phase {
-                        diag::line(format_args!("阶段 {phase:?} -> {:?}", self.model.phase));
+                        let span = frames::take_span();
+                        diag::line(format_args!(
+                            "阶段 {phase:?} -> {:?}；上一阶段画了 {} 帧，慢帧 {}，最慢 {} 毫秒，绘制共 {} 毫秒",
+                            self.model.phase,
+                            span.frames,
+                            span.slow,
+                            span.worst.as_millis(),
+                            span.busy.as_millis()
+                        ));
+                        if matches!(self.model.phase, Phase::Matchmaking | Phase::ReadyCheck) {
+                            self.warm();
+                        }
+                    }
+                    if self.model.ux.yielded && !yielded {
+                        diag::line(format_args!("官方界面收起后又出来了，这一段不再动它"));
+                    }
+                    let brief = trace::brief(&self.model);
+                    if brief != self.brief {
+                        if let Some(text) = &brief {
+                            diag::line(format_args!("{text}"));
+                        }
+                        self.brief = brief;
                     }
                     if self.model.ux.mode != ux {
                         diag::line(format_args!("界面归属 {ux:?} -> {:?}", self.model.ux.mode));
@@ -134,7 +172,6 @@ impl Store {
             }
         }
         self.reschedule(cx);
-        cx.notify();
     }
 
     fn run(&mut self, effects: Vec<Effect>, cx: &mut Context<Self>) {
@@ -146,18 +183,44 @@ impl Store {
                     self.engine.send(Command::Send { op, method, path, body });
                 }
                 Effect::Poll(ms) => self.engine.send(Command::PollEvery(Duration::from_millis(ms))),
-                Effect::Show => cx.emit(WindowRequest::Show),
+                Effect::Show { focus } => cx.emit(WindowRequest::Show(focus)),
                 Effect::Hide => cx.emit(WindowRequest::Hide),
             }
         }
     }
 
-    fn trace(&self, event: &EngineEvent) {
+    fn trace(&mut self, event: &EngineEvent) {
+        if let EngineEvent::Pushed(lcu::ws::WsEvent { uri, data, .. }) | EngineEvent::Fetched { uri, result: Ok(data), .. } =
+            event
+        {
+            match uri.as_str() {
+                uri::SESSION => {
+                    let new: Vec<String> = trace::fields(data).into_iter().filter(|f| self.fields.insert(f.clone())).collect();
+                    if !new.is_empty() {
+                        diag::line(format_args!("选人数据里新出现的字段：{}", new.join(" ")));
+                    }
+                }
+                uri::CARDS => {
+                    let from = if matches!(event, EngineEvent::Pushed(_)) { "推送" } else { "读取" };
+                    diag::line(format_args!("英雄卡片（{from}）：{} 张", data.as_array().map_or(0, Vec::len)));
+                }
+                uri::UX_REQUEST => {
+                    let state = data["state"].as_str().or(data.as_str()).unwrap_or_default();
+                    diag::line(format_args!("后台要求官方界面：{}", trace::word(state)));
+                }
+                _ => {}
+            }
+        }
         match event {
             EngineEvent::Probe(p) => diag::line(format_args!(
-                "探测：客户端{}，官方界面{}{}",
+                "探测：客户端{}，官方界面{}{}{}",
                 if p.client_pid.is_some() { "在运行" } else { "没开" },
                 if p.ux_running { "在运行" } else { "没开" },
+                match p.ux_visible {
+                    Some(true) => "，窗口显示着",
+                    Some(false) if p.ux_running => "，窗口没显示",
+                    _ => "",
+                },
                 if p.ux_unreadable { "，但没有权限读取" } else { "" }
             )),
             EngineEvent::Connected { .. } => diag::line(format_args!("已连上后台")),
@@ -260,23 +323,26 @@ impl Store {
                 if let Some(slot) = self.thumbs.borrow_mut().get_mut(&path).filter(|_| thumb) {
                     slot.0 = state();
                 }
+                self.repaint_soon(cx);
                 return;
             }
         };
         let work = cx.background_spawn(async move {
-            let decoded = image::load_from_memory(bytes.as_ref()).ok()?;
-            let ready = |picture: image::DynamicImage| {
-                let mut pixels = picture.into_rgba8();
-                // GPUI 要求 BGRA
-                pixels.pixels_mut().for_each(|p| p.0.swap(0, 2));
-                (pixels.width() * pixels.height(), Arc::new(RenderImage::new(smallvec![Frame::new(pixels)])))
-            };
-            let small = thumb.then(|| {
-                let big = decoded.width().max(decoded.height()) > THUMB_SIDE;
-                let side = THUMB_SIDE;
-                ready(if big { decoded.resize(side, side, image::imageops::FilterType::Triangle) } else { decoded.clone() }).1
-            });
-            Some((full.then(|| ready(decoded)), small))
+            crate::frames::offload(|| {
+                let decoded = image::load_from_memory(bytes.as_ref()).ok()?;
+                let ready = |picture: image::DynamicImage| {
+                    let mut pixels = picture.into_rgba8();
+                    // GPUI 要求 BGRA
+                    pixels.pixels_mut().for_each(|p| p.0.swap(0, 2));
+                    (pixels.width() * pixels.height(), Arc::new(RenderImage::new(smallvec![Frame::new(pixels)])))
+                };
+                let small = thumb.then(|| {
+                    let big = decoded.width().max(decoded.height()) > THUMB_SIDE;
+                    let side = THUMB_SIDE;
+                    ready(if big { decoded.resize(side, side, image::imageops::FilterType::Triangle) } else { decoded.clone() }).1
+                });
+                Some((full.then(|| ready(decoded)), small))
+            })
         });
         cx.spawn(async move |this, cx| {
             let done = work.await;
@@ -291,6 +357,25 @@ impl Store {
             });
         })
         .detach();
+    }
+
+    /// 马上要进选人了，先把英雄头像取好，免得进去那一刻一起涌来。约占 10 兆，进游戏时释放。
+    fn warm(&self) {
+        for champion in self.model.champions.values() {
+            self.picture(&champion.square_portrait_path);
+        }
+    }
+
+    fn repaint_soon(&mut self, cx: &mut Context<Self>) {
+        if self.repaint.is_none() {
+            self.repaint = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(48)).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.repaint = None;
+                    cx.notify();
+                });
+            }));
+        }
     }
 
     fn keep(&mut self, path: String, done: Option<(u32, Arc<RenderImage>)>, cx: &mut Context<Self>) {
@@ -311,10 +396,11 @@ impl Store {
                 drop_image(image, cx);
             }
         }
-        cx.notify();
+        self.repaint_soon(cx);
     }
 
     fn keep_thumb(&mut self, path: &str, image: Option<Arc<RenderImage>>, cx: &mut Context<Self>) {
+        self.repaint_soon(cx);
         let mut thumbs = self.thumbs.borrow_mut();
         if let Some(slot) = thumbs.get_mut(path) {
             slot.0 = image.map_or(Picture::Missing, Picture::Ready);
@@ -331,7 +417,6 @@ impl Store {
                 }
             }
         }
-        cx.notify();
     }
 
     /// 离开网格页时调用。

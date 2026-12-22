@@ -10,7 +10,7 @@ use gpui::{
 use lcu::{Engine, discover::ProcessSource, engine::EngineConfig};
 use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
-    menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem},
 };
 
 use crate::{
@@ -33,7 +33,14 @@ impl Global for Shell {}
 enum TrayAction {
     Open,
     Official,
+    /// 官方界面只收起、不关闭
+    Keep(bool),
     Quit,
+}
+
+/// 这个文件在，就表示用户选了“只收起不关闭”。
+fn keep_file() -> std::path::PathBuf {
+    crate::diag::path().with_file_name("keep-official-ui")
 }
 
 pub fn launch(source: Arc<dyn ProcessSource>, cx: &mut App) {
@@ -47,9 +54,13 @@ pub fn launch(source: Arc<dyn ProcessSource>, cx: &mut App) {
         on_credentials: Box::new(move |c| teller.credentials(c)),
     });
     let store = cx.new(|cx| Store::new(engine, events, cx));
+    if keep_file().exists() {
+        crate::diag::line(format_args!("设置：官方界面只收起不关闭"));
+        store.update(cx, |s, cx| s.act(Intent::KeepUx(true), cx));
+    }
     let watch = vec![
         cx.subscribe(&store, |_, request, cx| match request {
-            WindowRequest::Show => show(cx),
+            WindowRequest::Show(focus) => show(*focus, cx),
             WindowRequest::Hide => hide(cx),
         }),
         cx.observe(&store, move |store, cx| {
@@ -58,15 +69,25 @@ pub fn launch(source: Arc<dyn ProcessSource>, cx: &mut App) {
     ];
     let tray = tray(cx).inspect_err(|e| eprintln!("托盘图标创建失败：{e}")).ok();
     cx.set_global(Shell { store, window: None, bounds: None, _tray: tray, _watch: watch });
-    show(cx);
+    show(true, cx);
 }
 
-pub fn show(cx: &mut App) {
+/// 打开窗口；已经开着时，只有 `focus` 为真才提到前台。
+pub fn show(focus: bool, cx: &mut App) {
     let shell = cx.global::<Shell>();
     if let Some(window) = shell.window
-        && window.update(cx, |_, window, _| window.activate_window()).is_ok()
+        && window
+            .update(cx, |_, window, _| {
+                if focus {
+                    window.activate_window();
+                }
+            })
+            .is_ok()
     {
-        cx.activate(true);
+        crate::diag::line(format_args!("{}", if focus { "窗口提到前台" } else { "窗口不抢前台" }));
+        if focus {
+            cx.activate(true);
+        }
         return;
     }
     let shell = cx.global::<Shell>();
@@ -81,6 +102,7 @@ pub fn show(cx: &mut App) {
             appears_transparent: true,
             traffic_light_position: Some(point(px(16.), px(16.))),
         }),
+        focus,
         ..Default::default()
     };
     let opened = cx.open_window(options, move |window, cx| {
@@ -95,7 +117,9 @@ pub fn show(cx: &mut App) {
         Ok(window) => cx.update(|cx| {
             cx.global_mut::<Shell>().window = Some(window);
             crate::diag::line(format_args!("窗口已打开"));
-            cx.activate(true);
+            if focus {
+                cx.activate(true);
+            }
         }),
         Err(e) => {
             crate::diag::line(format_args!("窗口打开失败：{e:#}"));
@@ -133,16 +157,19 @@ fn tray(cx: &mut App) -> anyhow::Result<TrayIcon> {
     let open = MenuItem::new("打开轻端", true, None);
     let official = MenuItem::new("切回官方界面", true, None);
     let quit = MenuItem::new("退出并恢复官方界面", true, None);
-    menu.append_items(&[&open, &official, &PredefinedMenuItem::separator(), &quit])?;
+    let keep = CheckMenuItem::new("官方界面只收起不关闭（多占内存）", true, keep_file().exists(), None);
+    menu.append_items(&[&open, &official, &keep, &PredefinedMenuItem::separator(), &quit])?;
 
     let (tx, rx) = async_channel::unbounded();
     let from_menu = tx.clone();
-    let (open, official, quit) = (open.id().clone(), official.id().clone(), quit.id().clone());
+    let (open, official, quit, keep_id) = (open.id().clone(), official.id().clone(), quit.id().clone(), keep.id().clone());
     MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
         let action = match e.id {
             id if id == open => TrayAction::Open,
             id if id == official => TrayAction::Official,
             id if id == quit => TrayAction::Quit,
+            // 点一下就反过来，以文件为准，不依赖菜单自己的勾选状态
+            id if id == keep_id => TrayAction::Keep(!keep_file().exists()),
             _ => return,
         };
         let _ = from_menu.try_send(action);
@@ -155,7 +182,13 @@ fn tray(cx: &mut App) -> anyhow::Result<TrayIcon> {
     cx.spawn(async move |cx| {
         while let Ok(action) = rx.recv().await {
             cx.update(|cx| match action {
-                TrayAction::Open => show(cx),
+                TrayAction::Open => show(true, cx),
+                TrayAction::Keep(on) => {
+                    let _ = if on { std::fs::write(keep_file(), "") } else { std::fs::remove_file(keep_file()) };
+                    crate::diag::line(format_args!("设置：官方界面{}", if on { "只收起不关闭" } else { "在大厅里关闭" }));
+                    let store = cx.global::<Shell>().store.clone();
+                    store.update(cx, |s, cx| s.act(Intent::KeepUx(on), cx));
+                }
                 TrayAction::Official => {
                     let store = cx.global::<Shell>().store.clone();
                     store.update(cx, |s, cx| s.act(Intent::HandBack, cx));

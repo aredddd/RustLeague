@@ -13,9 +13,10 @@ use gpui::{AppContext, HeadlessAppContext, px, size};
 use lcu::{Engine, discover::DirSource, engine::EngineConfig};
 use mock_lcu::{Mock, Script};
 
-const SCENES: [&str; 24] = [
+const SCENES: [&str; 30] = [
     "connect", "modes", "lobby", "queue", "penalty", "history", "ready", "planning", "ban", "pick", "hover", "wait", "final",
-    "runes", "eog", "error", "loot", "reroll", "confirm", "opened", "missions", "shop", "buy", "changed",
+    "runes", "eog", "error", "loot", "reroll", "confirm", "opened", "missions", "shop", "buy", "changed", "cards", "card",
+    "bench", "nocards", "odd", "coexist",
 ];
 
 fn main() -> anyhow::Result<()> {
@@ -60,6 +61,8 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
         "hover" => "pick",
         "runes" => "final",
         "error" => "planning",
+        "card" => "cards",
+        "coexist" => "ban",
         s => s,
     };
     if !matches!(
@@ -102,6 +105,27 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
             mock.fault("actions", mock_lcu::FaultKind::Reject);
             cx.update(|cx| store.update(cx, |s, cx| s.act(Intent::Hover(266), cx)));
             settle(&mut cx, &store, |s| !s.model.toasts.is_empty());
+        }
+        "card" => {
+            settle(&mut cx, &store, |s| s.model.cards.len() == 3);
+            cx.update(|cx| {
+                store.update(cx, |s, cx| {
+                    let id = s.model.cards[1];
+                    s.act(Intent::Hover(id), cx)
+                })
+            })
+        }
+        "nocards" | "odd" => std::thread::sleep(Duration::from_millis(4_200)),
+        // 官方界面收起后又弹出来，轻端不再动它
+        "coexist" => {
+            settle(&mut cx, &store, |s| s.model.ux.yielded || !s.model.ux_running);
+            mock.rebound();
+            for _ in 0..12 {
+                std::thread::sleep(Duration::from_millis(300));
+                cx.advance_clock(Duration::from_millis(300));
+                cx.run_until_parked();
+            }
+            settle(&mut cx, &store, |s| s.model.ux.yielded);
         }
         "hover" => cx.update(|cx| store.update(cx, |s, cx| s.act(Intent::Hover(164), cx))),
         "runes" => cx.update(|cx| {

@@ -6,6 +6,7 @@ pub mod chat;
 pub mod deal;
 pub mod diag;
 pub mod elevate;
+pub mod frames;
 pub mod history;
 pub mod input;
 pub mod lobby;
@@ -23,6 +24,7 @@ pub mod store;
 pub mod text;
 pub mod theme;
 pub mod ticker;
+pub mod trace;
 pub mod watchdog;
 pub mod widgets;
 

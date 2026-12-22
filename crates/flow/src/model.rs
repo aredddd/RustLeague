@@ -11,12 +11,12 @@ use serde_json::{Value, json};
 
 use crate::{
     Millis,
-    champ::{Board, Stage, SwapKind, deadline},
+    champ::{Board, Form, Stage, SwapKind, deadline},
     deal::{DEAL_BIT, Deal, DealKind},
     goods::{self, Goods, Section},
     ops::{OpKey, OpState, Ops},
     runes::RuneDraft,
-    ux::{UxGuard, UxMode},
+    ux::{Seen, UxAct, UxGuard, UxMode, Zone},
 };
 
 pub mod uri {
@@ -30,6 +30,10 @@ pub mod uri {
     pub const PICKABLE: &str = "/lol-champ-select/v1/pickable-champion-ids";
     pub const BANNABLE: &str = "/lol-champ-select/v1/bannable-champion-ids";
     pub const SKINS: &str = "/lol-champ-select/v1/skin-carousel-skins";
+    /// 大乱斗发到手的几张英雄卡片。会话里没有这份数据，推送也来得很晚，要在进选人时主动读。
+    pub const CARDS: &str = "/lol-lobby-team-builder/champ-select/v1/subset-champion-list";
+    /// 后台要求官方界面露面时会推送，只用来写日志
+    pub const UX_REQUEST: &str = "/riotclient/ux-state/request";
     pub const FRIENDS: &str = "/lol-chat/v1/friends";
     pub const CONVERSATIONS: &str = "/lol-chat/v1/conversations";
     pub const CHAT_ME: &str = "/lol-chat/v1/me";
@@ -67,8 +71,10 @@ pub fn wanted(u: &str) -> bool {
         uri::EOG,
         uri::HONOR_STEP,
     ];
-    const EXACT: [&str; 11] = [
+    const EXACT: [&str; 13] = [
         uri::SESSION,
+        uri::CARDS,
+        uri::UX_REQUEST,
         uri::PICKABLE,
         uri::BANNABLE,
         uri::SKINS,
@@ -141,8 +147,10 @@ pub enum Effect {
     Poll(u64),
     /// 游戏已拉起：关掉窗口，缩到托盘
     Hide,
-    /// 需要用户看到：重新打开并提到前台
-    Show,
+    /// 需要用户看到：窗口关着就重新打开；`focus` 为真才提到前台
+    Show {
+        focus: bool,
+    },
 }
 
 /// 界面能发起的全部动作。没有任何一个会自动触发。
@@ -150,6 +158,8 @@ pub enum Effect {
 pub enum Intent {
     TakeOver,
     HandBack,
+    /// 官方界面只收起、不关闭
+    KeepUx(bool),
     CreateQueue(i64),
     /// 自定义房间，参数为是否征召（有禁用环节）
     CreateCustom {
@@ -170,6 +180,7 @@ pub enum Intent {
         verb: &'static str,
     },
     Bench(i64),
+    Reroll,
     Spell {
         slot: usize,
         id: i64,
@@ -229,9 +240,17 @@ pub struct Model {
     pub client_running: bool,
     pub ux_running: bool,
     pub ux_unreadable: bool,
+    ux_seen: Seen,
     pub ux: UxGuard,
+    client_pid: Option<u32>,
 
     pub phase: Phase,
+    /// 连上后还没读到阶段时，`phase` 只是默认值，不能据此动官方界面
+    phase_known: bool,
+    /// 第几段忙碌期，每次进入就位确认、选人或结算加一
+    stretch: u32,
+    /// 这次选人已经到了末尾。会话会先于阶段消失，不能只看会话
+    late: bool,
     pub me: Option<Summoner>,
     pub lobby: Option<Lobby>,
     pub invites: Vec<ReceivedInvitation>,
@@ -250,6 +269,11 @@ pub struct Model {
     pub pickable: Vec<i64>,
     pub bannable: Vec<i64>,
     pub skins: Vec<CarouselSkin>,
+    /// 这一局发到手的英雄卡片
+    pub cards: Vec<i64>,
+    cards_retry: Option<Millis>,
+    /// 进入选人的时刻
+    select_at: Millis,
     /// 用户点了但后台还没确认的英雄：(动作编号, 英雄)
     pub hover: Option<(i64, i64)>,
     hover_op: Option<u64>,
@@ -301,6 +325,8 @@ pub(crate) type Effects = Vec<Effect>;
 
 const TOAST_MS: Millis = 4_500;
 const ERROR_MS: Millis = 9_000;
+/// 进选人后这么久还缺关键数据，就告诉用户并给出退路。
+const PATIENCE: Millis = 4_000;
 const RECHECK_MS: Millis = 1_000;
 const STATIC: [&str; 7] = [uri::CHAMPIONS, uri::SPELLS, uri::PERKS, uri::STYLES, uri::ITEMS, uri::QUEUES, lcu::slim::SKINS];
 
@@ -312,8 +338,13 @@ impl Model {
         self.epoch_offset = epoch_ms - now as f64;
         match event {
             EngineEvent::Probe(p) => {
+                if self.client_pid.is_some() && self.client_pid != p.client_pid {
+                    self.ux.restart();
+                }
+                self.client_pid = p.client_pid;
                 self.client_running = p.client_pid.is_some();
                 self.ux_running = p.ux_running;
+                self.ux_seen = Seen { running: p.ux_running, visible: p.ux_visible };
                 self.ux_unreadable = p.ux_unreadable;
                 self.guard_ux(now, &mut fx);
             }
@@ -378,6 +409,10 @@ impl Model {
             self.recheck(now, &mut fx);
         }
         self.deal_tick(now, &mut fx);
+        if self.connected && self.cards_retry.is_some_and(|t| now >= t) {
+            self.cards_retry = Some(now + 1_000);
+            self.fetch(uri::CARDS, &mut fx);
+        }
         if self.connected && self.static_retry.is_some_and(|t| now >= t) {
             self.static_retry = None;
             self.fetch_static(&mut fx);
@@ -389,7 +424,8 @@ impl Model {
         let toast = self.toasts.iter().map(|t| t.until).min();
         let check = self.ops.checking().next().map(|_| self.recheck_at.max(now + 50));
         let ux = if self.connected { self.ux.next_check(now) } else { None };
-        [toast, check, ux, self.static_retry, self.deal_wake(now)].into_iter().flatten().min()
+        let patience = self.session.as_ref().map(|_| self.select_at + PATIENCE).filter(|&t| t > now);
+        [toast, check, ux, self.static_retry, self.cards_retry, patience, self.deal_wake(now)].into_iter().flatten().min()
     }
 
     // ---------------------------------------------------------------- 资源
@@ -429,14 +465,17 @@ impl Model {
         }
         match u {
             uri::PHASE => {
-                let phase = data.as_ref().and_then(Value::as_str).map_or(Phase::None, Phase::parse);
+                let name = data.as_ref().and_then(Value::as_str);
+                self.phase_known = name.is_some();
+                let phase = name.map_or(Phase::None, Phase::parse);
                 self.set_phase(phase, now, fx);
+                self.guard_ux(now, fx);
             }
             uri::ME => {
                 self.me = self.take(data, now);
                 if self.me.is_some() && self.ux.mode == UxMode::Pending {
                     // 能读到召唤师说明已登录完成，这时接管才安全。
-                    self.ux.take_over();
+                    self.ux.begin();
                     self.guard_ux(now, fx);
                 }
             }
@@ -455,8 +494,9 @@ impl Model {
                 self.invites.retain(|i| i.state == "Pending");
                 let ids: Vec<i64> = self.invites.iter().map(|i| i.from_summoner_id).collect();
                 self.need_summoners(&ids, fx);
-                if !fetched && self.invites.len() > had && !self.phase.in_game() {
-                    fx.push(Effect::Show);
+                let engaged = matches!(self.phase, Phase::ReadyCheck | Phase::ChampSelect | Phase::Reconnect);
+                if !fetched && self.invites.len() > had && !self.phase.in_game() && !engaged {
+                    self.show(fx);
                 }
             }
             uri::SEARCH => {
@@ -467,6 +507,14 @@ impl Model {
             uri::SESSION => self.set_session(data, now, epoch_ms, fetched, fx),
             uri::PICKABLE => self.pickable = ids(data),
             uri::BANNABLE => self.bannable = ids(data),
+            uri::CARDS => {
+                // 选定之后后台会清掉这份清单，但选人阶段换备战席还要用它判断，所以空的不覆盖
+                let list = ids(data);
+                if !list.is_empty() && (self.session.is_some() || self.phase == Phase::ChampSelect) {
+                    self.cards = list;
+                    self.cards_retry = None;
+                }
+            }
             uri::SKINS => self.skins = parse_list(data.unwrap_or_default()),
             uri::FRIENDS => self.friends = parse_list(data.unwrap_or_default()),
             uri::CONVERSATIONS => {
@@ -598,6 +646,11 @@ impl Model {
         if phase == Phase::ChampSelect || phase.in_game() {
             self.deal_interrupt(now);
         }
+        let after = |p| matches!(p, Phase::WaitingForStats | Phase::PreEndOfGame | Phase::EndOfGame);
+        if !(after(old) && after(phase)) {
+            self.stretch += 1;
+        }
+        self.late = false;
         match phase {
             Phase::GameStart | Phase::InGame if !old.in_game() => {
                 self.eog = None;
@@ -606,10 +659,10 @@ impl Model {
                 fx.push(Effect::Poll(5_000));
                 fx.push(Effect::Hide);
             }
-            Phase::ReadyCheck | Phase::Reconnect | Phase::Failed => fx.push(Effect::Show),
+            Phase::ReadyCheck | Phase::Reconnect | Phase::Failed => self.show(fx),
             Phase::ChampSelect => {
-                fx.push(Effect::Show);
-                for u in [uri::SESSION, uri::PICKABLE, uri::BANNABLE, uri::SKINS, uri::CONVERSATIONS] {
+                self.show(fx);
+                for u in [uri::SESSION, uri::CARDS, uri::PICKABLE, uri::BANNABLE, uri::SKINS, uri::CONVERSATIONS] {
                     self.fetch(u, fx);
                 }
             }
@@ -624,7 +677,7 @@ impl Model {
         }
         if old.in_game() && !phase.in_game() {
             fx.push(Effect::Poll(1_500));
-            fx.push(Effect::Show);
+            self.show(fx);
         }
         if phase != Phase::ChampSelect && old == Phase::ChampSelect {
             self.end_champ_select();
@@ -640,7 +693,10 @@ impl Model {
         if live(&next) && !live(&self.ready) {
             self.ready_seq += 1;
             self.ops.forget(|k| matches!(k, OpKey::ReadyCheck(_)));
-            fx.push(Effect::Show);
+            // 阶段推送先到时已经提过一次前台了
+            if self.phase != Phase::ReadyCheck {
+                self.show(fx);
+            }
         }
         self.ready = next;
         self.ready_at = now;
@@ -663,7 +719,9 @@ impl Model {
         };
         let fresh = self.session.is_none();
         if fresh {
-            for u in [uri::PICKABLE, uri::BANNABLE, uri::SKINS, uri::CONVERSATIONS] {
+            self.select_at = now;
+            self.cards_retry = next.allow_subset_champion_picks.then_some(now + 1_000).filter(|_| self.cards.is_empty());
+            for u in [uri::CARDS, uri::PICKABLE, uri::BANNABLE, uri::SKINS, uri::CONVERSATIONS] {
                 self.fetch(u, fx);
             }
         }
@@ -694,12 +752,14 @@ impl Model {
                 self.hover = None;
             }
         }
+        self.late |= matches!(next.timer.phase.as_str(), "FINALIZATION" | "GAME_STARTING");
         self.session = Some(next);
         self.board = Some(board);
         if my_champion(&self.board).is_some_and(|c| Some(c) != before) {
             self.fetch(uri::SKINS, fx);
         }
         self.fetch_room(fx);
+        self.guard_ux(now, fx);
     }
 
     fn end_champ_select(&mut self) {
@@ -714,7 +774,11 @@ impl Model {
         self.hover_op = None;
         self.hover_next = None;
         self.skins.clear();
-        self.ops.forget(|k| matches!(k, OpKey::CompleteAction(_) | OpKey::Swap(_) | OpKey::Bench(_)));
+        self.cards.clear();
+        self.cards_retry = None;
+        // 上一局还在路上的读取结果不能带进下一局
+        self.bump(uri::CARDS);
+        self.ops.forget(|k| matches!(k, OpKey::CompleteAction(_) | OpKey::Swap(_) | OpKey::Bench(_) | OpKey::Reroll));
     }
 
     /// 断线：实时状态全部作废，静态数据和已读过的战绩保留。
@@ -726,6 +790,7 @@ impl Model {
         self.goods = Goods { art, ..Default::default() };
         self.end_champ_select();
         self.phase = Phase::None;
+        self.phase_known = false;
         self.me = None;
         self.lobby = None;
         self.search = None;
@@ -737,18 +802,43 @@ impl Model {
         self.honor_step = None;
         self.ops = Ops::default();
         self.revs.clear();
-        if self.ux.mode != UxMode::Official {
-            self.ux = UxGuard::default();
+        self.ux.offline();
+    }
+
+    /// 让用户看到本程序。用户正在用官方界面，或两边并存时，不抢前台。
+    fn show(&self, fx: &mut Effects) {
+        fx.push(Effect::Show { focus: self.ux.may_steal_focus() });
+    }
+
+    fn zone(&self) -> Zone {
+        match self.phase {
+            _ if !self.phase_known => Zone::Unknown,
+            // 会话还在就说明选人没真正结束，阶段推送可能只是早到了一步
+            Phase::None | Phase::Lobby if self.session.is_none() => Zone::Calm,
+            Phase::ChampSelect if self.late => Zone::HandsOff,
+            Phase::Matchmaking
+            | Phase::ReadyCheck
+            | Phase::ChampSelect
+            | Phase::WaitingForStats
+            | Phase::PreEndOfGame
+            | Phase::EndOfGame => Zone::Busy(self.stretch),
+            Phase::GameStart | Phase::InGame | Phase::Reconnect => Zone::HandsOff,
+            _ => Zone::Unknown,
         }
     }
 
     fn guard_ux(&mut self, now: Millis, fx: &mut Effects) {
         let was = self.ux.mode;
-        if self.connected && self.ux.observe(self.ux_running, now) {
-            self.post(OpKey::KillUx, "/riotclient/kill-ux", None, now, fx);
+        if !self.connected {
+            return;
+        }
+        match self.ux.observe(self.ux_seen, self.zone(), now) {
+            Some(UxAct::Kill) => self.post(OpKey::KillUx, "/riotclient/kill-ux", None, now, fx),
+            Some(UxAct::Minimize) => self.post(OpKey::MinimizeUx, "/riotclient/ux-minimize", None, now, fx),
+            None => {}
         }
         if was != UxMode::GaveUp && self.ux.mode == UxMode::GaveUp {
-            self.error("官方界面一分钟内反复弹回，已停止自动关闭。两个界面可以同时用。".into(), now);
+            self.error("官方界面关了两次都又回来，已经停手，不再动它。两个界面可以同时用。".into(), now);
         }
     }
 
@@ -762,10 +852,22 @@ impl Model {
             Intent::TakeOver => {
                 self.ux.take_over();
                 self.guard_ux(now, f);
+                if self.ux_running && !self.ux.in_calm() {
+                    let text = "现在关掉官方界面可能被当成退出，先替你收起，回到大厅再关";
+                    self.toast(ToastKind::Info, text.into(), now);
+                }
             }
             Intent::HandBack => {
                 self.ux.hand_back();
-                self.post(OpKey::LaunchUx, "/riotclient/launch-ux", None, now, f);
+                if self.ux_running {
+                    self.post(OpKey::ShowUx, "/riotclient/ux-show", None, now, f);
+                } else {
+                    self.post(OpKey::LaunchUx, "/riotclient/launch-ux", None, now, f);
+                }
+            }
+            Intent::KeepUx(keep) => {
+                self.ux.keep = keep;
+                self.guard_ux(now, f);
             }
             Intent::CreateQueue(id) => self.post(OpKey::CreateLobby, uri::LOBBY, Some(json!({ "queueId": id })), now, f),
             Intent::CreateCustom { draft } => {
@@ -820,7 +922,16 @@ impl Model {
             Intent::Swap { kind, id, verb } => {
                 self.post(OpKey::Swap(id), &format!("{CS}/{}/{id}/{verb}", kind.path()), None, now, f)
             }
-            Intent::Bench(champion) => self.post(OpKey::Bench(champion), &format!("{CS}/bench/swap/{champion}"), None, now, f),
+            Intent::Bench(champion) => {
+                if self.bench_open(champion) && !self.bench_busy() {
+                    self.post(OpKey::Bench(champion), &format!("{CS}/bench/swap/{champion}"), None, now, f);
+                }
+            }
+            Intent::Reroll => {
+                if self.rerolls() > 0 {
+                    self.post(OpKey::Reroll, &format!("{CS}/my-selection/reroll"), None, now, f);
+                }
+            }
             Intent::Spell { slot, id } => {
                 if let Some(me) = self.board.as_ref().and_then(Board::me) {
                     let mut pair = me.spells;
@@ -964,9 +1075,70 @@ impl Model {
 
     pub fn can_pick(&self, champion: i64) -> bool {
         let Some(board) = &self.board else { return false };
+        if board.form == Form::Cards {
+            return board.my_action.is_some() && self.cards.contains(&champion);
+        }
         let banning = board.my_action.as_ref().is_some_and(|a| a.kind == "ban");
         let pool = if banning { &self.bannable } else { &self.pickable };
         pool.contains(&champion) && !board.taken(champion)
+    }
+
+    /// 备战席上的这个英雄现在能不能换。选卡片阶段只能换回自己那几张，之后全都可以。
+    pub fn bench_open(&self, champion: i64) -> bool {
+        let (Some(s), Some(board)) = (&self.session, &self.board) else { return false };
+        s.bench_enabled
+            && s.bench_champions.iter().any(|b| b.champion_id == champion)
+            && board.my_action.is_none()
+            && board.me().is_some_and(|m| m.champion > 0)
+            && board.stage != Stage::Starting
+            && (board.stage == Stage::Finalizing || board.form == Form::Bench || self.cards.contains(&champion))
+            && (self.pickable.is_empty() || self.pickable.contains(&champion))
+    }
+
+    pub fn bench_busy(&self) -> bool {
+        self.session.iter().flat_map(|s| &s.bench_champions).any(|b| self.ops.busy(OpKey::Bench(b.champion_id)))
+    }
+
+    pub fn rerolls(&self) -> i64 {
+        self.session.as_ref().filter(|s| s.allow_rerolling).map_or(0, |s| s.rerolls_remaining)
+    }
+
+    /// 当前对局模式，例如 CLASSIC、ARAM、KIWI。
+    pub fn game_mode(&self) -> &str {
+        let config = self.lobby.as_ref().map(|l| &l.game_config);
+        let queue = self.session.as_ref().map(|s| s.queue_id).filter(|&q| q > 0).or(config.map(|c| c.queue_id)).unwrap_or(0);
+        config
+            .map(|c| c.game_mode.as_str())
+            .filter(|m| !m.is_empty())
+            .or_else(|| self.queues.iter().find(|q| q.id == queue).map(|q| q.game_mode.as_str()))
+            .unwrap_or("CLASSIC")
+    }
+
+    /// 选人界面缺了关键的东西，用户在这里选不了英雄。界面据此说明，并给出切回官方界面的按钮。
+    pub fn trouble(&self, now: Millis) -> Option<&'static str> {
+        let (s, board) = (self.session.as_ref()?, self.board.as_ref()?);
+        const KNOWN: [&str; 3] = ["ban", "pick", "ten_bans_reveal"];
+        let mine = |a: &&Action| a.actor_cell_id == s.local_player_cell_id && a.actor_cell_id >= 0;
+        if s.is_spectating || board.stage == Stage::Starting {
+            return None;
+        }
+        if s.actions.iter().flatten().filter(mine).any(|a| a.is_in_progress && !a.completed && !KNOWN.contains(&a.kind.as_str()))
+        {
+            return Some("这个模式要你做的选择，轻端还不认识");
+        }
+        if now < self.select_at + PATIENCE {
+            return None;
+        }
+        let picking = board.stage == Stage::MyPick;
+        let empty = board.me().is_none_or(|m| m.champion == 0);
+        let no_pick = !s.actions.iter().flatten().filter(mine).any(|a| a.kind == "pick");
+        match board.form {
+            Form::Cards if picking && self.cards.is_empty() => Some("没有读到这一局发给你的英雄卡片"),
+            Form::Grid if picking && self.pickable.is_empty() => Some("没有读到你能选的英雄"),
+            Form::Grid if no_pick && empty && board.stage != Stage::Planning => Some("这个模式的选人方式，轻端还不认识"),
+            Form::Bench if empty => Some("还没有读到你的英雄"),
+            _ => None,
+        }
     }
 
     /// 悬停请求同一时刻只有一个在途，连点时只补发最后一个。
@@ -976,6 +1148,10 @@ impl Model {
             return;
         }
         self.hover = Some((target.id, champion));
+        if self.board.as_ref().is_some_and(|b| b.form == Form::Cards) {
+            // 卡片只在本地高亮，等用户点“就选这个”才提交
+            return;
+        }
         if self.hover_op.is_some() {
             self.hover_next = Some((target.id, champion));
         } else {
@@ -1033,6 +1209,8 @@ impl Model {
                 self.error(format!("{}：没有收到结果，正在核对…", key.label()), now);
                 self.recheck(now, fx);
             }
+            // 收不起来就让它留着，不值得打断用户；结果已经写进日志
+            OpState::Failed(_) if key == OpKey::MinimizeUx => {}
             OpState::Failed(why) => {
                 self.error(format!("{}失败：{why}", key.label()), now);
                 if key == OpKey::StartSearch {

@@ -2,7 +2,7 @@
 
 自用项目，只在本地，未发布。用 Rust 写的英雄联盟国服客户端界面，替代官方界面进程。不含浏览器内核。只和本机客户端后台通信，不读写游戏内存、不注入、不改客户端文件、不做对局内功能，也不自动接受对局或自动选英雄。
 
-当前版本 0.2.0。目前只在 Mac 上配模拟后台跑通过，**没有在 Windows 或真实客户端上运行过**。实测步骤见 [docs/windows-test.md](docs/windows-test.md)。
+当前版本 0.2.1，按第一次国服真机反馈修了选人卡顿、官方界面来回跳、大乱斗没有卡片三个问题。修复只在 Mac 上配模拟后台验证过，**还没在真机上确认**。实测步骤见 [docs/windows-test.md](docs/windows-test.md)。
 
 - 能做什么、哪些必须实测：[docs/feasibility.md](docs/feasibility.md)
 - 视觉规范：[docs/design.md](docs/design.md)
@@ -26,7 +26,7 @@ cargo run -p app --bin lol-client -- --mock mock-run
 
 模拟后台第一次运行会从 Riot 公开的 Data Dragon 下载图标，存在 ~/Library/Caches/lol-client-preview，不进仓库也不进程序，可以随时删。没网或加 --offline 时用几何占位图。宝箱、守卫、表情、炫彩、段位徽章在 Data Dragon 里没有，预览时显示棋子占位。
 
-想直接跳到某一屏，在模拟后台的终端里输入下面的词再回车：queue、ready、planning、ban、pick、wait、final、eog、penalty。另外 restart 模拟后台重启换端口，ux 模拟官方界面弹回，quit 退出。
+想直接跳到某一屏，在模拟后台的终端里输入下面的词再回车：queue、ready、planning、ban、pick、wait、final、eog、penalty，以及大乱斗的 cards、bench、nocards（读不到卡片）、odd（不认识的选人动作）。另外 restart 模拟后台重启换端口，ux 模拟官方界面弹回，quit 退出。
 
 ## 重新生成截图
 
@@ -52,7 +52,7 @@ cargo fmt --all --check
 ```sh
 export PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH"
 cargo xwin build --release -p app --bin lol-client --target x86_64-pc-windows-msvc -j4
-mkdir -p dist && cp target/x86_64-pc-windows-msvc/release/lol-client.exe dist/lol-client-0.2.0.exe
+mkdir -p dist && cp target/x86_64-pc-windows-msvc/release/lol-client.exe dist/lol-client-0.2.1.exe
 ```
 
 ## 代码结构
@@ -79,6 +79,12 @@ Mac（Apple M3 Pro）发布构建，配模拟数据实测。测量时屏幕锁�
 | 对局中（窗口已关，留在托盘） | 49 MB，CPU 0.00% |
 | 结算 | 80 MB，CPU 0.00% |
 
+选人的逐帧耗时另用 jank 测量，结果和口径见 docs/report.md：
+
+```sh
+cargo run --release -p app --features shots --bin jank
+```
+
 ## 诊断日志
 
-Windows 上在 %LOCALAPPDATA%\qingduan\log.txt，上一次的是同目录 log.old.txt。只记阶段变化、接口路径和结果，不记端口、密码、聊天内容。
+Windows 上在 %LOCALAPPDATA%\qingduan\log.txt，上一次的是同目录 log.old.txt。记阶段变化、接口路径和结果、官方界面的出现与关闭、队列和模式、选人数据的字段名和类型、慢帧。不记端口、密码、聊天内容、召唤师名和玩家编号。

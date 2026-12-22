@@ -23,11 +23,15 @@ pub struct Script {
     pub social: bool,
     /// 从 Data Dragon 取真图标（只用于预览和截图，测试里关着，不联网）
     pub real_art: bool,
+    /// 选人时按真客户端录到的频率推送（见 [`World::hum`]），测帧耗时用
+    pub busy: bool,
+    /// 像真后台一样，在就位确认、选人、选人末尾和对局结束时自己把官方界面放出来
+    pub native: bool,
 }
 
 impl Default for Script {
     fn default() -> Self {
-        Self { speed: 1.0, dodges: 1, rebounds: 1, social: true, real_art: true }
+        Self { speed: 1.0, dodges: 1, rebounds: 1, social: true, real_art: true, busy: false, native: true }
     }
 }
 
@@ -39,7 +43,10 @@ pub struct World {
     pub res: HashMap<String, Value>,
     pub out: Vec<Push>,
     pub ux_alive: bool,
+    pub ux_visible: bool,
     ux_change: Option<(Instant, bool)>,
+    /// 每次收到关闭官方界面时所处的阶段
+    pub kills: Vec<&'static str>,
     phase: &'static str,
     until: Option<Instant>,
     queue_since: Instant,
@@ -56,6 +63,8 @@ pub struct World {
     serial: i64,
     penalty_until: Option<Instant>,
     social_at: Option<Instant>,
+    /// 本次选人已经补推的事件数
+    hummed: u32,
     shelf: Shelf,
 }
 
@@ -87,6 +96,9 @@ struct Act {
 
 struct Draft {
     custom: bool,
+    /// 大乱斗：发给自己的卡片、备战席、剩余重随次数
+    aram: Option<Aram>,
+    since: Instant,
     members: Vec<Member>,
     local: i64,
     groups: Vec<Vec<Act>>,
@@ -102,10 +114,21 @@ struct Draft {
     counter: i64,
     /// 本局会被人秒退的时刻
     dodge_at: Option<Instant>,
+    /// 选人末尾已经要求过官方界面露面
+    called: bool,
     /// 测试用：冻结计时
     frozen: bool,
 }
 
+struct Aram {
+    cards: Vec<i64>,
+    bench: Vec<i64>,
+    rerolls: i64,
+    /// 推送比会话晚很多，真机录到约 12 秒
+    push_at: Option<Instant>,
+}
+
+const CARDS: &str = "/lol-lobby-team-builder/champ-select/v1/subset-champion-list";
 const ROOM: &str = "champ-select-room@champ-select.hn10.pvp.net";
 const CHATTER: [(i64, &str); 4] =
     [(0, "大家好，我打野"), (3, "中单可以给我吗"), (1, "三楼先选吧，我看你战绩不错"), (4, "稳住能赢")];
@@ -127,7 +150,9 @@ impl World {
             res: data::statics().into_iter().chain(data::asset_lists()).map(|(k, v)| (k.to_string(), v)).collect(),
             out: Vec::new(),
             ux_alive: true,
+            ux_visible: true,
             ux_change: None,
+            kills: vec![],
             phase: "None",
             until: None,
             queue_since: now,
@@ -144,6 +169,7 @@ impl World {
             serial: 100,
             penalty_until: None,
             social_at: None,
+            hummed: 0,
             shelf: Shelf::new(epoch_ms()),
             script,
         };
@@ -185,7 +211,23 @@ impl World {
     fn set_phase(&mut self, phase: &'static str) {
         if self.phase != phase {
             self.phase = phase;
+            if matches!(phase, "ReadyCheck" | "ChampSelect" | "WaitingForStats") {
+                self.pop_ux();
+            }
             self.set("/lol-gameflow/v1/gameflow-phase", json!(phase));
+        }
+    }
+
+    /// 后台自己要求官方界面露面。真机上是这样发生的，见 docs/feasibility.md。
+    fn pop_ux(&mut self) {
+        if !self.script.native {
+            return;
+        }
+        self.out.push(Push("/riotclient/ux-state/request".into(), "Update", json!({ "state": "ShowMain" })));
+        if self.ux_alive {
+            self.ux_visible = true;
+        } else {
+            self.ux_change = Some((Instant::now() + self.secs(1.0), true));
         }
     }
 
@@ -220,6 +262,7 @@ impl World {
     pub fn tick(&mut self, now: Instant) {
         if let Some((_, alive)) = self.ux_change.take_if(|(at, _)| now >= *at) {
             self.ux_alive = alive;
+            self.ux_visible = alive;
             if !alive && self.script.rebounds > 0 {
                 self.script.rebounds -= 1;
                 self.ux_change = Some((now + self.secs(4.0), true));
@@ -258,7 +301,12 @@ impl World {
                 }
             }
             "ReadyCheck" => self.tick_ready(now, second),
-            "ChampSelect" => self.tick_draft(now),
+            "ChampSelect" => {
+                self.tick_draft(now);
+                if self.script.busy {
+                    self.hum(now);
+                }
+            }
             "GameStart" if self.due(now) => {
                 self.set_phase("InProgress");
                 self.until = Some(now + self.secs(15.0));
@@ -357,12 +405,13 @@ impl World {
         let mut names: Vec<(i64, String, String)> =
             data::ALLIES.iter().enumerate().map(|(i, a)| (3001 + i as i64, a.0.into(), a.1.into())).collect();
         names.insert(2, (ME, "渡口听雨".into(), "60606".into()));
+        let aram = self.is_aram();
         let members = (0..10usize)
             .map(|i| {
                 let ally = i < 5;
                 let (summoner, name, tag) = if ally { names[i].clone() } else { (0, String::new(), String::new()) };
                 // 排位里自己拿到上单，其余补位
-                let position = if ally { ["jungle", "utility", "top", "middle", "bottom"][i] } else { "" };
+                let position = if ally && !aram { ["jungle", "utility", "top", "middle", "bottom"][i] } else { "" };
                 Member {
                     summoner,
                     name,
@@ -377,6 +426,7 @@ impl World {
                         "top" => [4, 12],
                         "middle" => [4, 14],
                         "bottom" => [4, 7],
+                        _ if ally => [4, 32],
                         _ => [0, 0],
                     },
                 }
@@ -387,25 +437,44 @@ impl World {
         for (n, cells) in [&[0][..], &[5, 6], &[1, 2], &[7, 8], &[3, 4], &[9]].iter().enumerate() {
             groups.push(cells.iter().map(|&c| act(20 + n as i64 * 5 + c % 5, c, "pick")).collect());
         }
-        let dodge = !custom && self.script.dodges > 0;
+        if aram {
+            groups = vec![(0..5).map(|c| act(1 + c, c, "pick")).collect()];
+        }
+        let hand = |world: &Self| -> Vec<i64> {
+            (0..3)
+                .map(|i| {
+                    world.champs[data::dice(world.serial + 1, 40 + i, 0..world.champs.len() as i64 / 3) as usize * 3 + i as usize]
+                })
+                .collect()
+        };
+        let aram = aram.then(|| Aram { cards: hand(self), bench: vec![], rerolls: 0, push_at: Some(now + self.secs(12.0)) });
+        let dodge = !custom && aram.is_none() && self.script.dodges > 0;
         if dodge {
             self.script.dodges -= 1;
         }
+        self.hummed = 0;
+        if let Some(a) = &aram {
+            self.res.insert(CARDS.into(), json!(a.cards));
+        }
+        let first = if aram.is_some() { 1 } else { 0 };
         self.cs = Some(Draft {
             custom,
+            aram,
+            since: now,
             members,
             local: 2,
             groups,
-            stage: 0,
+            stage: first,
             ends: now + self.secs(15.0),
             total: 15.0,
             bot_moves: vec![],
             revealed: false,
             swaps: BTreeMap::new(),
-            offers: if dodge { vec![] } else { vec![(now + self.secs(9.0), 203)] },
+            offers: if dodge || first == 1 { vec![] } else { vec![(now + self.secs(9.0), 203)] },
             said: 0,
             counter: 0,
             dodge_at: dodge.then(|| now + self.secs(22.0)),
+            called: false,
             frozen: false,
         });
         self.serial += 1;
@@ -418,13 +487,23 @@ impl World {
         self.upsert_conversation(
             json!({ "id": ROOM, "type": "championSelect", "name": "", "gameName": "", "unreadMessageCount": 0 }),
         );
+        if first == 1 {
+            for (i, cell) in [0, 1, 3, 4].into_iter().enumerate() {
+                self.plan_bot(now + self.secs(3.0 + i as f64 * 2.0), cell, self.bot_choice(cell, 0), true);
+            }
+        }
         // 队友各自亮出意向
-        for cell in [0, 1, 3, 4] {
+        for cell in [0, 1, 3, 4].into_iter().filter(|_| first == 0) {
             let at = now + self.secs(1.5 + cell as f64 * 1.3);
             self.plan_bot(at, cell, self.bot_choice(cell, 0), false);
         }
         self.sync_draft(now);
         self.set_phase("ChampSelect");
+    }
+
+    /// 大乱斗和海克斯大乱斗同一套选人方式。
+    fn is_aram(&self) -> bool {
+        self.res.get("/lol-lobby/v2/lobby").is_some_and(|l| l["gameConfig"]["mapId"] == 12)
     }
 
     fn plan_bot(&mut self, at: Instant, cell: i64, champion: i64, lock: bool) {
@@ -461,7 +540,9 @@ impl World {
         let Some(d) = &mut self.cs else { return };
         d.stage = stage;
         let groups = d.groups.len();
+        let aram = d.aram.is_some();
         d.total = match stage {
+            2 if aram => 30.0,
             2 => 4.0,
             s if s <= groups => 30.0,
             s if s == groups + 1 => 25.0,
@@ -471,7 +552,7 @@ impl World {
         if stage == 2 {
             d.revealed = true;
         }
-        if stage == groups + 1 {
+        if stage == groups + 1 && !aram {
             d.offers.push((now + Duration::from_secs_f64(5.0 / speed), 103));
         }
         if (1..=groups).contains(&stage) && stage != 2 {
@@ -493,6 +574,18 @@ impl World {
 
     fn tick_draft(&mut self, now: Instant) {
         let mut changed = false;
+        let Some(d) = &mut self.cs else { return };
+        // 真机记录：最后调整结束前约 10 秒，后台会再要求官方界面露面
+        let last_call =
+            d.stage == d.groups.len() + 1 && !d.called && now + Duration::from_secs_f64(10.0 / self.script.speed) >= d.ends;
+        d.called |= last_call;
+        let cards = d.aram.as_mut().and_then(|a| a.push_at.take_if(|t| now >= *t).map(|_| a.cards.clone()));
+        if let Some(cards) = cards {
+            self.out.push(Push(CARDS.into(), "Create", json!(cards)));
+        }
+        if last_call {
+            self.pop_ux();
+        }
         let Some(d) = &mut self.cs else { return };
         if d.dodge_at.is_some_and(|t| now >= t) {
             self.end_draft();
@@ -552,9 +645,30 @@ impl World {
         }
         let Some(d) = &self.cs else { return };
         let groups = d.groups.len();
-        let all_done = (1..=groups).contains(&d.stage) && d.stage != 2 && d.groups[d.stage - 1].iter().all(|a| a.done);
+        let all_done =
+            (1..=groups).contains(&d.stage) && (d.stage != 2 || d.aram.is_some()) && d.groups[d.stage - 1].iter().all(|a| a.done);
         if !d.frozen && (now >= d.ends || all_done) {
             self.next_stage(now);
+        }
+    }
+
+    /// 真客户端在选人时会不停重推没变化的内容。按 16.22 真机录像的频率模拟：
+    /// 第一秒 25 条，之后平均每秒 2.7 条，其中会话和皮肤列表各占约九分之一。
+    fn hum(&mut self, now: Instant) {
+        let Some(d) = &self.cs else { return };
+        let elapsed = now.duration_since(d.since).as_secs_f64();
+        let due = if elapsed < 1.0 { elapsed * 25.0 } else { 25.0 + (elapsed - 1.0) * 2.7 };
+        while (self.hummed as f64) < due {
+            let first = elapsed < 1.0;
+            match self.hummed % if first { 4 } else { 9 } {
+                0 => self.sync_draft(now),
+                1 => {
+                    let skins = self.res.get("/lol-champ-select/v1/skin-carousel-skins").cloned().unwrap_or_default();
+                    self.set("/lol-champ-select/v1/skin-carousel-skins", skins);
+                }
+                n => self.set(&format!("/lol-champ-select/v1/summoners/{n}"), json!({ "slotId": n, "statMessageKey": "" })),
+            }
+            self.hummed += 1;
         }
     }
 
@@ -564,8 +678,13 @@ impl World {
         if (1..=groups).contains(&stage) {
             // 时间到：悬停的自动锁定；选择环节什么都没选就算退出
             let mut missed = false;
+            let first_card = d.aram.as_ref().map(|a| a.cards[0]);
             for a in &mut d.groups[stage - 1] {
                 if !a.done {
+                    // 没选时真后台怎么处理没有查到，这里假定替你拿第一张
+                    if let Some(card) = first_card.filter(|_| a.champion == 0) {
+                        a.champion = card;
+                    }
                     missed |= a.kind == "pick" && a.cell == local && a.champion == 0;
                     a.done = true;
                     if a.kind == "ban" && a.champion == 0 {
@@ -581,6 +700,7 @@ impl World {
                 self.punish(now, "QUEUE_DODGER", 300.0);
                 return;
             }
+            self.settle_bench();
             self.sync_skins();
         }
         if stage == groups + 2 {
@@ -590,6 +710,52 @@ impl World {
         } else {
             self.enter_stage(now, stage + 1);
         }
+    }
+
+    /// 选定之后，没选的卡片进备战席。
+    fn settle_bench(&mut self) {
+        let Some(d) = &mut self.cs else { return };
+        let mine = d.members[d.local as usize].champion;
+        if let Some(a) = &mut d.aram
+            && mine > 0
+            && !a.cards.is_empty()
+            && a.push_at.is_some() | self.res.contains_key(CARDS)
+        {
+            let rest: Vec<i64> = a.cards.iter().copied().filter(|&c| c != mine && !a.bench.contains(&c)).collect();
+            a.bench.extend(rest);
+            self.res.remove(CARDS);
+            a.push_at = None;
+        }
+    }
+
+    fn swap_bench(&mut self, now: Instant, champion: i64) -> Reply {
+        let Some(d) = &mut self.cs else { return fail(404, "NO_SESSION") };
+        let choosing = d.stage == 1;
+        let mine = d.members[d.local as usize].champion;
+        let Some(a) = &mut d.aram else { return fail(500, "BENCH_DISABLED") };
+        let Some(slot) = a.bench.iter().position(|&c| c == champion) else { return fail(500, "CHAMPION_NOT_ON_BENCH") };
+        if mine <= 0 || (choosing && !a.cards.contains(&champion)) {
+            return fail(500, "CHAMPION_NOT_AVAILABLE");
+        }
+        a.bench[slot] = mine;
+        d.members[d.local as usize].champion = champion;
+        self.sync_skins();
+        self.sync_draft(now);
+        NO_CONTENT
+    }
+
+    fn reroll(&mut self, now: Instant) -> Reply {
+        let all = self.champs.clone();
+        let Some(d) = &mut self.cs else { return fail(404, "NO_SESSION") };
+        let me = d.local as usize;
+        let Some(a) = d.aram.as_mut().filter(|a| a.rerolls > 0) else { return fail(500, "NO_REROLLS") };
+        a.rerolls -= 1;
+        a.bench.push(d.members[me].champion);
+        d.members[me].champion =
+            all.into_iter().find(|c| !a.bench.contains(c) && d.members.iter().all(|m| m.champion != *c)).unwrap_or(1);
+        self.sync_skins();
+        self.sync_draft(now);
+        NO_CONTENT
     }
 
     fn bot_move(&mut self, cell: i64, champion: i64, lock: bool) -> bool {
@@ -613,12 +779,23 @@ impl World {
         a.done = lock;
         if pick && lock {
             d.members[cell as usize].champion = choice;
+            // 队友没选的卡片也进备战席
+            if let Some(a) = &mut d.aram {
+                let spare = self
+                    .champs
+                    .iter()
+                    .copied()
+                    .skip(cell as usize * 7 + 3)
+                    .find(|c| !used.contains(c) && !a.bench.contains(c) && !a.cards.contains(c));
+                a.bench.extend(spare.filter(|&c| c != choice));
+            }
         }
         true
     }
 
     fn end_draft(&mut self) {
         self.cs = None;
+        self.res.remove(CARDS);
         for u in ["session", "pickable-champion-ids", "bannable-champion-ids", "skin-carousel-skins"] {
             self.del(&format!("/lol-champ-select/v1/{u}"));
         }
@@ -664,8 +841,8 @@ impl World {
                 let id = kind * 100 + c;
                 let ok = match kind {
                     1 => picked(c) && picked(d.local),
-                    2 => d.stage <= 2 && !d.custom,
-                    _ => d.stage <= 1 && !d.custom,
+                    2 => d.stage <= 2 && !d.custom && d.aram.is_none(),
+                    _ => d.stage <= 1 && !d.custom && d.aram.is_none(),
                 };
                 let state = d.swaps.get(&id).map_or(if ok { "AVAILABLE" } else { "INVALID" }, |s| s.0);
                 json!({ "id": id, "cellId": c, "state": state })
@@ -710,13 +887,16 @@ impl World {
                 "cellId": i, "assignedPosition": m.position, "championId": m.champion, "championPickIntent": m.intent, "gameName": m.name,
                 "tagLine": m.tag, "summonerId": m.summoner, "puuid": "", "selectedSkinId": m.skin, "spell1Id": m.spells[0], "spell2Id": m.spells[1],
                 "team": if i < 5 { 1 } else { 2 }, "nameVisibilityType": if i < 5 { "VISIBLE" } else { "HIDDEN" }, "playerAlias": null,
-                "isAutofilled": i == 4 && !d.custom, "wardSkinId": -1
+                "isAutofilled": i == 4 && !d.custom && d.aram.is_none(), "wardSkinId": -1
             })
         };
+        let aram = d.aram.as_ref();
+        let bench: Vec<Value> =
+            aram.iter().flat_map(|a| &a.bench).map(|c| json!({ "championId": c, "isPriority": false })).collect();
         let bans = |ally: bool| -> Vec<i64> {
             d.groups[0]
                 .iter()
-                .filter(|a| a.done && (a.cell < 5) == ally && !hidden(a) && a.champion != 0)
+                .filter(|a| a.done && a.kind == "ban" && (a.cell < 5) == ally && !hidden(a) && a.champion != 0)
                 .map(|a| a.champion)
                 .collect()
         };
@@ -724,14 +904,14 @@ impl World {
         let left = d.ends.saturating_duration_since(now).as_secs_f64() * 1000.0;
         let session = json!({
             "id": format!("mock-{serial}"), "gameId": 9_000_000 + serial, "queueId": if d.custom { 0 } else { queue }, "actions": actions,
-            "bans": { "myTeamBans": bans(true), "theirTeamBans": bans(false), "numBans": 10 },
-            "benchEnabled": false, "benchChampions": [], "chatDetails": { "multiUserChatId": ROOM, "multiUserChatPassword": null },
+            "bans": { "myTeamBans": bans(true), "theirTeamBans": bans(false), "numBans": if aram.is_some() { 0 } else { 10 } },
+            "benchEnabled": aram.is_some(), "benchChampions": bench, "allowSubsetChampionPicks": aram.is_some(), "hasSimultaneousPicks": aram.is_some(), "skipChampionSelect": false, "chatDetails": { "multiUserChatId": ROOM, "multiUserChatPassword": null },
             "isCustomGame": d.custom, "isSpectating": false, "localPlayerCellId": d.local, "counter": d.counter,
             "myTeam": (0..5).map(member).collect::<Vec<_>>(), "theirTeam": (5..10).map(member).collect::<Vec<_>>(),
             "trades": trades, "pickOrderSwaps": order, "positionSwaps": positions,
             "timer": { "phase": phase, "adjustedTimeLeftInPhase": left as i64, "internalNowInEpochMs": epoch_ms() as i64,
                        "totalTimeInPhase": (d.total / speed * 1000.0) as i64, "isInfinite": false },
-            "allowRerolling": false, "rerollsRemaining": 0, "allowSkinSelection": true
+            "allowRerolling": aram.is_some(), "rerollsRemaining": aram.map_or(0, |a| a.rerolls), "allowSkinSelection": true
         });
         self.set("/lol-champ-select/v1/session", session);
     }
@@ -899,7 +1079,26 @@ impl World {
         let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         match (method, &parts[..]) {
             ("POST", ["riotclient", "kill-ux"]) => {
+                self.kills.push(self.phase);
                 self.ux_change = Some((now + self.secs(0.6), false));
+                // 真机记录：选人末尾关掉官方界面会被当成秒退
+                let late = self.cs.as_ref().is_some_and(|d| d.stage > d.groups.len());
+                if late || self.phase == "GameStart" {
+                    self.end_draft();
+                    self.punish(now, "QUEUE_DODGER", 300.0);
+                }
+                NO_CONTENT
+            }
+            ("POST", ["riotclient", "ux-minimize"]) => {
+                self.ux_visible = false;
+                NO_CONTENT
+            }
+            ("POST", ["riotclient", "ux-show"]) => {
+                if self.ux_alive {
+                    self.ux_visible = true;
+                } else {
+                    self.ux_change = Some((now + self.secs(1.0), true));
+                }
                 NO_CONTENT
             }
             ("POST", ["riotclient", "launch-ux"]) => {
@@ -1048,6 +1247,10 @@ impl World {
                 self.sync_draft(now);
                 NO_CONTENT
             }
+            ("POST", ["lol-champ-select", "v1", "session", "bench", "swap", id]) => {
+                self.swap_bench(now, id.parse().unwrap_or(-1))
+            }
+            ("POST", ["lol-champ-select", "v1", "session", "my-selection", "reroll"]) => self.reroll(now),
             ("PUT", ["lol-perks", "v1", "currentpage"]) => {
                 let id = body.as_i64().unwrap_or(0);
                 self.pages.iter_mut().for_each(|p| p["current"] = json!(p["id"] == id));
@@ -1112,7 +1315,7 @@ impl World {
         }
         let champion = body["championId"].as_i64().unwrap_or(a.champion);
         let complete = body["completed"].as_bool().unwrap_or(false);
-        if used.contains(&champion) {
+        if used.contains(&champion) || d.aram.as_ref().is_some_and(|x| !x.cards.contains(&champion)) {
             return fail(500, "CHAMPION_UNAVAILABLE");
         }
         if complete && (stage != group + 1 || champion <= 0) {
@@ -1129,6 +1332,7 @@ impl World {
             }
         }
         if pick && complete {
+            self.settle_bench();
             self.sync_skins();
         }
         self.sync_draft(now);
@@ -1184,7 +1388,37 @@ impl World {
         if !self.res.contains_key("/lol-lobby/v2/lobby") {
             self.create_lobby(&json!({ "queueId": 420 }));
         }
+        let hall = matches!(scene, "cards" | "bench" | "odd" | "nocards");
+        if hall && self.queue() != 2400 {
+            self.create_lobby(&json!({ "queueId": 2400 }));
+        }
         match scene {
+            "cards" | "bench" | "odd" | "nocards" => {
+                self.begin_draft(now, false);
+                let last = if scene == "bench" { 4 } else { 2 };
+                for cell in [0, 1, 3, 4].into_iter().take(last) {
+                    self.bot_move(cell, self.bot_choice(cell, 0), true);
+                }
+                if let Some(d) = &mut self.cs {
+                    d.frozen = freeze;
+                    d.bot_moves.retain(|m| scene != "bench" && m.1 > 1);
+                }
+                if scene == "bench" {
+                    self.next_stage(now);
+                    if let Some(a) = self.cs.as_mut().and_then(|d| d.aram.as_mut()) {
+                        a.rerolls = 1;
+                    }
+                }
+                if scene == "odd"
+                    && let Some(d) = &mut self.cs
+                {
+                    d.groups[0][2].kind = "augment-pick";
+                }
+                if scene == "nocards" {
+                    self.res.remove(CARDS);
+                }
+                self.sync_draft(now);
+            }
             "queue" => self.begin_search(now, false),
             "ready" => self.begin_ready(now),
             "eog" => self.finish_game(),
@@ -1239,5 +1473,6 @@ impl World {
 
     pub fn rebound(&mut self) {
         self.ux_alive = true;
+        self.ux_visible = true;
     }
 }

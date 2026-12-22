@@ -14,6 +14,8 @@ pub struct Probe {
     pub ux_running: bool,
     /// 官方界面在运行，但读不到它的命令行：多半是对方以管理员身份运行。
     pub ux_unreadable: bool,
+    /// 官方界面的窗口是否显示在桌面上（没有最小化）；看不出来时为 `None`
+    pub ux_visible: Option<bool>,
     pub creds: Option<Credentials>,
 }
 
@@ -22,6 +24,10 @@ pub trait ProcessSource: Send + Sync + 'static {
     fn client_pid(&self) -> Option<u32>;
     /// 每个官方界面进程一项；读不到命令行的给 `None`。
     fn ux_command_lines(&self) -> Vec<Option<String>>;
+    /// 官方界面窗口是否正显示着。只查窗口状态，不碰窗口内容。
+    fn ux_visible(&self) -> Option<bool> {
+        None
+    }
     fn lockfile(&self) -> Option<String>;
 }
 
@@ -34,7 +40,8 @@ pub fn probe(source: &dyn ProcessSource) -> Probe {
         // lockfile 可能是上次异常退出留下的，进程号对得上才可信。
         source.lockfile().and_then(|t| parse_lockfile(&t)).filter(|c| Some(c.pid) == client_pid)
     });
-    Probe { client_pid, ux_running: !lines.is_empty(), ux_unreadable, creds }
+    let ux_visible = if lines.is_empty() { Some(false) } else { source.ux_visible() };
+    Probe { client_pid, ux_running: !lines.is_empty(), ux_unreadable, ux_visible, creds }
 }
 
 /// 模拟环境：mock-lcu 把“进程状态”写成一个目录里的几个文件。
@@ -56,6 +63,10 @@ impl ProcessSource for DirSource {
         self.read("ux.cmdline").map(|s| (!s.is_empty()).then_some(s)).into_iter().collect()
     }
 
+    fn ux_visible(&self) -> Option<bool> {
+        Some(self.read("ux.visible").is_some())
+    }
+
     fn lockfile(&self) -> Option<String> {
         self.read("lockfile")
     }
@@ -71,15 +82,16 @@ mod win {
     use windows::{
         Wdk::System::Threading::{NtQueryInformationProcess, PROCESSINFOCLASS},
         Win32::{
-            Foundation::{CloseHandle, HANDLE, UNICODE_STRING},
+            Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, UNICODE_STRING},
             System::{
                 Diagnostics::ToolHelp::{
                     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
                 },
                 Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
             },
+            UI::WindowsAndMessaging::{EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible},
         },
-        core::PWSTR,
+        core::{BOOL, PWSTR},
     };
 
     use super::ProcessSource;
@@ -158,7 +170,38 @@ mod win {
         Some(PathBuf::from(String::from_utf16_lossy(&buffer[..len as usize])))
     }
 
+    struct Search {
+        pids: Vec<u32>,
+        shown: bool,
+    }
+
+    /// 只看窗口属于谁、是否可见、是否最小化和大小；太小的是它的辅助窗口，不算。
+    unsafe extern "system" fn look(window: HWND, state: LPARAM) -> BOOL {
+        unsafe {
+            let search = &mut *(state.0 as *mut Search);
+            let (mut pid, mut area) = (0u32, RECT::default());
+            GetWindowThreadProcessId(window, Some(&mut pid));
+            if search.pids.contains(&pid)
+                && IsWindowVisible(window).as_bool()
+                && !IsIconic(window).as_bool()
+                && GetWindowRect(window, &mut area).is_ok()
+                && area.right - area.left >= 400
+                && area.bottom - area.top >= 300
+            {
+                search.shown = true;
+            }
+            (!search.shown).into()
+        }
+    }
+
     impl ProcessSource for SystemSource {
+        fn ux_visible(&self) -> Option<bool> {
+            let mut search = Search { pids: pids("LeagueClientUx.exe"), shown: false };
+            // 提前停止枚举时会返回错误，不代表失败
+            let _ = unsafe { EnumWindows(Some(look), LPARAM(&raw mut search as isize)) };
+            Some(search.shown)
+        }
+
         fn client_pid(&self) -> Option<u32> {
             pids("LeagueClient.exe").first().copied()
         }

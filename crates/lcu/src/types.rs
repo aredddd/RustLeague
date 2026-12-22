@@ -181,8 +181,11 @@ lcu_types! {
         position_swaps: Vec<SwapContract>,
         trades: Vec<SwapContract>,
         timer: Timer,
+        /// 为真时要从发到手的几张英雄卡片里选（大乱斗、海克斯大乱斗）
+        allow_subset_champion_picks: bool,
         allow_rerolling: bool,
         rerolls_remaining: i64,
+        skip_champion_select: bool,
         allow_skin_selection: bool,
         counter: i64,
     }

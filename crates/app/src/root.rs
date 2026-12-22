@@ -1,11 +1,23 @@
 //! 外壳：顶栏、按阶段切换屏幕、浮层与提示。
 
 use flow::{Intent, OpKey, Phase, Section, UxMode, goods::Load, model::ToastKind};
-use gpui::{AnyElement, Context, Entity, IntoElement, Render, Window, WindowControlArea, div, prelude::*, px};
+use gpui::{AnyElement, Context, Entity, IntoElement, Render, StyleRefinement, Window, WindowControlArea, div, prelude::*, px};
 
 use crate::{
-    after::After, champ::ChampSelect, deal::DealView, history::History, lobby::LobbyView, loot::LootView, missions::MissionsView,
-    ready::ReadyCheck, shop::ShopView, social::Social, store::Store, text, theme::*, widgets::*,
+    after::After,
+    champ::{ChampSelect, Countdown, HEAD},
+    deal::DealView,
+    history::History,
+    lobby::LobbyView,
+    loot::LootView,
+    missions::MissionsView,
+    ready::ReadyCheck,
+    shop::ShopView,
+    social::Social,
+    store::Store,
+    text,
+    theme::*,
+    widgets::*,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,6 +43,7 @@ impl Tab {
 pub struct Root {
     store: Entity<Store>,
     pub champ: Entity<ChampSelect>,
+    clock: Entity<Countdown>,
     pub social: Entity<Social>,
     lobby: Entity<LobbyView>,
     history: Entity<History>,
@@ -60,6 +73,7 @@ impl Root {
         .detach();
         Self {
             champ: cx.new(|cx| ChampSelect::new(store.clone(), cx)),
+            clock: cx.new(|cx| Countdown::new(store.clone(), cx)),
             social: cx.new(|cx| Social::new(store.clone(), cx)),
             lobby: cx.new(|cx| LobbyView::new(store.clone(), cx)),
             history: cx.new(|cx| History::new(store.clone(), cx)),
@@ -111,11 +125,12 @@ impl Root {
                 .on_click(cx.listener(move |this, _, _, cx| this.show(which, cx)))
         };
         let official = matches!(model.ux.mode, UxMode::Official | UxMode::GaveUp);
+        let opening = model.ops.busy(OpKey::LaunchUx) || model.ops.busy(OpKey::ShowUx);
         let hand_back = button(
             "official",
-            if model.ops.busy(OpKey::LaunchUx) { "正在打开…" } else { "切回官方界面" },
+            if opening { "正在打开…" } else { "切回官方界面" },
             Tone::Outline,
-            (model.connected && !model.ops.busy(OpKey::LaunchUx)).then(|| self.act(Intent::HandBack)),
+            (model.connected && !opening).then(|| self.act(Intent::HandBack)),
         )
         .h(px(30.))
         .occlude();
@@ -137,6 +152,9 @@ impl Root {
                     .child(tab("商城", Tab::Shop))
             })
             .child(div().flex_1())
+            .when(model.connected && model.ux.yielded, |d| {
+                d.child(note("官方界面又自己弹出来了，这会儿不再动它，两边都能操作").text_color(ochre()).pr(px(16.)))
+            })
             .children(model.me.as_ref().filter(|_| model.connected).map(|m| {
                 let rank = model.ranked.queues.iter().find(|r| r.queue_type == "RANKED_SOLO_5x5");
                 row()
@@ -274,11 +292,31 @@ impl Render for Root {
                 | Phase::Failed
         );
         let selecting = live && model.board.is_some();
+        crate::frames::begin(
+            selecting && window.is_window_active() && model.deadline.is_some_and(|d| d > self.store.read(cx).now()),
+        );
         let home = live && !selecting && !busy;
         let ready = live && ReadyCheck::visible(self.store.read(cx));
         let body: AnyElement = match () {
             _ if !live => self.connecting(cx),
-            _ if selecting => self.champ.clone().into_any_element(),
+            // 倒计时一直在动。其余部分缓存起来，它动的时候不用跟着重画
+            _ if selecting => div()
+                .relative()
+                .size_full()
+                .child(self.champ.clone().cached(StyleRefinement::default().size_full()))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(HEAD)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(self.clock.clone()),
+                )
+                .into_any_element(),
             _ if busy => self.after.clone().into_any_element(),
             _ => div()
                 .flex()
@@ -306,5 +344,6 @@ impl Render for Root {
             .when(ready, |d| d.child(self.ready.clone()))
             // 不能盖住底部的锁定、开始等主操作
             .child(self.toasts(if selecting || home { 152. } else { 100. }, cx))
+            .child(crate::frames::end())
     }
 }

@@ -167,6 +167,16 @@ impl Mock {
         self.shared.world.lock().unwrap().ux_alive
     }
 
+    /// 每次被要求关闭官方界面时所处的阶段。
+    pub fn kills(&self) -> Vec<&'static str> {
+        self.shared.world.lock().unwrap().kills.clone()
+    }
+
+    pub fn ux_visible(&self) -> bool {
+        let world = self.shared.world.lock().unwrap();
+        world.ux_alive && world.ux_visible
+    }
+
     pub fn port(&self) -> u16 {
         self.shared.token.lock().unwrap().0
     }
@@ -186,7 +196,14 @@ impl Shared {
     }
 
     fn sync_ux(&self) {
-        let alive = self.world.lock().unwrap().ux_alive;
+        let (alive, visible) = {
+            let world = self.world.lock().unwrap();
+            (world.ux_alive, world.ux_alive && world.ux_visible)
+        };
+        let shown = self.dir.join("ux.visible");
+        if visible != shown.exists() {
+            let _ = if visible { std::fs::write(shown, "1") } else { std::fs::remove_file(shown) };
+        }
         let file = self.dir.join("ux.cmdline");
         let (port, pid, token) = self.token.lock().unwrap().clone();
         let line = format!(

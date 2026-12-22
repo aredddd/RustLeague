@@ -252,5 +252,11 @@ async fn connect(creds: &Credentials) -> Option<(Arc<LcuHttp>, LcuSocket)> {
 /// 供看门狗和异常退出时使用：阻塞地请求后台重新打开官方界面。
 pub fn restore_official_ux(creds: &Credentials) -> Result<(), HttpError> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| HttpError::NotSent)?;
-    runtime.block_on(async { LcuHttp::new(creds).send_once(Method::Post, "/riotclient/launch-ux", None).await.map(drop) })
+    runtime.block_on(async {
+        let http = LcuHttp::new(creds);
+        let launched = http.send_once(Method::Post, "/riotclient/launch-ux", None).await.map(drop);
+        // 界面进程还在、只是被收起时，launch-ux 不会把它放出来
+        let shown = http.send_once(Method::Post, "/riotclient/ux-show", None).await.map(drop);
+        launched.or(shown)
+    })
 }

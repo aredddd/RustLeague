@@ -17,6 +17,17 @@ pub enum Stage {
     Starting,
 }
 
+/// 选人的形态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    /// 从自己拥有的全部英雄里选（排位、匹配）
+    Grid,
+    /// 先从发到手的几张英雄卡片里选一张，剩下的进备战席（大乱斗、海克斯大乱斗）
+    Cards,
+    /// 后台直接给英雄，只能和备战席交换
+    Bench,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SwapKind {
     Champion,
@@ -89,6 +100,7 @@ pub struct Seat {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Board {
     pub stage: Stage,
+    pub form: Form,
     pub allies: Vec<Seat>,
     pub enemies: Vec<Seat>,
     pub ally_bans: Vec<i64>,
@@ -158,8 +170,15 @@ impl Board {
         };
 
         let ban_actions = actions().filter(|a| a.kind == "ban" && a.actor_cell_id >= 0).count();
+        let has_picks = actions().any(|a| a.kind == "pick");
+        let form = match () {
+            _ if s.allow_subset_champion_picks => Form::Cards,
+            _ if s.bench_enabled && !has_picks => Form::Bench,
+            _ => Form::Grid,
+        };
         Self {
             stage,
+            form,
             allies: s.my_team.iter().enumerate().map(|m| seat(m, true)).collect(),
             enemies: s.their_team.iter().enumerate().map(|m| seat(m, false)).collect(),
             ally_bans: bans(true, &s.bans.my_team_bans),
