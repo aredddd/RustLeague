@@ -22,7 +22,28 @@ pub fn statics() -> Vec<(&'static str, Value)> {
         (path("summoner-spells.json"), Value::Array(load(include_str!("../data/spells.json")))),
         (path("items.json"), Value::Array(load(include_str!("../data/items.json")))),
         ("/lol-game-queues/v1/queues", queues()),
+        ("/lol-perks/v1/recommended-champion-positions", lanes()),
     ]
+}
+
+/// 各英雄常去的分路。只有几个英雄是手写的，其余按类型凑，仅供预览。
+fn lanes() -> Value {
+    let guess = |c: &Value| -> Vec<&str> {
+        match (c["id"].as_i64().unwrap_or(0), c["roles"][0].as_str().unwrap_or("")) {
+            (64 | 254 | 104 | 234 | 5 | 11 | 141, _) => vec!["JUNGLE"],
+            (86 | 122 | 164 | 266 | 58, _) => vec!["TOP"],
+            (103 | 238 | 61, _) => vec!["MIDDLE"],
+            (157, _) => vec!["MIDDLE", "TOP", "BOTTOM"],
+            (_, "marksman") => vec!["BOTTOM"],
+            (_, "support") => vec!["UTILITY"],
+            (_, "mage") => vec!["MIDDLE", "UTILITY"],
+            (_, "assassin") => vec!["MIDDLE", "JUNGLE"],
+            (_, "tank") => vec!["TOP", "JUNGLE", "UTILITY"],
+            _ => vec!["TOP", "JUNGLE"],
+        }
+    };
+    let list = champions().into_iter().filter(|c| c["id"].as_i64() > Some(0));
+    Value::Object(list.map(|c| (c["id"].to_string(), json!({ "recommendedPositions": guess(&c) }))).collect())
 }
 
 fn queues() -> Value {

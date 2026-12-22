@@ -3,7 +3,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use flow::Phase;
+use flow::{Form, Phase};
 use gpui::{
     Animation, AnimationExt, Context, Entity, IntoElement, PathBuilder, Render, RenderImage, Window, canvas, div, ease_out_quint,
     linear_color_stop, linear_gradient, point, prelude::*, relative,
@@ -42,13 +42,11 @@ impl Stage {
             return list;
         }
         if let Some(board) = &model.board {
-            let me = board.me();
-            let locked = me.filter(|m| m.locked && board.my_action.is_none());
-            match locked {
+            // 只跟着选中的走，鼠标扫过不换画
+            match crate::champ::locked(board) {
                 Some(m) => list.push(art::splash(model, m.skin.max(m.champion * 1000))),
-                None => list.extend(
-                    store.preview.into_iter().chain(model.selected()).filter(|&c| c > 0).map(|c| art::splash(model, c * 1000)),
-                ),
+                None if board.form == Form::Grid => list.extend(model.selected().map(|c| art::splash(model, c * 1000))),
+                None => {}
             }
             list.push(art::map(model.session.as_ref().map_or(11, |_| if model.game_mode() == "CLASSIC" { 11 } else { 12 })));
         } else {
@@ -90,6 +88,17 @@ fn shade(angle: f32, strong: f32, reach: f32) -> impl IntoElement {
         angle,
         linear_color_stop(alpha(ink0(), strong), 0.),
         linear_color_stop(alpha(ink0(), 0.), reach),
+    ))
+}
+
+/// 选人时两侧名单底下的暗部。
+fn flank(right: bool) -> impl IntoElement {
+    let base = div().absolute().top_0().bottom_0().w(relative(0.36));
+    let base = if right { base.right_0() } else { base.left_0() };
+    base.bg(linear_gradient(
+        if right { 270. } else { 90. },
+        linear_color_stop(alpha(ink0(), 0.9), 0.25),
+        linear_color_stop(alpha(ink0(), 0.), 1.),
     ))
 }
 
@@ -138,7 +147,7 @@ impl Render for Stage {
         let selecting = board.is_some();
         // 结算页上面压着整张数据表
         let dim = store.model.eog.is_some();
-        let locked = board.is_some_and(|b| b.my_action.is_none() && b.me().is_some_and(|m| m.locked));
+        let locked = board.is_some_and(|b| crate::champ::locked(b).is_some());
         if locked && !self.locked {
             self.sweeps += 1;
         }
@@ -148,11 +157,8 @@ impl Render for Stage {
             linear_color_stop(ink2(), 0.),
             linear_color_stop(ink0(), 0.7),
         ));
-        // 画面只铺上半时，下面要和暗部同色，否则交界处有一道缝
-        let base = if selecting { base.bg(ink0()) } else { base };
         let Some((_, image)) = &self.shown else { return base.into_any_element() };
-        // 选英雄时下面是格子，画面只铺上面三分之二，脸才不会被挡住；锁定后铺满整窗
-        let frame = || div().absolute().top_0().left_0().right_0().h(relative(if selecting && !locked { 0.64 } else { 1. }));
+        let frame = || div().absolute().inset_0();
         base.children(self.before.clone().map(|i| frame().child(cover(i))))
             .child(frame().child(cover(image.clone())).with_animation(
                 ("stage", self.turn),
@@ -160,8 +166,11 @@ impl Render for Stage {
                 |d, t| d.opacity(t),
             ))
             .map(|d| match () {
-                _ if selecting && !locked => d.child(shade(180., 0.92, 0.3)).child(frame().child(shade(0., 1., 0.55))),
-                _ if selecting => d.child(shade(180., 0.92, 0.26)).child(shade(0., 0.9, 0.5)),
+                // 格子和卡片是主角，画面压得很暗；锁定后只压四边，两侧要看得清名字
+                _ if selecting && !locked => d.child(div().absolute().inset_0().bg(alpha(ink0(), 0.84))),
+                _ if selecting => {
+                    d.child(shade(180., 0.9, 0.24)).child(shade(0., 0.96, 0.5)).child(flank(false)).child(flank(true))
+                }
                 _ if dim => d.child(div().absolute().inset_0().bg(alpha(ink0(), 0.35))).child(shade(180., 0.8, 0.35)),
                 _ if self.quiet => d.child(div().absolute().inset_0().bg(alpha(ink0(), 0.9))),
                 _ => d.child(shade(180., 0.7, 0.2)).child(shade(0., 0.96, 0.62)).child(shade(90., 0.6, 0.5)),

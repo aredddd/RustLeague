@@ -214,16 +214,8 @@ impl Render for RuneEditor {
             }));
 
         // 让出倒计时那一行，改符文时也要看得见还剩几秒
-        div()
-            .absolute()
-            .inset_0()
-            .pt(crate::champ::HEAD)
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(alpha(ink0(), 0.78))
-            .occlude()
-            .child(enter(
+        div().absolute().inset_0().pt(px(100.)).flex().items_center().justify_center().bg(alpha(ink0(), 0.78)).occlude().child(
+            enter(
                 "rune-editor",
                 col()
                     .w(px(980.))
@@ -242,7 +234,8 @@ impl Render for RuneEditor {
                             .child(bold(name, px(17.)).flex_none())
                             .child(div().flex_1().text_size(px(13.)).line_height(px(20.)).text_color(fog()).child(text))
                     }))),
-            ))
+            ),
+        )
     }
 }
 

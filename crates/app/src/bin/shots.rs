@@ -13,7 +13,7 @@ use gpui::{AppContext, HeadlessAppContext, px, size};
 use lcu::{Engine, discover::DirSource, engine::EngineConfig};
 use mock_lcu::{Mock, Script};
 
-const SCENES: [&str; 40] = [
+const SCENES: [&str; 46] = [
     "connect",
     "modes",
     "lobby",
@@ -54,6 +54,12 @@ const SCENES: [&str; 40] = [
     "loading",
     "chat-sent",
     "chat-refused",
+    "typed",
+    "lane",
+    "spells",
+    "pages",
+    "quit",
+    "tip",
 ];
 
 fn main() -> anyhow::Result<()> {
@@ -111,6 +117,9 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
         "runes" => "final",
         "error" => "planning",
         "card" => "cards",
+        "typed" | "lane" => "pick",
+        "spells" | "pages" | "quit" => "final",
+        "tip" => "planning",
         "coexist" => "ban",
         s => s,
     };
@@ -187,10 +196,13 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
         }
         "card" => {
             settle(&mut cx, &store, |s| s.model.cards.len() == 3);
+            std::thread::sleep(Duration::from_millis(600));
+            // 选定后停在“正在提交”的样子
+            mock.fault("/actions/", mock_lcu::FaultKind::LostReply);
             cx.update(|cx| {
                 store.update(cx, |s, cx| {
                     let id = s.model.cards[1];
-                    s.act(Intent::Hover(id), cx)
+                    s.act(Intent::Take(id), cx)
                 })
             })
         }
@@ -207,6 +219,38 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
             settle(&mut cx, &store, |s| s.model.ux.yielded);
         }
         "hover" => cx.update(|cx| store.update(cx, |s, cx| s.act(Intent::Hover(164), cx))),
+        // 什么都没点，直接敲键盘就在搜
+        "typed" => {
+            cx.capture_screenshot(window.into())?;
+            for key in ["b", "u"] {
+                let _ = cx.update_window(window.into(), |_, w, cx| {
+                    let stroke = gpui::Keystroke::parse(key).expect("按键名");
+                    w.dispatch_keystroke(stroke, cx)
+                });
+                cx.run_until_parked();
+            }
+        }
+        // 点一下“上路”
+        "lane" => press(&mut cx, &window, 367., 126.)?,
+        "spells" | "pages" | "quit" => cx.update(|cx| {
+            use app::champ::Which;
+            let which = match scene {
+                "spells" => Which::Spell(1),
+                "pages" => Which::Page,
+                _ => Which::Quit,
+            };
+            let champ = window.read(cx).map(|r| r.champ.clone())?;
+            champ.update(cx, |c, cx| c.open_menu(which, cx));
+            anyhow::Ok(())
+        })?,
+        // 鼠标停在图标上，只冒出名称
+        "tip" => {
+            cx.capture_screenshot(window.into())?;
+            hover(&mut cx, &window, 312., 170.)?;
+            std::thread::sleep(Duration::from_millis(300));
+            cx.advance_clock(Duration::from_millis(300));
+            cx.run_until_parked();
+        }
         "runes" => cx.update(|cx| {
             let champ = window.read(cx).map(|r| r.champ.clone())?;
             let page = store.read(cx).model.current_page().map_or(0, |p| p.id);
@@ -303,6 +347,28 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
     cx.capture_screenshot(window.into())?.save(out.join(format!("{scene}.png")))?;
     cx.update(|cx| store.read(cx).shutdown());
     let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+fn hover(cx: &mut HeadlessAppContext, window: &gpui::WindowHandle<Root>, x: f32, y: f32) -> anyhow::Result<()> {
+    let position = gpui::point(px(x), px(y));
+    let event = gpui::MouseMoveEvent { position, pressed_button: None, modifiers: Default::default() };
+    cx.update_window((*window).into(), |_, w, cx| w.dispatch_event(gpui::PlatformInput::MouseMove(event), cx))?;
+    cx.run_until_parked();
+    Ok(())
+}
+
+fn press(cx: &mut HeadlessAppContext, window: &gpui::WindowHandle<Root>, x: f32, y: f32) -> anyhow::Result<()> {
+    cx.capture_screenshot((*window).into())?;
+    hover(cx, window, x, y)?;
+    let (position, button, modifiers) = (gpui::point(px(x), px(y)), gpui::MouseButton::Left, Default::default());
+    let down = gpui::MouseDownEvent { position, button, modifiers, click_count: 1, first_mouse: false };
+    let up = gpui::MouseUpEvent { position, button, modifiers, click_count: 1 };
+    cx.update_window((*window).into(), |_, w, cx| {
+        w.dispatch_event(gpui::PlatformInput::MouseDown(down), cx);
+        w.dispatch_event(gpui::PlatformInput::MouseUp(up), cx);
+    })?;
+    cx.run_until_parked();
     Ok(())
 }
 

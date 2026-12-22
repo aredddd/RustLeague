@@ -41,9 +41,6 @@ pub struct Store {
     pub model: Model,
     engine: Engine,
     start: Instant,
-    /// 选人时鼠标停在哪个英雄上，只影响背景画面
-    pub preview: Option<i64>,
-    peeking: Option<Task<()>>,
     /// 大厅点了空位，好友栏据此把光标放进搜索框
     pub seeking: bool,
     /// 小图每到一批或整体清空就加一，缓存着的格子靠它知道要重画
@@ -120,8 +117,6 @@ impl Store {
             model: Model::default(),
             engine,
             start: Instant::now(),
-            preview: None,
-            peeking: None,
             seeking: false,
             icons: 0,
             pinned: RefCell::default(),
@@ -192,9 +187,6 @@ impl Store {
                     }
                     if self.model.ux.mode != ux {
                         diag::line(format_args!("界面归属 {ux:?} -> {:?}", self.model.ux.mode));
-                    }
-                    if self.model.board.is_none() {
-                        self.preview = None;
                     }
                     self.run(effects, cx);
                 }
@@ -389,9 +381,15 @@ impl Store {
                 return;
             }
         };
+        let trim = path.contains("/champion-icons/");
         let work = cx.background_spawn(async move {
             crate::frames::offload(|| {
-                let decoded = image::load_from_memory(bytes.as_ref()).ok()?;
+                let mut decoded = image::load_from_memory(bytes.as_ref()).ok()?;
+                // 英雄头像的原图四周自带一圈黑边，裁掉
+                if trim {
+                    let (w, h) = (decoded.width(), decoded.height());
+                    decoded = decoded.crop_imm(w / 16, h / 16, w - w / 8, h - h / 8);
+                }
                 let ready = |picture: image::DynamicImage| {
                     let mut pixels = picture.into_rgba8();
                     // GPUI 要求 BGRA
@@ -493,19 +491,6 @@ impl Store {
     pub fn seek_friend(&mut self, cx: &mut Context<Self>) {
         self.seeking = true;
         cx.notify();
-    }
-
-    /// 鼠标在某个英雄上停住，背景换成它；移开恢复。停够一小会儿才换，扫过一排时不跟着闪。
-    pub fn peek(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
-        self.peeking = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(140)).await;
-            let _ = this.update(cx, |s, cx| {
-                if s.preview != id {
-                    s.preview = id;
-                    cx.notify();
-                }
-            });
-        }));
     }
 
     /// 离开网格页时调用。

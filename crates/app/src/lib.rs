@@ -10,6 +10,7 @@ pub mod elevate;
 pub mod frames;
 pub mod grid;
 pub mod history;
+pub mod icons;
 pub mod input;
 pub mod lobby;
 pub mod loot;

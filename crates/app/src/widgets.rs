@@ -46,6 +46,8 @@ pub enum Tone {
     Gold,
     /// 危险操作：红色实底
     Danger,
+    /// 有人在等你回应：橙色实底
+    Warn,
     /// 次要：描边
     Outline,
     /// 最弱：只有文字
@@ -74,6 +76,7 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, tone: To
             .font_weight(FontWeight::SEMIBOLD)
             .hover(|s| s.bg(gold_hi()))
             .active(|s| s.opacity(0.8)),
+        (Tone::Warn, true) => base.bg(warn()).text_color(gold_ink()).active(|s| s.opacity(0.8)),
         (Tone::Danger, true) => base.bg(foe()).text_color(snow_hi()).hover(|s| s.bg(foe_hi())).active(|s| s.opacity(0.8)),
         (Tone::Outline, true) => base
             .border_1()
@@ -241,8 +244,12 @@ pub fn fade_up(color: Rgba, from: f32, to: f32) -> Div {
 }
 
 pub fn spell(store: &Store, id: i64, size: Pixels) -> Div {
+    spell_face(store, id, size, RADIUS_S)
+}
+
+pub fn spell_face(store: &Store, id: i64, size: Pixels, radius: Pixels) -> Div {
     let found = store.model.spells.get(&id);
-    pic(store.look(found.map_or("", |s| &s.icon_path)), found.map_or("技", |s| &s.name), size, RADIUS_S)
+    pic(store.look(found.map_or("", |s| &s.icon_path)), found.map_or("技", |s| &s.name), size, radius)
 }
 
 pub fn item(store: &Store, id: i64, size: Pixels) -> Div {
@@ -264,14 +271,38 @@ pub fn perk(store: &Store, id: i64, size: Pixels) -> Div {
 }
 
 pub fn champion(store: &Store, id: i64, size: Pixels) -> Div {
+    face(store, id, size, RADIUS_S)
+}
+
+/// 圆角可调的英雄头像，圆角取边长一半就是圆形。
+pub fn face(store: &Store, id: i64, size: Pixels, radius: Pixels) -> Div {
     if id <= 0 {
-        return tile(None, size, RADIUS_S);
+        return tile(None, size, radius);
     }
-    let path = store.model.champions.get(&id).map_or("", |c| &c.square_portrait_path);
-    let look = store.look(path);
+    let look = store.look(store.model.champions.get(&id).map_or("", |c| &c.square_portrait_path));
     let ready = matches!(look, Look::Ready(_));
-    // 头像不透明，图到了就不用再垫底色：一屏近百个，少画一层是一层
-    pic(look, store.model.champion_name(id), size, RADIUS_S).when(ready, |d| d.bg(gpui::transparent_black()))
+    // 头像不透明，图到了就不用再垫底色：一屏几十个，少画一层是一层
+    pic(look, store.model.champion_name(id), size, radius).when(ready, |d| d.bg(gpui::transparent_black()))
+}
+
+/// 被禁用的英雄头上一道斜杠。
+pub fn strike(side: Pixels) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let gap = side * 0.06;
+            let mut p = PathBuilder::stroke((side * 0.055).max(px(2.)));
+            p.move_to(point(b.left() + gap, b.bottom() - gap));
+            p.line_to(point(b.right() - gap, b.top() + gap));
+            if let Ok(p) = p.build() {
+                window.paint_path(p, foe());
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size(side)
 }
 
 /// 段位色，也用作没有徽章时的占位。

@@ -4,7 +4,15 @@ use flow::{Intent, OpKey};
 use gpui::{AnyElement, Context, Entity, Focusable, IntoElement, Render, Window, div, prelude::*, px};
 use lcu::types::Friend;
 
-use crate::{chat::ChatBox, input::TextInput, store::Store, text, theme::*, widgets::*};
+use crate::{
+    chat::ChatBox,
+    icons::{Icon, icon_button},
+    input::TextInput,
+    store::Store,
+    text,
+    theme::*,
+    widgets::*,
+};
 
 pub const WIDTH: f32 = 284.;
 
@@ -158,19 +166,23 @@ impl Social {
                             row()
                                 .gap(px(8.))
                                 .child(
-                                    button(
+                                    icon_button(
                                         gpui::SharedString::from(format!("yes-{}", i.invitation_id)),
+                                        Icon::Yes,
                                         "加入",
                                         Tone::Gold,
+                                        px(44.),
                                         answer(true).filter(|_| i.can_accept_invitation),
                                     )
                                     .flex_1(),
                                 )
                                 .child(
-                                    button(
+                                    icon_button(
                                         gpui::SharedString::from(format!("no-{}", i.invitation_id)),
+                                        Icon::No,
                                         "拒绝",
                                         Tone::Outline,
+                                        px(44.),
                                         answer(false),
                                     )
                                     .flex_1(),

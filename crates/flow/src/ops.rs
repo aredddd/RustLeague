@@ -41,7 +41,6 @@ pub enum OpKey {
     MinimizeUx,
     SkipHonor,
     Bench(i64),
-    Reroll,
 }
 
 impl OpKey {
@@ -76,7 +75,6 @@ impl OpKey {
             OpKey::LaunchUx => "打开官方界面",
             OpKey::ShowUx => "打开官方界面",
             OpKey::MinimizeUx => "收起官方界面",
-            OpKey::Reroll => "重随",
             OpKey::SkipHonor => "跳过点赞",
             OpKey::Bench(_) => "换取英雄",
         }

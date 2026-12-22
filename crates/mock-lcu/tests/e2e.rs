@@ -3,7 +3,7 @@
 mod common;
 
 use common::{Rig, fast};
-use flow::{Effect, Form, Hall, Intent, OpState, Phase, Stage, UxMode};
+use flow::{Effect, Form, Hall, Intent, OpKey, OpState, Phase, Stage, UxMode};
 use mock_lcu::{FaultKind, Script};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -98,6 +98,7 @@ async fn lock_with_lost_reply_is_sent_once() {
     rig.until("轮到我", |m| m.board.as_ref().is_some_and(|b| b.stage == Stage::MyPick) && !m.pickable.is_empty()).await;
     rig.act(Intent::Hover(58));
     rig.until("悬停完成", |m| m.board.as_ref().and_then(|b| b.me()).is_some_and(|s| s.champion == 58)).await;
+    assert_eq!(rig.model.lanes.get(&58).map(|l| l.is_empty()), Some(false), "分路来自后台");
     let before = rig.sent("/actions/");
     rig.mock.fault("/actions/", FaultKind::LostReply);
     rig.act(Intent::Lock);
@@ -217,31 +218,65 @@ async fn hextech_aram_cards_bench_and_start() {
     assert_eq!(rig.model.trouble(now + 60_000), None);
 
     let stranger = rig.model.pickable.iter().copied().find(|c| !cards.contains(c)).unwrap();
-    rig.act(Intent::Hover(stranger));
+    rig.act(Intent::Take(cards[1]));
+    assert_eq!(rig.sent("/actions/"), 0, "卡片刚发出来，手里多出的一下不算");
+    rig.idle(600).await;
+    rig.act(Intent::Take(stranger));
     assert!(rig.model.lock_target().is_none(), "不在手里的英雄不能选");
-    rig.act(Intent::Hover(cards[1]));
-    assert_eq!(rig.sent("/actions/"), 0, "点卡片只是高亮，不提交");
-    rig.act(Intent::Lock);
-    rig.act(Intent::Lock);
+    rig.act(Intent::Take(cards[1]));
+    rig.act(Intent::Take(cards[0]));
+    rig.act(Intent::Take(cards[1]));
     rig.until("选定", |m| mine(m) > 0).await;
     assert_eq!((mine(&rig.model), rig.sent("/actions/")), (cards[1], 1));
 
     let owned = |m: &flow::Model, c: i64| m.pickable.contains(&c);
     rig.until("其余卡片进备战席", |m| m.session.as_ref().is_some_and(|s| s.bench_champions.len() >= 2)).await;
+    let now = rig.now();
     for c in [cards[0], cards[2]] {
-        assert_eq!(rig.model.bench_open(c), owned(&rig.model, c));
+        assert!(!rig.model.bench_open(c, now), "刚放上备战席，要冷却");
+        assert_eq!(rig.model.bench_open(c, now + 3_000), owned(&rig.model, c));
     }
     rig.until("最后调整", |m| m.board.as_ref().is_some_and(|b| b.stage == Stage::Finalizing)).await;
+    let now = rig.now();
     let bench: Vec<i64> = rig.model.session.as_ref().unwrap().bench_champions.iter().map(|b| b.champion_id).collect();
-    let other = bench.into_iter().find(|&c| !cards.contains(&c) && rig.model.bench_open(c)).expect("队友留下的也能换");
+    let other =
+        bench.into_iter().find(|&c| !cards.contains(&c) && rig.model.bench_open(c, now + 3_000)).expect("队友留下的也能换");
+    rig.act(Intent::Bench(other));
+    assert_eq!(rig.sent("bench/swap"), 0, "刚解锁，还在冷却");
+    rig.idle(3_050).await;
     rig.act(Intent::Bench(other));
     rig.act(Intent::Bench(other));
     rig.until("换到备战席英雄", |m| mine(m) == other).await;
     assert_eq!(rig.sent("bench/swap"), 1);
-    rig.act(Intent::Reroll);
-    assert_eq!(rig.sent("reroll"), 0, "没有次数就不发");
+    let (now, back) = (rig.now(), cards[1]);
+    assert!(!rig.model.bench_open(back, now), "换完要冷却");
+    assert!(rig.model.next_wake(now).is_some(), "冷却结束要自己醒来重画");
     rig.until("进入游戏", |m| m.phase == Phase::InGame).await;
     assert!(rig.model.cards.is_empty(), "不能带到下一局");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_card_can_be_clicked_again() {
+    let mut rig = Rig::new("card-refused", fast(2.0)).await;
+    rig.reach_lobby().await;
+    rig.mock.jump("cards", true);
+    rig.until("发卡片", |m| m.cards.len() >= 2 && m.board.as_ref().is_some_and(|b| b.my_action.is_some())).await;
+    let action = rig.model.board.as_ref().and_then(|b| b.my_action.as_ref()).unwrap().id;
+    rig.idle(600).await;
+    let cards = rig.model.cards.clone();
+    rig.mock.fault("/actions/", FaultKind::Reject);
+    rig.act(Intent::Take(cards[0]));
+    rig.until("被拒绝", move |m| matches!(m.ops.state(OpKey::CompleteAction(action)), Some(OpState::Failed(_)))).await;
+    assert_eq!((rig.sent("/actions/"), mine(&rig.model)), (1, 0), "失败不自动重发");
+    assert!(rig.model.selected().is_none_or(|c| c == 0), "失败后不留高亮");
+
+    rig.idle(600).await;
+    rig.mock.fault("/actions/", FaultKind::LostReply);
+    rig.act(Intent::Take(cards[1]));
+    rig.act(Intent::Take(cards[1]));
+    rig.until("再点一张成功", |m| mine(m) > 0).await;
+    rig.idle(3_000).await;
+    assert_eq!((rig.sent("/actions/"), mine(&rig.model)), (2, cards[1]), "没收到回复也只发一次");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

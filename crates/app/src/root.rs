@@ -10,9 +10,10 @@ use gpui::{
 
 use crate::{
     after::After,
-    champ::{ChampSelect, Countdown, HEAD},
+    champ::{ChampSelect, Countdown, Fit},
     deal::DealView,
     history::History,
+    icons::{Icon, icon_button},
     lobby::LobbyView,
     loot::LootView,
     missions::MissionsView,
@@ -61,6 +62,9 @@ pub struct Root {
     pub shop: Entity<ShopView>,
     deal: Entity<DealView>,
     tab: Tab,
+    /// 格子上一帧在不在，刚出现时把光标放进搜索框
+    picking: bool,
+    lost: Option<gpui::Subscription>,
 }
 
 impl Root {
@@ -92,6 +96,8 @@ impl Root {
             shop: cx.new(|cx| ShopView::new(store.clone(), cx)),
             deal: cx.new(|cx| DealView::new(store.clone(), cx)),
             tab: Tab::Lobby,
+            picking: false,
+            lost: None,
             store,
         }
     }
@@ -140,14 +146,14 @@ impl Root {
         };
         let official = matches!(model.ux.mode, UxMode::Official | UxMode::GaveUp);
         let opening = model.ops.busy(OpKey::LaunchUx) || model.ops.busy(OpKey::ShowUx);
-        let hand_back = button(
+        let hand_back = icon_button(
             "official",
-            if opening { "正在打开…" } else { "切回官方界面" },
+            Icon::Official,
+            "切回官方界面",
             Tone::Outline,
+            px(40.),
             (model.connected && !opening).then(|| self.act(Intent::HandBack)),
-        )
-        .h(px(30.))
-        .occlude();
+        );
         row()
             .h(TOP_BAR)
             .flex_none()
@@ -183,10 +189,15 @@ impl Root {
             }))
             .when(official && model.connected, |d| {
                 d.child(
-                    button("take-over", "关掉官方界面", Tone::Gold, Some(self.act(Intent::TakeOver)))
-                        .h(px(30.))
-                        .mr(px(8.))
-                        .occlude(),
+                    icon_button(
+                        "take-over",
+                        Icon::CloseOfficial,
+                        "关掉官方界面",
+                        Tone::Gold,
+                        px(40.),
+                        Some(self.act(Intent::TakeOver)),
+                    )
+                    .mr(px(8.)),
                 )
             })
             .child(hand_back)
@@ -250,9 +261,15 @@ impl Root {
             .into_any_element()
     }
 
-    fn toasts(&self, above: f32, cx: &Context<Self>) -> impl IntoElement {
+    fn toasts(&self, selecting: Option<Fit>, above: f32, cx: &Context<Self>) -> impl IntoElement {
         let model = &self.store.read(cx).model;
-        col().absolute().bottom(px(above)).left_0().right_0().items_center().gap(px(8.)).children(model.toasts.iter().map(|t| {
+        let place = col().absolute().gap(px(8.));
+        // 选人时正中全是要点的东西，提示放到右下的空处
+        let place = match selecting {
+            Some(fit) => place.right(fit.p(20.)).bottom(fit.p(92.)).w(fit.p(fit.side() - 40.)).items_end(),
+            None => place.bottom(px(above)).left_0().right_0().items_center(),
+        };
+        place.children(model.toasts.iter().map(|t| {
             let bad = t.kind == ToastKind::Error;
             let dismiss = self.act(Intent::DismissToast(t.id));
             enter(
@@ -278,6 +295,56 @@ impl Root {
                 ),
             )
         }))
+    }
+}
+
+impl Root {
+    /// 选人铺满整窗，没有顶栏，只留拖动区和窗口按钮。倒计时一直在动，其余部分缓存起来，它动的时候不用跟着重画。
+    fn selecting(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let champ = self.champ.read(cx);
+        let cards = champ.dealing(cx).then(|| champ.cards.clone());
+        let (place, runes, menu, grid) =
+            (champ.grid_place(window, cx), champ.runes.clone(), champ.menu.clone(), champ.grid.clone());
+        if place.is_some() && !self.picking {
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| this.update(cx, |this, cx| this.seek(window, cx)));
+        }
+        self.picking = place.is_some();
+        self.clock.update(cx, |c, _| c.covered = runes.is_some());
+        let ready = ReadyCheck::visible(self.store.read(cx));
+        div()
+            .size_full()
+            .relative()
+            .bg(ink0())
+            .text_color(snow())
+            .font_family(BODY)
+            .text_size(size::BODY)
+            .child(div().absolute().inset_0().child(self.stage.clone()))
+            .child(div().absolute().top_0().left_0().right_0().h(px(36.)).window_control_area(WindowControlArea::Drag))
+            .child(div().absolute().inset_0().child(still(self.champ.clone())))
+            .children(place.map(|at| {
+                div().absolute().left(at.origin.x).top(at.origin.y).w(at.size.width).h(at.size.height).child(still(grid))
+            }))
+            .children(cards.map(|c| div().absolute().inset_0().child(still(c))))
+            .children(menu)
+            .children(runes)
+            .child(div().absolute().inset_0().child(self.clock.clone()))
+            .when(cfg!(target_os = "windows"), |d| {
+                d.child(row().absolute().top_0().right_0().h(px(32.)).children(window_buttons(window)))
+            })
+            .when(ready, |d| d.child(self.ready.clone()))
+            .child(self.toasts(Some(Fit::new(window)), 0., cx))
+            .child(crate::frames::end())
+            .into_any_element()
+    }
+
+    /// 选英雄时没有别的输入框在用，就让搜索框接着键盘：直接打字就能搜，输入法的第一个字母也不会丢。
+    fn seek(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let champ = self.champ.read(cx);
+        if champ.grid_place(window, cx).is_some() && champ.runes.is_none() && window.focused(cx).is_none() {
+            let search = champ.grid.read(cx).search_focus(cx);
+            window.focus(&search, cx);
+        }
     }
 }
 
@@ -323,6 +390,9 @@ fn window_buttons(window: &Window) -> Vec<AnyElement> {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.lost.is_none() {
+            self.lost = Some(cx.on_focus_lost(window, |this, window, cx| this.seek(window, cx)));
+        }
         let model = &self.store.read(cx).model;
         let live = model.connected && model.me.is_some();
         let busy = matches!(
@@ -344,33 +414,7 @@ impl Render for Root {
         let body: AnyElement = match () {
             _ if !live => self.connecting(cx),
             // 倒计时一直在动。其余部分缓存起来，它动的时候不用跟着重画
-            _ if selecting => div()
-                .relative()
-                .size_full()
-                .child(still(self.champ.clone()))
-                .children(self.champ.read(cx).grid_place(window, cx).map(|at| {
-                    div()
-                        .absolute()
-                        .left(at.origin.x)
-                        .top(at.origin.y)
-                        .w(at.size.width)
-                        .h(at.size.height)
-                        .child(still(self.champ.read(cx).grid.clone()))
-                }))
-                .children(self.champ.read(cx).runes.clone())
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(HEAD)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(self.clock.clone()),
-                )
-                .into_any_element(),
+            _ if selecting => return self.selecting(window, cx),
             _ if busy => still(self.after.clone()).into_any_element(),
             _ => div()
                 .flex()
@@ -405,8 +449,9 @@ impl Render for Root {
             .child(div().flex_1().min_h_0().child(body))
             .when(live && self.store.read(cx).model.deal.is_some(), |d| d.child(self.deal.clone()))
             .when(ready, |d| d.child(self.ready.clone()))
-            // 不能盖住底部的锁定、开始等主操作
-            .child(self.toasts(if selecting || home { 152. } else { 100. }, cx))
+            // 不能盖住底部的开始等主操作
+            .child(self.toasts(None, if home { 152. } else { 100. }, cx))
             .child(crate::frames::end())
+            .into_any_element()
     }
 }

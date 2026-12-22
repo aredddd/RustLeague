@@ -43,6 +43,8 @@ pub mod uri {
     pub const LP_CHANGE: &str = "/lol-ranked/v1/current-lp-change-notification";
     pub const PAGES: &str = "/lol-perks/v1/pages";
     pub const PERK_INVENTORY: &str = "/lol-perks/v1/inventory";
+    /// 每个英雄常去的分路，选人时按分路筛选用
+    pub const LANES: &str = "/lol-perks/v1/recommended-champion-positions";
     pub const QUEUES: &str = "/lol-game-queues/v1/queues";
     pub const EOG: &str = "/lol-end-of-game/v1/eog-stats-block";
     pub const HONOR_STEP: &str = "/lol-pre-end-of-game/v1/currentSequenceEvent";
@@ -175,6 +177,8 @@ pub enum Intent {
     Accept,
     Decline,
     Hover(i64),
+    /// 从发到手的卡片里直接选定一张
+    Take(i64),
     Lock,
     Swap {
         kind: SwapKind,
@@ -182,7 +186,6 @@ pub enum Intent {
         verb: &'static str,
     },
     Bench(i64),
-    Reroll,
     Spell {
         slot: usize,
         id: i64,
@@ -277,6 +280,12 @@ pub struct Model {
     /// 这一局发到手的英雄卡片
     pub cards: Vec<i64>,
     cards_retry: Option<Millis>,
+    /// 在这之前不理会卡片、备战席和皮肤上的点击：画面刚换过，手里多出来的那一下不是冲着它们来的
+    calm_until: Millis,
+    /// 备战席上的英雄各自什么时候起能换
+    bench_ready: HashMap<i64, Millis>,
+    /// 自己刚换过，整排要等到这时
+    bench_rest: Millis,
     /// 进入选人的时刻
     select_at: Millis,
     /// 用户点了但后台还没确认的英雄：(动作编号, 英雄)
@@ -307,6 +316,8 @@ pub struct Model {
     pub perks: HashMap<i64, Perk>,
     pub styles: Vec<PerkStyle>,
     pub items: HashMap<i64, Item>,
+    /// 英雄常去的分路，后台没有这份数据时为空
+    pub lanes: HashMap<i64, Vec<String>>,
 
     pub goods: Goods,
     pub deal: Option<Deal>,
@@ -335,6 +346,10 @@ const ERROR_MS: Millis = 9_000;
 /// 进选人后这么久还缺关键数据，就告诉用户并给出退路。
 const PATIENCE: Millis = 4_000;
 const RECHECK_MS: Millis = 1_000;
+/// 换过画面后多久才接受点击
+const CALM: Millis = 500;
+/// 官方界面里备战席换过之后的冷却，会话里没有这个字段，由界面自己计时
+const BENCH_REST: Millis = 3_000;
 const STATIC: [&str; 7] = [uri::CHAMPIONS, uri::SPELLS, uri::PERKS, uri::STYLES, uri::ITEMS, uri::QUEUES, lcu::slim::SKINS];
 
 impl Model {
@@ -374,6 +389,7 @@ impl Model {
                     uri::PAGES,
                     uri::PERK_INVENTORY,
                     uri::EOG,
+                    uri::LANES,
                 ] {
                     self.fetch(u, &mut fx);
                 }
@@ -443,6 +459,7 @@ impl Model {
             self.static_retry,
             self.cards_retry,
             patience,
+            self.bench_wake(now),
             self.deal_wake(now),
             self.warm_wake(),
             self.room_wake(now),
@@ -546,8 +563,12 @@ impl Model {
                 // 选定之后后台会清掉这份清单，但选人阶段换备战席还要用它判断，所以空的不覆盖
                 let list = ids(data);
                 if !list.is_empty() && (self.session.is_some() || self.phase == Phase::ChampSelect) {
+                    if self.cards.is_empty() {
+                        self.calm_until = now + CALM;
+                    }
                     self.cards = list;
                     self.cards_retry = None;
+                    self.rest_bench(now);
                 }
             }
             uri::SKINS => self.skins = parse_list(data.unwrap_or_default()),
@@ -589,6 +610,7 @@ impl Model {
             uri::SPELLS => self.spells = by_id(data, |s: &SummonerSpell| s.id),
             uri::PERKS => self.perks = by_id(data, |p: &Perk| p.id),
             uri::ITEMS => self.items = by_id(data, |i: &Item| i.id),
+            uri::LANES => self.lanes = lanes(data),
             uri::STYLES => self.styles = self.take::<PerkStyles>(data, now).unwrap_or_default().styles,
             _ => self.child_resource(u, data, now, fx),
         }
@@ -709,6 +731,9 @@ impl Model {
                 for u in [uri::SESSION, uri::CARDS, uri::PICKABLE, uri::BANNABLE, uri::SKINS, uri::CONVERSATIONS] {
                     self.fetch(u, fx);
                 }
+                if self.lanes.is_empty() {
+                    self.fetch(uri::LANES, fx);
+                }
             }
             Phase::PreEndOfGame => self.fetch(uri::HONOR_STEP, fx),
             Phase::EndOfGame => {
@@ -781,6 +806,7 @@ impl Model {
                 if done || fetched {
                     self.ops.settle(key, done);
                     if !done {
+                        self.drop_card();
                         self.error("刚才的锁定没有生效，请再点一次".into(), now);
                     }
                 }
@@ -799,6 +825,7 @@ impl Model {
         self.late |= matches!(next.timer.phase.as_str(), "FINALIZATION" | "GAME_STARTING");
         self.session = Some(next);
         self.board = Some(board);
+        self.rest_bench(now);
         if my_champion(&self.board).is_some_and(|c| Some(c) != before) {
             self.fetch(uri::SKINS, fx);
         }
@@ -820,9 +847,12 @@ impl Model {
         self.skins.clear();
         self.cards.clear();
         self.cards_retry = None;
+        self.calm_until = 0;
+        self.bench_ready.clear();
+        self.bench_rest = 0;
         // 上一局还在路上的读取结果不能带进下一局
         self.bump(uri::CARDS);
-        self.ops.forget(|k| matches!(k, OpKey::CompleteAction(_) | OpKey::Swap(_) | OpKey::Bench(_) | OpKey::Reroll));
+        self.ops.forget(|k| matches!(k, OpKey::CompleteAction(_) | OpKey::Swap(_) | OpKey::Bench(_)));
     }
 
     /// 断线：实时状态全部作废，静态数据和已读过的战绩保留。
@@ -944,6 +974,18 @@ impl Model {
                 }
             }
             Intent::Hover(champion) => self.hover_champion(champion, now, f),
+            Intent::Take(champion) => {
+                let action = self.board.as_ref().and_then(|b| b.my_action.as_ref()).map(|a| a.id);
+                let free = |id| {
+                    !self.ops.busy(OpKey::CompleteAction(id))
+                        && !matches!(self.ops.state(OpKey::CompleteAction(id)), Some(OpState::Done))
+                };
+                if let Some(id) = action.filter(|&id| now >= self.calm_until && free(id) && self.can_pick(champion)) {
+                    self.hover = Some((id, champion));
+                    self.calm_until = now + CALM;
+                    return self.act(Intent::Lock, now);
+                }
+            }
             Intent::Lock => {
                 if let Some((action, champion)) = self.lock_target() {
                     self.hover_next = None;
@@ -962,13 +1004,8 @@ impl Model {
                 self.post(OpKey::Swap(id), &format!("{CS}/{}/{id}/{verb}", kind.path()), None, now, f)
             }
             Intent::Bench(champion) => {
-                if self.bench_open(champion) && !self.bench_busy() {
+                if self.bench_open(champion, now) && now >= self.calm_until {
                     self.post(OpKey::Bench(champion), &format!("{CS}/bench/swap/{champion}"), None, now, f);
-                }
-            }
-            Intent::Reroll => {
-                if self.rerolls() > 0 {
-                    self.post(OpKey::Reroll, &format!("{CS}/my-selection/reroll"), None, now, f);
                 }
             }
             Intent::Spell { slot, id } => {
@@ -983,6 +1020,7 @@ impl Model {
                     self.request(OpKey::Spells, Method::Patch, &format!("{CS}/my-selection"), Some(body), now, f);
                 }
             }
+            Intent::Skin(_) if now < self.calm_until => {}
             Intent::Skin(id) => self.request(
                 OpKey::Skin,
                 Method::Patch,
@@ -1120,15 +1158,22 @@ impl Model {
         pool.contains(&champion) && !board.taken(champion)
     }
 
-    /// 备战席上的这个英雄现在能不能换。选卡片阶段只能换回自己那几张，之后全都可以。
-    pub fn bench_open(&self, champion: i64) -> bool {
+    /// 备战席上的这个英雄现在能不能换。选卡片阶段只能换回自己那几张，之后全都可以；刚换过的要等冷却。
+    pub fn bench_open(&self, champion: i64, now: Millis) -> bool {
+        self.bench_allowed(champion)
+            && now >= self.bench_rest
+            && self.bench_ready.get(&champion).is_none_or(|&t| now >= t)
+            && !self.bench_busy()
+    }
+
+    fn bench_allowed(&self, champion: i64) -> bool {
         let (Some(s), Some(board)) = (&self.session, &self.board) else { return false };
         s.bench_enabled
             && s.bench_champions.iter().any(|b| b.champion_id == champion)
             && board.my_action.is_none()
             && board.me().is_some_and(|m| m.champion > 0)
             && board.stage != Stage::Starting
-            && (board.stage == Stage::Finalizing || board.form == Form::Bench || self.cards.contains(&champion))
+            && self.bench_unsealed(champion)
             && (self.pickable.is_empty() || self.pickable.contains(&champion))
     }
 
@@ -1136,8 +1181,30 @@ impl Model {
         self.session.iter().flat_map(|s| &s.bench_champions).any(|b| self.ops.busy(OpKey::Bench(b.champion_id)))
     }
 
-    pub fn rerolls(&self) -> i64 {
-        self.session.as_ref().filter(|s| s.allow_rerolling).map_or(0, |s| s.rerolls_remaining)
+    fn bench_unsealed(&self, champion: i64) -> bool {
+        let Some(board) = &self.board else { return false };
+        board.stage == Stage::Finalizing || board.form == Form::Bench || self.cards.contains(&champion)
+    }
+
+    /// 和官方界面同一条规则：一个英雄刚放上备战席，或刚从“还不能换”变成“能换”，都要再等 3 秒。
+    fn rest_bench(&mut self, now: Millis) {
+        let bench: Vec<i64> = self.session.iter().flat_map(|s| &s.bench_champions).map(|b| b.champion_id).collect();
+        let open: Vec<i64> = bench.into_iter().filter(|&c| self.bench_unsealed(c)).collect();
+        self.bench_ready.retain(|c, _| open.contains(c));
+        for c in open {
+            self.bench_ready.entry(c).or_insert(now + BENCH_REST);
+        }
+    }
+
+    fn bench_wake(&self, now: Millis) -> Option<Millis> {
+        self.bench_ready.values().copied().chain([self.bench_rest]).filter(|&t| t > now).min()
+    }
+
+    /// 卡片没选成：取消高亮，几张都恢复可点。
+    fn drop_card(&mut self) {
+        if self.board.as_ref().is_some_and(|b| b.form == Form::Cards) {
+            self.hover = None;
+        }
     }
 
     /// 当前对局模式，例如 CLASSIC、ARAM、KIWI。
@@ -1184,11 +1251,11 @@ impl Model {
         if self.ops.busy(OpKey::CompleteAction(target.id)) || !self.can_pick(champion) {
             return;
         }
-        self.hover = Some((target.id, champion));
         if self.board.as_ref().is_some_and(|b| b.form == Form::Cards) {
-            // 卡片只在本地高亮，等用户点“就选这个”才提交
+            // 卡片点一下就是选定，走 `Take`
             return;
         }
+        self.hover = Some((target.id, champion));
         if self.hover_op.is_some() {
             self.hover_next = Some((target.id, champion));
         } else {
@@ -1263,6 +1330,10 @@ impl Model {
             return self.deal_sent(op, result, now, fx);
         }
         let Some((key, state)) = self.ops.finish(op, result.as_ref().map(drop), now) else { return };
+        // 官方界面不论成败都从收到答复那一刻起算
+        if matches!(key, OpKey::Bench(_)) {
+            self.bench_rest = now + BENCH_REST;
+        }
         match state {
             OpState::Checking { .. } => {
                 self.error(format!("{}：没有收到结果，正在核对…", key.label()), now);
@@ -1272,6 +1343,9 @@ impl Model {
             OpState::Failed(_) if key == OpKey::MinimizeUx => {}
             OpState::Failed(why) => {
                 self.error(format!("{}失败：{why}", key.label()), now);
+                if matches!(key, OpKey::CompleteAction(_)) {
+                    self.drop_card();
+                }
                 if key == OpKey::StartSearch {
                     self.fetch(uri::SEARCH, fx);
                 }
@@ -1359,6 +1433,16 @@ fn ids(data: Option<Value>) -> Vec<i64> {
     parse_list(data.unwrap_or_default())
 }
 
+/// 形如 `{ "266": { "recommendedPositions": ["TOP"] } }`。只是锦上添花，格式不对就当没有。
+fn lanes(data: Option<Value>) -> HashMap<i64, Vec<String>> {
+    let list = |v: &Value| -> Vec<String> {
+        let names = v["recommendedPositions"].as_array().into_iter().flatten();
+        names.filter_map(Value::as_str).map(str::to_ascii_uppercase).collect()
+    };
+    let map = data.as_ref().and_then(Value::as_object).into_iter().flatten();
+    map.filter_map(|(id, v)| Some((id.parse().ok()?, list(v)))).filter(|(_, l): &(i64, Vec<String>)| !l.is_empty()).collect()
+}
+
 fn by_id<T: DeserializeOwned>(data: Option<Value>, key: impl Fn(&T) -> i64) -> HashMap<i64, T> {
     parse_list(data.unwrap_or_default()).into_iter().map(|v| (key(&v), v)).collect()
 }
@@ -1385,4 +1469,18 @@ fn unescape(s: &str) -> String {
         i += if hex.is_some() { 3 } else { 1 };
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn lanes_are_empty_unless_the_backend_really_has_them() {
+        for odd in [None, Some(json!([])), Some(json!("x")), Some(json!({ "1": {}, "2": { "recommendedPositions": [] } }))] {
+            assert!(super::lanes(odd).is_empty());
+        }
+        let good = super::lanes(Some(json!({ "266": { "recommendedPositions": ["top"] } })));
+        assert_eq!(good[&266], ["TOP"]);
+    }
 }

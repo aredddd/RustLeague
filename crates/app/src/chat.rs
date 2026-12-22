@@ -102,13 +102,14 @@ impl Render for ChatBox {
                 }
             }
         };
+        let room = self.target.is_none();
         let lines: Vec<_> = shown
             .iter()
             .map(|m| {
                 let mine = model.is_mine(m);
                 div()
-                    .text_size(px(13.))
-                    .line_height(px(20.))
+                    .text_size(px(if room { 14. } else { 13. }))
+                    .line_height(px(if room { 22. } else { 20. }))
                     .flex()
                     .items_start()
                     .gap(px(6.))
@@ -131,24 +132,21 @@ impl Render for ChatBox {
             .size_full()
             .gap(px(8.))
             .child(
-                col()
-                    .id("messages")
-                    .flex_1()
-                    .min_h_0()
-                    .gap(px(3.))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .when(conversation.is_none(), |d| d.child(note("正在进入聊天室…")))
-                    .children(lines),
+                // 话少时贴着输入框，多了再滚动
+                col().flex_1().min_h_0().when(room, |d| d.justify_end()).child(
+                    col().id("messages").max_h_full().gap(px(3.)).overflow_y_scroll().track_scroll(&self.scroll).children(lines),
+                ),
             )
             .child(
                 row()
-                    .h(px(32.))
+                    .h(px(if room { 42. } else { 32. }))
                     .flex_none()
-                    .px(px(10.))
-                    .rounded(RADIUS_S)
+                    .px(px(if room { 14. } else { 10. }))
+                    .rounded(px(if room { 8. } else { 3. }))
                     .bg(ink2())
-                    .text_size(px(13.))
+                    // 选人时压在原画上，要更沉一点
+                    .when(room, |d| d.bg(alpha(ink0(), 0.8)).border_1().border_color(ink3()))
+                    .text_size(px(if room { 14. } else { 13. }))
                     .child(self.input.clone()),
             )
     }

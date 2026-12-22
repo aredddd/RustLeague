@@ -98,7 +98,7 @@ pub fn brief(model: &Model) -> Option<String> {
         .collect();
     let config = model.lobby.as_ref().map(|l| &l.game_config);
     Some(format!(
-        "选人：队列 {} 房间队列 {} 模式 {} 自定义 {} 阶段 {}/{:?} 形态 {form} 我的动作 [{}] 已有英雄 {} 卡片 {} 备战席 {}({}) 重随 {}({}) 可选英雄 {} 队友 {} 对手 {}",
+        "选人：队列 {} 房间队列 {} 模式 {} 自定义 {} 阶段 {}/{:?} 形态 {form} 我的动作 [{}] 已有英雄 {} 卡片 {} 备战席 {}({}) 重随 {}({}) 可选英雄 {} 分路数据 {} 队友 {} 对手 {}",
         s.queue_id,
         config.map_or(0, |c| c.queue_id),
         word(model.game_mode()),
@@ -113,6 +113,7 @@ pub fn brief(model: &Model) -> Option<String> {
         s.rerolls_remaining,
         s.allow_rerolling,
         model.pickable.len(),
+        model.lanes.len(),
         s.my_team.len(),
         s.their_team.len(),
     ))

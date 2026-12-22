@@ -113,7 +113,7 @@ struct Act {
 
 struct Draft {
     custom: bool,
-    /// 大乱斗：发给自己的卡片、备战席、剩余重随次数
+    /// 大乱斗：发给自己的卡片和备战席
     aram: Option<Aram>,
     since: Instant,
     members: Vec<Member>,
@@ -140,7 +140,6 @@ struct Draft {
 struct Aram {
     cards: Vec<i64>,
     bench: Vec<i64>,
-    rerolls: i64,
     /// 推送比会话晚很多，真机录到约 12 秒
     push_at: Option<Instant>,
 }
@@ -291,13 +290,7 @@ impl World {
         }
         if self.social_at.take_if(|at| now >= *at).is_some() {
             self.say("2001@hn10.pvp.net", 2001, "来双排吗？我刚打完定级");
-            self.set(
-                "/lol-lobby/v2/received-invitations",
-                json!([{
-                    "invitationId": "inv-1", "fromSummonerId": 2002, "fromSummonerName": "三更补刀", "canAcceptInvitation": true,
-                    "state": "Pending", "gameConfig": { "queueId": 440, "gameMode": "CLASSIC", "mapId": 11 }
-                }]),
-            );
+            self.invite();
         }
         while let Some(i) = self.joins.iter().position(|(at, _)| now >= *at) {
             let (_, id) = self.joins.remove(i);
@@ -468,7 +461,7 @@ impl World {
                 })
                 .collect()
         };
-        let aram = aram.then(|| Aram { cards: hand(self), bench: vec![], rerolls: 0, push_at: Some(now + self.secs(12.0)) });
+        let aram = aram.then(|| Aram { cards: hand(self), bench: vec![], push_at: Some(now + self.secs(12.0)) });
         let dodge = !custom && aram.is_none() && self.script.dodges > 0;
         if dodge {
             self.script.dodges -= 1;
@@ -765,20 +758,6 @@ impl World {
         NO_CONTENT
     }
 
-    fn reroll(&mut self, now: Instant) -> Reply {
-        let all = self.champs.clone();
-        let Some(d) = &mut self.cs else { return fail(404, "NO_SESSION") };
-        let me = d.local as usize;
-        let Some(a) = d.aram.as_mut().filter(|a| a.rerolls > 0) else { return fail(500, "NO_REROLLS") };
-        a.rerolls -= 1;
-        a.bench.push(d.members[me].champion);
-        d.members[me].champion =
-            all.into_iter().find(|c| !a.bench.contains(c) && d.members.iter().all(|m| m.champion != *c)).unwrap_or(1);
-        self.sync_skins();
-        self.sync_draft(now);
-        NO_CONTENT
-    }
-
     fn bot_move(&mut self, cell: i64, champion: i64, lock: bool) -> bool {
         let used = self.used();
         let Some(d) = &mut self.cs else { return false };
@@ -932,7 +911,7 @@ impl World {
             "trades": trades, "pickOrderSwaps": order, "positionSwaps": positions,
             "timer": { "phase": phase, "adjustedTimeLeftInPhase": left as i64, "internalNowInEpochMs": epoch_ms() as i64,
                        "totalTimeInPhase": (d.total / speed * 1000.0) as i64, "isInfinite": false },
-            "allowRerolling": aram.is_some(), "rerollsRemaining": aram.map_or(0, |a| a.rerolls), "allowSkinSelection": true
+            "allowRerolling": false, "rerollsRemaining": 0, "allowSkinSelection": true
         });
         self.set("/lol-champ-select/v1/session", session);
     }
@@ -1271,7 +1250,6 @@ impl World {
             ("POST", ["lol-champ-select", "v1", "session", "bench", "swap", id]) => {
                 self.swap_bench(now, id.parse().unwrap_or(-1))
             }
-            ("POST", ["lol-champ-select", "v1", "session", "my-selection", "reroll"]) => self.reroll(now),
             ("PUT", ["lol-perks", "v1", "currentpage"]) => {
                 let id = body.as_i64().unwrap_or(0);
                 self.pages.iter_mut().for_each(|p| p["current"] = json!(p["id"] == id));
@@ -1368,6 +1346,16 @@ impl World {
         }
     }
 
+    fn invite(&mut self) {
+        self.set(
+            "/lol-lobby/v2/received-invitations",
+            json!([{
+                "invitationId": "inv-1", "fromSummonerId": 2002, "fromSummonerName": "三更补刀", "canAcceptInvitation": true,
+                "state": "Pending", "gameConfig": { "queueId": 440, "gameMode": "CLASSIC", "mapId": 11 }
+            }]),
+        );
+    }
+
     pub fn tweak(&mut self, what: &str) {
         match what {
             "price" => self.shelf.price = 110,
@@ -1379,6 +1367,7 @@ impl World {
             }
             // 五人满员，其中有很长的名字和没选位置的人
             "crowd" => {
+                self.invite();
                 for id in [2001, 2002, 2003, 2005] {
                     self.join(id);
                 }
@@ -1450,9 +1439,6 @@ impl World {
                 }
                 if settled {
                     self.next_stage(now);
-                    if let Some(a) = self.cs.as_mut().and_then(|d| d.aram.as_mut()) {
-                        a.rerolls = 1;
-                    }
                 }
                 // 一个队友想和你换，你又向另一个发了请求
                 if scene == "swap"

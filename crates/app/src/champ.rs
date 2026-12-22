@@ -1,72 +1,108 @@
-//! 选人界面。左边己方与聊天，中间选择，右边敌方与我的配置，顶部倒计时与禁用。
+//! 选人界面。左边己方与聊天，右边敌方，中间一列选英雄；锁定后原画露出来，底下一排皮肤。
+//! 尺寸都按 1440×900 的稿子写，[`Fit`] 按窗口大小统一缩放。
 
 use std::time::Duration;
 
 use flow::{
-    Form, Intent, OpKey, OpState, Stage,
-    champ::{Acting, Seat, Swap, SwapState},
+    Form, Intent, OpKey, OpState, Stage, UxMode,
+    champ::{Acting, Board, Seat, Swap, SwapState},
 };
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, Div, Entity, IntoElement, Pixels, Render, SharedString, Window, div,
+    Animation, AnimationExt, Context, Div, Entity, EventEmitter, IntoElement, Pixels, Render, SharedString, Window, div,
     linear_color_stop, linear_gradient, prelude::*, px, relative, rgb,
 };
-
 use lcu::types::CarouselSkin;
 
-use crate::{chat::ChatBox, grid::Grid, runes::RuneEditor, store::Store, text, theme::*, widgets::*};
+use crate::{
+    chat::ChatBox,
+    grid::Grid,
+    icons::{Icon, icon, icon_button, named},
+    runes::RuneEditor,
+    store::Store,
+    text,
+    theme::*,
+    widgets::*,
+};
 
-/// 双方座位等高对齐，一眼能对上楼层。
-const SEAT_MIN: f32 = 74.;
-const SEAT_MAX: f32 = 112.;
-pub const LEFT: f32 = 316.;
-pub const RIGHT: f32 = 248.;
-/// 英雄格子占倒计时以下高度的多少
-pub const GRID: f32 = 0.74;
-/// 左下聊天与右下配置等高，两列底边对齐。
-const FOOT: f32 = 128.;
-/// 顶部一条的高度，倒计时叠在它正中。
-pub const HEAD: Pixels = px(84.);
+/// 备战席的格数，和官方一致
+const BENCH: usize = 10;
+const SEAT_TOP: f32 = 120.;
+const SEAT_STEP: f32 = 100.;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Picker {
-    Spell(usize),
-    Page,
+/// 稿子到窗口的换算。`w`、`h` 是换算后的窗口大小，窗口比稿子更宽或更高时大于 1440、900。
+#[derive(Clone, Copy)]
+pub struct Fit {
+    k: f32,
+    pub w: f32,
+    pub h: f32,
+    /// 中间一列的宽度；两侧各占剩下的一半，留有余地以后放别的
+    pub centre: f32,
+}
+
+impl Fit {
+    pub fn new(window: &Window) -> Self {
+        let size = window.viewport_size();
+        Self::of(f32::from(size.width), f32::from(size.height))
+    }
+
+    fn of(width: f32, height: f32) -> Self {
+        let k = (width / 1440.).min(height / 900.).clamp(0.8, 1.6);
+        let (w, h) = (width / k, height / k);
+        Self { k, w, h, centre: if w >= 1560. { 800. } else { 744. } }
+    }
+
+    pub fn p(self, v: f32) -> Pixels {
+        px(v * self.k)
+    }
+
+    pub fn side(self) -> f32 {
+        (self.w - self.centre) / 2.
+    }
+
+    /// 锁定按钮的上沿，中间的内容都到这里为止
+    fn lock(self) -> f32 {
+        self.h - 174.
+    }
 }
 
 pub struct ChampSelect {
     store: Entity<Store>,
     pub grid: Entity<Grid>,
+    pub cards: Entity<Cards>,
     chat: Entity<ChatBox>,
     pub runes: Option<Entity<RuneEditor>>,
-    picker: Option<Picker>,
-    confirm_quit: bool,
+    pub menu: Option<Entity<Menu>>,
+}
+
+fn act(store: &Entity<Store>, intent: Intent) -> Click {
+    let store = store.clone();
+    Box::new(move |_, _, cx| store.update(cx, |s, cx| s.act(intent.clone(), cx)))
 }
 
 impl ChampSelect {
     pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
         let grid = cx.new(|cx| Grid::new(store.clone(), cx));
+        let cards = cx.new(|cx| Cards::new(store.clone(), cx));
         cx.observe(&store, |this, store, cx| {
             // 离开选人后清掉这一局的临时状态
             if store.read(cx).model.board.is_none() {
-                this.picker = None;
-                this.confirm_quit = false;
+                this.menu = None;
                 this.runes = None;
             }
             cx.notify();
         })
         .detach();
         let chat = cx.new(|cx| ChatBox::room(store.clone(), cx));
-        Self { store, grid, chat, runes: None, picker: None, confirm_quit: false }
+        Self { store, grid, cards, chat, runes: None, menu: None }
     }
 
     fn act(&self, intent: Intent) -> Click {
-        let store = self.store.clone();
-        Box::new(move |_, _, cx| store.update(cx, |s, cx| s.act(intent.clone(), cx)))
+        act(&self.store, intent)
     }
 
     /// 打开符文编辑（快捷入口与截图工具共用）。
     pub fn open_runes(&mut self, page: i64, cx: &mut Context<Self>) {
-        self.picker = None;
+        self.menu = None;
         let store = self.store.clone();
         let editor = cx.new(|cx| RuneEditor::new(store, page, cx));
         cx.subscribe(&editor, |this, _, _: &crate::runes::Closed, cx| {
@@ -78,799 +114,904 @@ impl ChampSelect {
         cx.notify();
     }
 
+    pub fn open_menu(&mut self, which: Which, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let menu = cx.new(|cx| Menu::new(store, which, cx));
+        cx.subscribe(&menu, |this, _, _: &MenuClosed, cx| {
+            this.menu = None;
+            cx.notify();
+        })
+        .detach();
+        self.menu = Some(menu);
+        cx.notify();
+    }
+
+    fn opens(&self, which: Which, cx: &Context<Self>) -> Click {
+        Box::new(cx.listener(move |this, _, _, cx| this.open_menu(which, cx)))
+    }
+
+    /// 英雄格子该放在窗口的哪里；这一刻不显示格子时为空。
+    /// 格子由外壳单独画：放在本视图里面的话，座位或倒计时一变它也得跟着重画。
+    pub fn grid_place(&self, window: &Window, cx: &gpui::App) -> Option<gpui::Bounds<Pixels>> {
+        let store = self.store.read(cx);
+        let board = store.model.board.as_ref()?;
+        if locked(board).is_some() || board.form != Form::Grid || store.model.trouble(store.now()).is_some() {
+            return None;
+        }
+        let fit = Fit::new(window);
+        Some(gpui::Bounds {
+            origin: gpui::point(fit.p(fit.side()), fit.p(104.)),
+            size: gpui::size(fit.p(fit.centre), fit.p(fit.lock() - 5. - 104.)),
+        })
+    }
+
+    /// 这一刻要不要摆出海斗的卡片，同样由外壳单独画。
+    pub fn dealing(&self, cx: &gpui::App) -> bool {
+        let store = self.store.read(cx);
+        let choosing = store.model.board.as_ref().is_some_and(|b| b.form == Form::Cards && b.my_action.is_some());
+        choosing && store.model.trouble(store.now()).is_none()
+    }
+
     // ------------------------------------------------------------ 顶部
 
-    fn header(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn bans(&self, board: &Board, fit: Fit, cx: &Context<Self>) -> Vec<Div> {
+        // 大乱斗没有禁用环节
+        let slots = board.ban_slots.clamp(0, 5);
         let store = self.store.read(cx);
-        let board = store.model.board.as_ref().expect("只在选人时渲染");
-        let bans = |ids: &[i64], ally: bool| {
-            let slots = board.ban_slots.clamp(0, 5);
-            let line = row().gap(px(6.)).children((0..slots).map(|i| {
+        let line = |ids: &[i64]| {
+            row().absolute().top(fit.p(36.)).gap(fit.p(12.)).children((0..slots).map(|i| {
                 let id = ids.get(i).copied();
                 div()
                     .relative()
-                    .child(champion(store, id.unwrap_or(0), px(34.)).when(id.is_some(), |d| d.opacity(0.55)))
-                    .when(id.is_some(), |d| d.child(div().absolute().left(px(3.)).right(px(3.)).top(px(16.)).h(px(2.)).bg(foe())))
-            }));
-            col().gap(px(5.)).when(!ally, |d| d.items_end()).child(note(if ally { "己方禁用" } else { "敌方禁用" })).child(line)
+                    .child(face(store, id.unwrap_or(0), fit.p(38.), fit.p(6.)).when(id.is_some(), |d| d.opacity(0.75)))
+                    .when(id.is_some(), |d| d.child(strike(fit.p(38.))))
+            }))
         };
-        row()
-            .h(HEAD)
-            .flex_none()
-            .px(px(16.))
+        vec![line(&board.ally_bans).left(fit.p(20.)), line(&board.enemy_bans).right(fit.p(20.))]
+    }
+
+    /// 备战席一排。不能换的压暗。
+    fn bench(&self, fit: Fit, cx: &Context<Self>) -> Option<Div> {
+        let store = self.store.read(cx);
+        let (model, now) = (&store.model, store.now());
+        let bench = &model.session.as_ref().filter(|s| s.bench_enabled)?.bench_champions;
+        let holes = BENCH.saturating_sub(bench.len());
+        let side = fit.p(62.);
+        let line = row()
+            .absolute()
+            .top(fit.p(12.))
+            .left(fit.p(fit.side() + 39.))
+            .w(fit.p(fit.centre - 78.))
+            .items_start()
             .justify_between()
-            // 大乱斗没有禁用环节，不留空标题
-            .when(board.ban_slots > 0, |d| {
-                d.child(bans(&board.ally_bans, true).w(px(300.))).child(bans(&board.enemy_bans, false).w(px(300.)))
-            })
+            .child(
+                div()
+                    .absolute()
+                    .right(relative(1.))
+                    .mr(fit.p(14.))
+                    .h(side)
+                    .flex()
+                    .items_center()
+                    .whitespace_nowrap()
+                    .text_size(fit.p(15.))
+                    .text_color(fog())
+                    .child("备战席"),
+            )
+            .children(bench.iter().map(|b| {
+                let id = b.champion_id;
+                let open = model.bench_open(id, now);
+                col()
+                    .id(("bench", id as u64))
+                    .occlude()
+                    .w(side)
+                    .items_center()
+                    .gap(fit.p(2.))
+                    .child(
+                        div()
+                            .rounded(fit.p(8.))
+                            .child(face(store, id, side, fit.p(8.)).when(!open, |d| d.opacity(0.3)))
+                            .when(open, |d| d.hover(|s| s.opacity(0.8))),
+                    )
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_size(fit.p(13.))
+                            .line_height(fit.p(18.))
+                            .text_color(if open { snow() } else { mist() })
+                            .child(model.champion_name(id).to_string()),
+                    )
+                    .when(open, |d| d.cursor_pointer().on_click(self.act(Intent::Bench(id))))
+            }))
+            .children((0..holes).map(|_| div().size(side).flex_none().rounded(fit.p(8.)).bg(alpha(ink3(), 0.45))));
+        Some(line)
     }
 
     // ------------------------------------------------------------ 座位
 
-    fn ally(&self, seat: &Seat, height: f32, cx: &Context<Self>) -> Div {
+    fn ally(&self, nth: usize, seat: &Seat, fit: Fit, cx: &Context<Self>) -> Div {
         let store = self.store.read(cx);
+        let model = &store.model;
         let banning = seat.acting == Some(Acting::Ban);
         let picking = seat.acting == Some(Acting::Pick);
-        let bg = ink1();
-        let image = (seat.champion > 0).then(|| store.champion_tile(seat.champion, seat.skin)).flatten();
-        let name = match store.model.champion_name(seat.champion) {
-            // 己方同时禁用时，别人的预选比“正在禁用”更有用，所以只有自己这一行换成禁用状态
-            _ if banning && seat.me && seat.ban_hover > 0 => format!("禁用 {}", store.model.champion_name(seat.ban_hover)),
-            n => n.to_string(),
-        };
+        let asked = seat.swaps.iter().find(|s| s.state == SwapState::Received);
+        let sent = seat.swaps.iter().find(|s| s.state == SwapState::Sent);
+        // 自己正在禁用时，这一行显示要禁的那个
+        let banned = (banning && seat.me).then_some(seat.ban_hover).filter(|&c| c > 0);
+        let shown = banned.unwrap_or(seat.champion);
         let player = if seat.name.is_empty() { format!("{} 楼队友", seat.floor) } else { seat.name.clone() };
         // 还没有英雄时，人名就是这一行的主角
-        let (name, player) = if name.is_empty() { (player, String::new()) } else { (name, player) };
+        let (name, player) = match model.champion_name(shown) {
+            "" => (player, String::new()),
+            n => (n.to_string(), player),
+        };
         let state = match () {
+            _ if asked.is_some() => asked.map(|s| (format!("请求{}", s.kind.label()), warn())),
+            _ if sent.is_some() => sent.map(|s| (format!("已请求{}", s.kind.label()), warn())),
             _ if banning && !seat.me && seat.ban_hover > 0 => {
-                Some((format!("想禁{}", store.model.champion_name(seat.ban_hover)), foe_hi()))
+                Some((format!("想禁{}", model.champion_name(seat.ban_hover)), foe_hi()))
             }
-            _ if banning && (!seat.me || seat.ban_hover == 0) => Some(("正在禁用".into(), foe_hi())),
-            _ if picking && seat.intent => Some(("未锁定".into(), fog())),
-            _ if picking && seat.champion == 0 => Some(("正在选择".into(), fog())),
-            _ if seat.intent => Some(("预选".into(), mist())),
+            _ if banning => Some(("正在禁用".into(), foe_hi())),
+            _ if picking && seat.intent => Some(("未锁定".into(), gold())),
+            _ if picking => Some(("正在选择".into(), gold())),
+            _ if seat.intent => Some(("预选".into(), fog())),
             _ => None,
         };
-        let asked = seat.swaps.iter().find(|s| s.state == SwapState::Received);
-        let position = text::position(&seat.position);
-        div()
-            .relative()
-            .flex_none()
-            .h(px(height))
-            .rounded(RADIUS)
-            .bg(bg)
-            .overflow_hidden()
-            .children(image.map(|a| wing(a, bg, px(170.), true, if seat.intent { 0.55 } else { 0. })))
-            // 正在选的人整行泛金，扫一眼就知道轮到谁
-            .when(picking, |d| {
-                d.child(div().absolute().inset_0().bg(linear_gradient(
-                    90.,
-                    linear_color_stop(alpha(gold(), if seat.me { 0.42 } else { 0.24 }), 0.),
-                    linear_color_stop(alpha(gold(), 0.), 0.7),
-                )))
-                .border_1()
-                .border_color(gold())
-            })
-            .when(banning && seat.me, |d| d.border_1().border_color(foe()))
-            // 有人等你回应：整块变橙，和金色的“轮到谁”分得开
-            .when(asked.is_some(), |d| {
-                d.child(div().absolute().inset_0().bg(alpha(warn(), 0.26))).border_2().border_color(warn())
-            })
-            .when(seat.me, |d| d.child(div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(gold())))
-            .child(
-                row()
-                    .relative()
-                    .size_full()
-                    .pl(px(14.))
-                    .pr(px(9.))
-                    .gap(px(11.))
-                    .child(col().w(px(28.)).items_center().gap(px(4.)).map(|d| {
-                        match position {
-                            "" => d.child(bold(seat.floor.to_string(), px(20.)).text_color(if seat.me { gold() } else { fog() })),
-                            _ => d
-                                .child(lane(&seat.position, px(20.), if seat.me { gold() } else { snow() }))
-                                .child(note(position).text_size(px(11.)))
-                                .when(seat.autofilled, |d| d.child(note("补位").text_size(px(11.)).text_color(warn()))),
-                        }
-                    }))
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(3.))
-                            .child(bold(name, px(16.)).truncate().text_color(match () {
-                                _ if banning && seat.me => foe_hi(),
-                                _ if seat.locked || picking => snow(),
-                                _ => fog(),
-                            }))
-                            .child(
-                                row()
-                                    .gap(px(6.))
-                                    .text_size(size::TINY)
-                                    .text_color(fog())
-                                    .when(!player.is_empty(), |d| d.child(div().truncate().child(player)))
-                                    .children(state.map(|(text, tint)| div().flex_none().text_color(tint).child(text))),
-                            )
-                            .children(asked.map(|s| {
-                                bold(format!("请求{}", s.kind.label()), px(13.)).whitespace_nowrap().text_color(warn())
-                            })),
-                    )
-                    .when(!seat.swaps.is_empty(), |d| d.child(self.swaps(&seat.swaps, height, cx)))
-                    .child(col().gap(px(4.)).children(seat.spells.iter().filter(|&&s| s > 0).map(|&s| spell(store, s, px(22.))))),
-            )
-    }
-
-    /// 和这个人能做的交换，竖着排在右侧，占满座位的高度。有请求在途时只留和它有关的。
-    fn swaps(&self, swaps: &[Swap], seat: f32, cx: &Context<Self>) -> Div {
-        let ops = &self.store.read(cx).model.ops;
-        let busy = |s: &Swap| ops.busy(OpKey::Swap(s.id));
-        let of = |state| swaps.iter().find(move |s| s.state == state);
-        // (交换, 文字, 动作, 是不是主要的那个)
-        let list: Vec<(&Swap, &'static str, &'static str, bool)> = match () {
-            _ if of(SwapState::Received).is_some() => of(SwapState::Received)
-                .into_iter()
-                .flat_map(|s| [(s, "同意", "accept", true), (s, "拒绝", "decline", false)])
-                .collect(),
-            _ if of(SwapState::Sent).is_some() => {
-                of(SwapState::Sent).into_iter().map(|s| (s, "取消请求", "cancel", false)).collect()
-            }
-            _ => {
-                swaps.iter().filter(|s| s.state == SwapState::Available).map(|s| (s, s.kind.label(), "request", false)).collect()
-            }
+        let tint = match () {
+            _ if asked.is_some() => Some((warn(), 0.34)),
+            _ if picking => Some((gold(), if seat.me { 0.42 } else { 0.2 })),
+            _ if banning => Some((foe(), if seat.me { 0.42 } else { 0.18 })),
+            _ if seat.me => Some((ink3(), 0.6)),
+            _ => None,
         };
-        let gap = 5.;
-        let count = list.len().max(1) as f32;
-        let height = ((seat - 10. - gap * (count - 1.)) / count).min(44.);
-        col().flex_none().w(px(80.)).gap(px(gap)).children(list.into_iter().map(|(s, label, verb, main)| {
-            let on = !busy(s);
-            row()
-                .id(SharedString::from(format!("swap-{}-{verb}", s.id)))
-                .h(px(height))
-                .justify_center()
-                .rounded(RADIUS_S)
-                .border_1()
-                .text_size(px(15.))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .whitespace_nowrap()
-                .map(|d| match main {
-                    true => d.bg(warn()).border_color(warn()).text_color(ink0()),
-                    false => d.bg(alpha(ink3(), 0.94)).border_color(alpha(fog(), 0.7)).text_color(snow_hi()),
-                })
-                .when(verb == "cancel", |d| d.text_color(warn()).border_color(warn()))
-                .child(label)
-                .map(|d| match on {
-                    true => d
-                        .cursor_pointer()
-                        .hover(|s| s.border_color(snow_hi()))
-                        .active(|s| s.opacity(0.8))
-                        .on_click(self.act(Intent::Swap { kind: s.kind, id: s.id, verb })),
-                    false => d.opacity(0.45),
-                })
-        }))
-    }
-
-    fn enemy(&self, seat: &Seat, height: f32, cx: &Context<Self>) -> Div {
-        let store = self.store.read(cx);
-        let image = (seat.champion > 0).then(|| store.champion_tile(seat.champion, seat.skin)).flatten();
-        let picking = seat.acting == Some(Acting::Pick);
-        let label = match store.model.champion_name(seat.champion) {
-            "" if seat.acting == Some(Acting::Ban) => "正在禁用",
-            "" if picking => "正在选择",
-            n => n,
-        };
-        div()
-            .relative()
-            .flex_none()
-            .h(px(height))
-            .rounded(RADIUS)
-            .bg(if image.is_some() { ink1().into() } else { alpha(ink0(), 0.55) })
-            .overflow_hidden()
-            .children(image.map(|a| wing(a, ink1(), px(150.), false, 0.)))
-            .when(picking, |d| d.border_1().border_color(alpha(foe(), 0.7)))
-            .child(
-                row()
-                    .relative()
-                    .size_full()
-                    .px(px(14.))
-                    .justify_end()
-                    .gap(px(10.))
-                    .children(
-                        (!label.is_empty())
-                            .then(|| bold(label.to_string(), px(15.)).text_color(if seat.locked { snow() } else { mist() })),
-                    )
-                    .child(note(seat.floor.to_string()).text_color(mist())),
-            )
-    }
-
-    // ------------------------------------------------------------ 中间：选英雄
-
-    // ------------------------------------------------------------ 中间：大乱斗的卡片与备战席
-
-    /// 发到手的几张英雄卡片。点一下高亮，提交在底部操作条。
-    fn cards_panel(&self, cx: &Context<Self>) -> AnyElement {
-        let store = self.store.read(cx);
-        let model = &store.model;
-        let waiting = model.cards.is_empty();
-        let faces: Vec<AnyElement> = if waiting {
-            (0..3).map(|_| div().flex_1().h_full().rounded(RADIUS).bg(ink1()).into_any_element()).collect()
-        } else {
-            model
-                .cards
-                .iter()
-                .enumerate()
-                .map(|(nth, &id)| {
-                    let on = model.selected() == Some(id);
-                    let can = model.can_pick(id);
-                    let title = model.champions.get(&id).map(|c| c.description.clone()).unwrap_or_default();
-                    div()
-                        .id(("card", id as u64))
-                        .relative()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .rounded(RADIUS)
-                        .overflow_hidden()
-                        .bg(ink1())
-                        .border_4()
-                        .border_color(if on { gold().into() } else { alpha(ink3(), 0.6) })
-                        .children(store.champion_tile(id, 0).map(|i| cover(i).rounded(RADIUS)))
-                        .child(fade_up(ink0(), 0.05, 0.5))
-                        .child(
-                            col()
-                                .absolute()
-                                .left(px(18.))
-                                .right(px(18.))
-                                .bottom(px(16.))
-                                .gap(px(2.))
-                                .child(note(title).truncate())
-                                .child(bold(model.champion_name(id).to_string(), px(23.)).truncate().text_color(snow_hi())),
-                        )
-                        .when(can, |d| {
-                            d.cursor_pointer()
-                                .when(!on, |d| d.hover(|s| s.border_color(snow())))
-                                .on_hover(cx.listener(move |this, over: &bool, _, cx| {
-                                    this.store.update(cx, |s, cx| s.peek(over.then_some(id), cx))
-                                }))
-                                .on_click(self.act(Intent::Hover(id)))
-                        })
-                        // 像发牌一样依次升上来，每张只播一次
-                        .with_animation(
-                            ("deal", id as u64),
-                            Animation::new(Duration::from_millis(300 + 90 * nth as u64)).with_max_fps(60.),
-                            move |d, t| {
-                                let late = 90. * nth as f32 / (300. + 90. * nth as f32);
-                                let t = ((t - late) / (1. - late)).clamp(0., 1.);
-                                let t = 1. - (1. - t).powi(4);
-                                d.opacity(t).top(px((1. - t) * 60.))
-                            },
-                        )
-                        .into_any_element()
-                })
-                .collect()
-        };
-        div().flex().size_full().gap(GAP).children(faces).into_any_element()
-    }
-
-    /// 备战席一排。不能换的压暗。
-    fn bench(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let store = self.store.read(cx);
-        let model = &store.model;
-        let (session, board) = (model.session.as_ref()?, model.board.as_ref()?);
-        if !session.bench_enabled {
-            return None;
-        }
-        let busy = model.bench_busy();
-        let chosen = board.my_action.is_none() && board.me().is_some_and(|m| m.champion > 0);
-        let holes = 5usize.saturating_sub(session.bench_champions.len());
-        let rerolls = model.rerolls();
-        Some(
-            panel()
-                .flex()
+        let ring = if picking || banning { Some(if banning { foe() } else { gold() }) } else { None };
+        let swaps = self.swaps(&seat.swaps, fit, cx);
+        let lane_mark = (swaps.is_none() && !text::position(&seat.position).is_empty()).then(|| {
+            col()
                 .items_center()
-                .flex_none()
-                .min_h(px(88.))
-                .px(px(14.))
-                .py(px(12.))
-                .gap(px(14.))
-                .child(bold("备战席", px(15.)).flex_none())
-                .child(
-                    row()
-                        .flex_wrap()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(8.))
-                        .children(session.bench_champions.iter().map(|b| {
-                            let id = b.champion_id;
-                            let open = model.bench_open(id) && !busy;
-                            champion(store, id, px(64.))
-                                .id(("bench", id as u64))
-                                .when(!open, |d| d.opacity(0.35))
-                                .when(open, |d| {
-                                    d.cursor_pointer().hover(|s| s.opacity(0.75)).on_click(self.act(Intent::Bench(id)))
-                                })
-                        }))
-                        .children((0..holes).map(|_| {
-                            div().size(px(64.)).flex_none().rounded(px(4.)).border_1().border_color(alpha(fog(), 0.18))
-                        })),
-                )
-                .when(rerolls > 0, |d| {
-                    let ready = chosen && !model.ops.busy(OpKey::Reroll);
-                    d.child(
-                        button("reroll", "重随", Tone::Outline, ready.then(|| self.act(Intent::Reroll)))
-                            .h(px(64.))
-                            .w(px(116.))
-                            .flex_col()
-                            .text_size(px(18.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(note(format!("剩 {rerolls} 次"))),
-                    )
-                })
-                .into_any_element(),
-        )
+                .gap(fit.p(3.))
+                .child(lane(&seat.position, fit.p(22.), fog()))
+                .when(seat.autofilled, |d| d.child(div().text_size(fit.p(13.)).text_color(warn()).child("补位")))
+        });
+        row()
+            .absolute()
+            .left_0()
+            .top(fit.p(SEAT_TOP + 3. + SEAT_STEP * nth as f32))
+            .w(fit.p(fit.side()))
+            .h(fit.p(SEAT_STEP - 6.))
+            .pl(fit.p(20.))
+            .pr(fit.p(14.))
+            // 轮到谁，谁那一行泛色，扫一眼就知道
+            .when_some(tint, |d, (c, a)| {
+                d.bg(linear_gradient(90., linear_color_stop(alpha(c, a), 0.), linear_color_stop(alpha(c, a * 0.1), 1.)))
+            })
+            .when(seat.me, |d| d.child(div().absolute().left_0().top_0().bottom_0().w(fit.p(5.)).bg(gold())))
+            .child(
+                col()
+                    .flex_none()
+                    .w(fit.p(32.))
+                    .gap(fit.p(6.))
+                    .children(seat.spells.iter().filter(|&&s| s > 0).map(|&s| spell_face(store, s, fit.p(32.), fit.p(6.)))),
+            )
+            .child(portrait(store, shown, ring, seat.intent && banned.is_none(), fit).ml(fit.p(7.)))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .ml(fit.p(15.))
+                    .gap(fit.p(1.))
+                    .child(bold(name, fit.p(18.)).truncate().text_color(snow_hi()))
+                    .when(!player.is_empty(), |d| {
+                        d.child(div().truncate().text_size(fit.p(15.)).line_height(fit.p(20.)).text_color(fog()).child(player))
+                    })
+                    .children(state.map(|(text, tint)| {
+                        div().whitespace_nowrap().text_size(fit.p(15.)).line_height(fit.p(20.)).text_color(tint).child(text)
+                    })),
+            )
+            // 给倒计时的大数字留位置
+            .when(seat.me && seat.acting.is_some(), |d| d.child(div().flex_none().w(fit.p(56.))))
+            .children(swaps)
+            .children(lane_mark)
     }
+
+    /// 和这个人能做的交换，排在行尾。有请求在途时只留和它有关的。
+    fn swaps(&self, swaps: &[Swap], fit: Fit, cx: &Context<Self>) -> Option<Div> {
+        let ops = &self.store.read(cx).model.ops;
+        let of = |state| swaps.iter().filter(move |s| s.state == state);
+        let list: Vec<(&Swap, Icon, &'static str, &'static str, Tone)> = match () {
+            _ if of(SwapState::Received).next().is_some() => of(SwapState::Received)
+                .take(1)
+                .flat_map(|s| [(s, Icon::Yes, "同意", "accept", Tone::Warn), (s, Icon::No, "拒绝", "decline", Tone::Outline)])
+                .collect(),
+            _ if of(SwapState::Sent).next().is_some() => {
+                of(SwapState::Sent).take(1).map(|s| (s, Icon::Undo, "取消请求", "cancel", Tone::Outline)).collect()
+            }
+            _ => of(SwapState::Available).map(|s| (s, Icon::swap(s.kind), s.kind.label(), "request", Tone::Outline)).collect(),
+        };
+        (!list.is_empty()).then(|| {
+            row().flex_none().gap(fit.p(6.)).children(list.into_iter().map(|(s, which, name, verb, tone)| {
+                let click = (!ops.busy(OpKey::Swap(s.id))).then(|| self.act(Intent::Swap { kind: s.kind, id: s.id, verb }));
+                icon_button(SharedString::from(format!("swap-{}-{verb}", s.id)), which, name, tone, fit.p(44.), click)
+            }))
+        })
+    }
+
+    fn enemy(&self, nth: usize, seat: &Seat, fit: Fit, cx: &Context<Self>) -> Div {
+        let store = self.store.read(cx);
+        let known = store.model.champion_name(seat.champion);
+        let (label, tint) = match seat.acting {
+            _ if !known.is_empty() => (known, snow_hi()),
+            Some(Acting::Ban) => ("正在禁用", foe_hi()),
+            Some(Acting::Pick) => ("正在选择", foe_hi()),
+            None => ("", fog()),
+        };
+        let ring = (seat.acting == Some(Acting::Pick)).then(foe);
+        row()
+            .absolute()
+            .right_0()
+            .top(fit.p(SEAT_TOP + 3. + SEAT_STEP * nth as f32))
+            .h(fit.p(SEAT_STEP - 6.))
+            .pr(fit.p(17.))
+            .gap(fit.p(15.))
+            .child(bold(label.to_string(), fit.p(if known.is_empty() { 15. } else { 18. })).text_color(tint))
+            .child(portrait(store, seat.champion, ring, seat.intent, fit).when(known.is_empty(), |d| {
+                d.child(centred(note(seat.floor.to_string()).text_size(fit.p(18.)).text_color(mist())))
+            }))
+    }
+
+    // ------------------------------------------------------------ 中间
 
     /// 这里选不了时的退路：说清原因，一键切回官方界面。
-    fn way_out(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    fn way_out(&self, fit: Fit, cx: &Context<Self>) -> Option<Div> {
         let store = self.store.read(cx);
         let why = store.model.trouble(store.now())?;
-        let opening = store.model.ops.busy(OpKey::LaunchUx) || store.model.ops.busy(OpKey::ShowUx);
+        let opening = opening(store);
         Some(
-            row()
-                .flex_none()
-                .gap(px(18.))
-                .p(px(18.))
-                .rounded(RADIUS)
-                .border_1()
-                .border_color(warn())
-                .bg(alpha(rgb(0x2b1c10), 0.92))
-                .child(bold(format!("{why}，请到官方界面选"), px(20.)).flex_1().min_w_0().text_color(warn()))
-                .child(hero_button(
-                    "way-out",
-                    if opening { "正在打开…" } else { "切回官方界面" },
-                    Tone::Gold,
-                    (!opening).then(|| self.act(Intent::HandBack)),
-                ))
-                .into_any_element(),
+            row().absolute().left(fit.p(fit.side())).w(fit.p(fit.centre)).top(fit.p(fit.h / 2. - 60.)).child(
+                row()
+                    .w_full()
+                    .gap(px(18.))
+                    .p(px(20.))
+                    .rounded(fit.p(10.))
+                    .border_1()
+                    .border_color(warn())
+                    .bg(alpha(rgb(0x2b1c10), 0.92))
+                    .child(bold(format!("{why}，请到官方界面选"), px(20.)).flex_1().min_w_0().text_color(warn()))
+                    .child(hero_button(
+                        "way-out",
+                        if opening { "正在打开…" } else { "切回官方界面" },
+                        Tone::Gold,
+                        (!opening).then(|| self.act(Intent::HandBack)),
+                    )),
+            ),
         )
     }
 
-    /// 锁定后：背景就是这张皮肤的原画，底下一排换皮肤。
-    fn skin_strip(&self, me: &Seat, cx: &Context<Self>) -> AnyElement {
-        let store = self.store.read(cx);
-        let skins = &store.model.skins;
-        let current = current_skin(skins, me);
-        div()
-            .p(px(10.))
-            .rounded(RADIUS)
-            .bg(glass())
-            .child(row().id("skins").gap(px(4.)).flex_none().overflow_x_scroll().children(skins.iter().map(|s| {
-                let on = current.is_some_and(|c| c.id == s.id);
-                let usable = s.unlocked && !s.disabled;
-                col()
-                    .id(("skin", s.id as u64))
-                    .flex_none()
-                    .w(px(104.))
-                    .gap(px(5.))
-                    .child(
-                        div().p(px(2.)).rounded(px(6.)).border_2().border_color(alpha(gold(), if on { 1. } else { 0. })).child(
-                            pic(store.thumb(&s.tile_path), &s.name, px(96.), RADIUS_S)
-                                .h(px(62.))
-                                .when(!usable, |d| d.opacity(0.3)),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .px(px(4.))
-                            .truncate()
-                            .text_size(px(11.))
-                            .text_color(if on {
-                                snow()
-                            } else if usable {
-                                fog()
-                            } else {
-                                mist()
-                            })
-                            .child(s.name.clone()),
-                    )
-                    .when(usable && !on, |d| d.cursor_pointer().hover(|s| s.opacity(0.8)).on_click(self.act(Intent::Skin(s.id))))
-            })))
-            .into_any_element()
-    }
-
-    // ------------------------------------------------------------ 选中的英雄与主操作
-
-    /// 压在原画上的一行：左边是谁，右边是唯一的大按钮。
-    fn headline(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 锁定后：背景就是这张皮肤的原画，底下把皮肤一次排开。
+    fn skins(&self, me: &Seat, fit: Fit, cx: &Context<Self>) -> Div {
         let store = self.store.read(cx);
         let model = &store.model;
-        let board = model.board.as_ref().expect("只在选人时渲染");
-        let selected = model.selected().unwrap_or(0);
-        let name = model.champion_name(selected).to_string();
-        let banning = board.stage == Stage::MyBan;
-        let locked = board.me().is_some_and(|m| m.locked) && board.my_action.is_none();
-        let state = board.my_action.as_ref().and_then(|a| model.ops.state(OpKey::CompleteAction(a.id)));
+        let skins: &[CarouselSkin] =
+            if model.skins.first().is_some_and(|s| s.champion_id == me.champion) { &model.skins } else { &[] };
+        let current = skins.iter().find(|s| s.id == me.skin || s.child_skins.iter().any(|c| c.id == me.skin)).or(skins.first());
+        let title = current.map(|s| s.name.clone()).filter(|n| !n.is_empty());
+        let title = title.unwrap_or_else(|| model.champion_name(me.champion).to_string());
+        // 一行八张；多了就加行，三行还放不下再缩小
+        let single = skins.len() == 1;
+        let columns = skins.len().div_ceil(3).max(8);
+        let width = (fit.centre - 8. * (columns as f32 - 1.)) / columns as f32;
+        // 两三行时每行张数尽量一样，不让最后一行只剩一张
+        let line = skins.len().div_ceil(skins.len().div_ceil(8).clamp(1, 3)).max(1) as f32;
+        let (width, height) = if single { (164., 92.) } else { (width, width * 0.76) };
+        col()
+            .absolute()
+            .left(fit.p(fit.side() - 4.))
+            .w(fit.p(fit.centre + 8.))
+            .bottom(fit.p(if skins.len() > 8 { 88. } else { 206. }))
+            .items_center()
+            .gap(fit.p(10.))
+            .child(bold(title, fit.p(32.)).truncate().text_color(snow_hi()))
+            .child(row().w(fit.p(line * (width + 8.))).flex_wrap().justify_center().gap(fit.p(4.)).children(skins.iter().map(
+                |s| {
+                    let on = current.is_some_and(|c| c.id == s.id);
+                    let usable = s.unlocked && !s.disabled;
+                    // 小图底下只写皮肤名，后面跟着的英雄名去掉
+                    let owner = model.champions.get(&me.champion).map_or("", |c| c.description.as_str());
+                    let short = s.name.strip_suffix(owner).map(str::trim_end).filter(|n| !n.is_empty());
+                    let image = match store.thumb(&s.tile_path) {
+                        crate::store::Look::Ready(i) => Some(i),
+                        _ => None,
+                    };
+                    col()
+                        .id(("skin", s.id as u64))
+                        .flex_none()
+                        .w(fit.p(width + 4.))
+                        .items_center()
+                        .gap(fit.p(2.))
+                        .child(
+                            div()
+                                .rounded(fit.p(9.))
+                                .border(px(3.))
+                                .border_color(alpha(gold(), if on { 1. } else { 0. }))
+                                .when(usable && !on, |d| d.hover(|s| s.border_color(snow())))
+                                .child(
+                                    div()
+                                        .relative()
+                                        .w(fit.p(width) - px(4.))
+                                        .h(fit.p(height) - px(4.))
+                                        .rounded(fit.p(7.))
+                                        .bg(ink2())
+                                        .overflow_hidden()
+                                        .children(image.map(|i| cover(i).rounded(fit.p(7.))))
+                                        .when(!usable, |d| d.opacity(0.35)),
+                                ),
+                        )
+                        .when(!single, |d| {
+                            d.child(
+                                div()
+                                    .max_w_full()
+                                    .truncate()
+                                    .text_size(fit.p(14.))
+                                    .line_height(fit.p(19.))
+                                    .text_color(match () {
+                                        _ if on => snow_hi(),
+                                        _ if usable => snow(),
+                                        _ => fog(),
+                                    })
+                                    .child(short.unwrap_or(&s.name).to_string()),
+                            )
+                        })
+                        .when(usable && !on, |d| d.cursor_pointer().on_click(self.act(Intent::Skin(s.id))))
+                },
+            )))
+    }
 
-        let me = board.me();
-        let skin = me.and_then(|m| current_skin(&model.skins, m)).map(|s| s.name.clone());
-        let skin = skin.unwrap_or_else(|| model.champion_name(me.map_or(0, |m| m.champion)).to_string());
-        let title = if locked { skin } else { name };
+    /// 锁定或禁用，按钮上就写着是谁。
+    fn lock(&self, board: &Board, fit: Fit, cx: &Context<Self>) -> Option<Div> {
+        let store = self.store.read(cx);
+        let model = &store.model;
+        if board.form != Form::Grid || board.stage == Stage::Planning || locked(board).is_some() {
+            return None;
+        }
+        let selected = model.selected().unwrap_or(0);
+        let banning = board.stage == Stage::MyBan;
+        let verb = if banning { "禁用" } else { "锁定" };
+        let state = board.my_action.as_ref().and_then(|a| model.ops.state(OpKey::CompleteAction(a.id)));
+        let (label, click) = match state {
+            Some(OpState::InFlight { .. }) => (format!("正在{verb}…"), None),
+            Some(OpState::Checking { .. }) => ("正在核对…".into(), None),
+            _ => (verb.into(), model.lock_target().map(|_| self.act(Intent::Lock))),
+        };
         // 只有两件事值得写出来：选不了，和会误伤队友
         let warning = match board.stage {
             Stage::MyBan if board.wanted_by_ally(selected) => Some(("队友预选", warn())),
             Stage::MyPick if selected > 0 && board.taken(selected) => Some(("已被禁用或选走", foe_hi())),
             _ => None,
         };
-        // 只是停在上面看看：名字跟着背景走，颜色压暗，和选中的分开
-        let peek = store.preview.filter(|&p| p > 0 && p != selected && !locked).map(|p| model.champion_name(p).to_string());
-        let (title, warning, tint) = match peek {
-            Some(peek) => (peek, None, fog()),
-            None => (title, warning, snow_hi()),
+        let (bg, bright, ink) = match () {
+            _ if click.is_none() => (ink2(), ink2(), mist()),
+            _ if banning => (foe(), foe_hi(), snow_hi()),
+            _ => (gold(), gold_hi(), gold_ink()),
         };
-        let tone = if banning { Tone::Danger } else { Tone::Gold };
-        let verb = match board.form {
-            _ if banning => "禁用",
-            Form::Cards => "选定",
-            _ => "锁定",
-        };
-        let action = match state {
-            Some(OpState::InFlight { .. }) => hero_button("lock", format!("正在{verb}…"), tone, None),
-            Some(OpState::Checking { .. }) => hero_button("lock", "正在核对…", tone, None),
-            _ => hero_button("lock", verb, tone, model.lock_target().map(|_| self.act(Intent::Lock))),
-        };
-        let quit = if self.confirm_quit {
+        let name = model.champion_name(selected).to_string();
+        let button = col()
+            .id("lock")
+            .occlude()
+            .w(fit.p(240.))
+            .h(fit.p(62.))
+            .items_center()
+            .justify_center()
+            .rounded(fit.p(10.))
+            .bg(bg)
+            .text_color(ink)
+            .child(bold(label, fit.p(24.)).line_height(fit.p(29.)))
+            .when(!name.is_empty(), |d| {
+                d.child(div().text_size(fit.p(15.)).line_height(fit.p(20.)).font_weight(gpui::FontWeight::MEDIUM).child(name))
+            })
+            .map(|d| match click {
+                Some(f) => d.cursor_pointer().hover(move |s| s.bg(bright)).active(|s| s.opacity(0.85)).on_click(f),
+                None => d.cursor_default(),
+            });
+        Some(
             row()
-                .gap(px(8.))
-                .child(note("会受排队惩罚").text_color(warn()))
-                .child(button("quit-yes", "确定退出", Tone::Danger, Some(self.act(Intent::Dodge))))
-                .child(button(
-                    "quit-no",
-                    "取消",
-                    Tone::Outline,
-                    Some(Box::new(cx.listener(|this, _, _, cx| {
-                        this.confirm_quit = false;
-                        cx.notify();
-                    }))),
-                ))
-        } else {
-            row().child(button(
-                "quit",
-                "退出选人",
-                Tone::Outline,
-                Some(Box::new(cx.listener(|this, _, _, cx| {
-                    this.confirm_quit = true;
-                    cx.notify();
-                }))),
-            ))
-        };
-        row()
-            .relative()
-            .items_end()
-            .gap(px(18.))
-            // 原画有亮有暗，字后面垫一层只在这一行的暗部
-            .child(div().absolute().left(px(-16.)).right(px(-16.)).top(px(-56.)).bottom_0().bg(linear_gradient(
-                0.,
-                linear_color_stop(alpha(ink0(), 0.82), 0.),
-                linear_color_stop(alpha(ink0(), 0.), 1.),
-            )))
-            // 往下一直垫到底，面板之间的缝隙里才不会看到一道分界
-            .child(div().absolute().left(px(-16.)).right(px(-16.)).top(relative(1.)).h(px(1600.)).bg(alpha(ink0(), 0.82)))
-            .child(
-                col()
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .children(warning.map(|(text, tint)| bold(text, px(17.)).text_color(tint)))
-                    .child(loud(title, px(64.)).truncate().text_color(tint)),
-            )
-            .child(quit)
-            .when(!locked, |d| d.child(action.w(px(210.)).h(px(68.)).text_size(px(33.))))
+                .absolute()
+                .left(fit.p(fit.w / 2. - 120.))
+                .top(fit.p(fit.lock()))
+                .gap(fit.p(16.))
+                .child(button)
+                .children(warning.map(|(text, tint)| bold(text, fit.p(18.)).whitespace_nowrap().text_color(tint))),
+        )
     }
 
-    // ------------------------------------------------------------ 右下：我的配置
+    // ------------------------------------------------------------ 底部
 
-    fn loadout(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 符文和召唤师技能。
+    fn kit(&self, fit: Fit, cx: &Context<Self>) -> Div {
         let store = self.store.read(cx);
         let model = &store.model;
         let spells = model.board.as_ref().and_then(|b| b.me()).map_or([0, 0], |m| m.spells);
         let page = model.current_page();
-        let open = self.picker;
-        let toggle = |which: Picker, cx: &Context<Self>| -> Click {
-            Box::new(cx.listener(move |this, _, _, cx| {
-                this.picker = (this.picker != Some(which)).then_some(which);
-                cx.notify();
-            }))
-        };
-        let mode = model.game_mode();
-        // 海克斯大乱斗的技能沿用大乱斗那一套；清单里没有单列时按大乱斗显示
-        let known = model.spells.values().any(|s| s.game_modes.iter().any(|m| m == mode));
-        let mode = if known { mode } else { "ARAM" };
-        let popup = open.map(|which| {
-            let body = match which {
-                Picker::Spell(slot) => {
-                    let mut list: Vec<_> =
-                        model.spells.values().filter(|s| !s.name.is_empty() && s.game_modes.iter().any(|m| m == mode)).collect();
-                    list.sort_by_key(|s| s.id);
-                    row().flex_wrap().gap(px(8.)).children(list.into_iter().map(|s| {
-                        let on = spells[slot] == s.id;
-                        let pick = self.act(Intent::Spell { slot, id: s.id });
-                        col()
-                            .id(("spell", s.id as u64))
-                            .w(px(50.))
-                            .items_center()
-                            .gap(px(3.))
-                            .cursor_pointer()
-                            .hover(|s| s.opacity(0.8))
-                            .child(spell(store, s.id, px(42.)).when(on, |d| d.border_2().border_color(gold())))
-                            .child(div().text_size(px(11.)).text_color(if on { snow() } else { fog() }).child(s.name.clone()))
-                            .on_click(cx.listener(move |this, e, w, cx| {
-                                this.picker = None;
-                                pick(e, w, cx);
-                            }))
-                    }))
-                }
-                Picker::Page => col().gap(px(2.)).children(model.pages.iter().map(|p| {
-                    let pick = self.act(Intent::SelectPage(p.id));
-                    row()
-                        .id(("page", p.id as u64))
-                        .h(px(36.))
-                        .px(px(8.))
-                        .gap(px(8.))
-                        .rounded(RADIUS_S)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(ink3()))
-                        .when(p.current, |d| d.bg(ink3()))
-                        .child(perk(store, p.selected_perk_ids.first().copied().unwrap_or(0), px(24.)))
-                        .child(div().flex_1().truncate().text_size(px(13.)).child(p.name.clone()))
-                        .on_click(cx.listener(move |this, e, w, cx| {
-                            this.picker = None;
-                            pick(e, w, cx);
-                        }))
-                })),
-            };
-            // 向上弹出，盖在敌方栏上
-            enter(
-                "popup",
-                div()
-                    .absolute()
-                    .right_0()
-                    .w(px(RIGHT))
-                    .child(body.p(px(12.)).rounded(RADIUS).bg(ink2()).border_1().border_color(ink3()).shadow_lg().occlude()),
-            )
-        });
-        let page_id = page.map_or(0, |p| p.id);
         let editable = page.is_some_and(|p| p.is_editable);
-        div()
-            .relative()
-            .flex_none()
-            .children(popup.map(|p| {
-                div().absolute().right_0().bottom(relative(1.)).pb(px(8.)).child(
-                    div().relative().h(px(0.)).w(px(RIGHT)).child(div().absolute().bottom_0().right_0().w(px(RIGHT)).child(p)),
-                )
+        let target = page.filter(|_| editable).map_or(0, |p| p.id);
+        let side = fit.p(48.);
+        let pages = row()
+            .id("page")
+            .w(fit.p(241.))
+            .h(side)
+            .px(fit.p(12.))
+            .gap(fit.p(10.))
+            .rounded(fit.p(8.))
+            .bg(ink2())
+            .cursor_pointer()
+            .hover(|s| s.bg(ink3()))
+            .child(perk(store, page.and_then(|p| p.selected_perk_ids.first().copied()).unwrap_or(0), fit.p(34.)))
+            .child(bold(page.map_or("没有符文页".into(), |p| p.name.clone()), fit.p(15.)).flex_1().min_w_0().truncate())
+            .child(icon(Icon::Up, fit.p(16.), fog()))
+            .on_click(self.opens(Which::Page, cx));
+        row()
+            .absolute()
+            .left(fit.p(fit.side()))
+            .w(fit.p(fit.centre))
+            .bottom(fit.p(20.))
+            .justify_center()
+            .gap(fit.p(8.))
+            .child(icon_button(
+                "edit-page",
+                if editable { Icon::Edit } else { Icon::Add },
+                if editable { "编辑符文" } else { "新建符文页" },
+                Tone::Outline,
+                side,
+                Some(Box::new(cx.listener(move |this, _, _, cx| this.open_runes(target, cx)))),
+            ))
+            .child(pages)
+            .children((0..2).map(|slot| {
+                let button = div()
+                    .id(("slot", slot as u64))
+                    .rounded(fit.p(8.))
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.8))
+                    .child(spell_face(store, spells[slot], fit.p(50.), fit.p(8.)))
+                    .on_click(self.opens(Which::Spell(slot), cx));
+                named(button, model.spells.get(&spells[slot]).map_or("召唤师技能".to_string(), |s| s.name.clone()))
             }))
-            .child(
-                panel().h(px(FOOT)).p(px(14.)).child(
-                    col()
-                        .size_full()
-                        .justify_between()
-                        .child(row().gap(px(8.)).children((0..2).map(|slot| {
-                            row()
-                                .id(("slot", slot as u64))
-                                .flex_1()
-                                .gap(px(8.))
-                                .p(px(5.))
-                                .rounded(RADIUS_S)
-                                .bg(if open == Some(Picker::Spell(slot)) { ink3() } else { ink2() })
-                                .cursor_pointer()
-                                .hover(|s| s.bg(ink3()))
-                                .child(spell(store, spells[slot], px(34.)))
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .child(model.spells.get(&spells[slot]).map_or("选择".into(), |s| s.name.clone())),
-                                )
-                                .on_click(toggle(Picker::Spell(slot), cx))
-                        })))
-                        .child(
-                            row()
-                                .gap(px(6.))
-                                .child(
-                                    row()
-                                        .id("page")
-                                        .flex_1()
-                                        .min_w_0()
-                                        .h(px(44.))
-                                        .px(px(6.))
-                                        .gap(px(8.))
-                                        .rounded(RADIUS_S)
-                                        .bg(if open == Some(Picker::Page) { ink3() } else { ink2() })
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(ink3()))
-                                        .child(perk(
-                                            store,
-                                            page.and_then(|p| p.selected_perk_ids.first().copied()).unwrap_or(0),
-                                            px(30.),
-                                        ))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .truncate()
-                                                .text_size(px(13.))
-                                                .child(page.map_or("没有符文页".into(), |p| p.name.clone())),
-                                        )
-                                        .on_click(toggle(Picker::Page, cx)),
-                                )
-                                .child(
-                                    button(
-                                        "edit-page",
-                                        if editable { "编辑" } else { "新建" },
-                                        Tone::Outline,
-                                        Some(Box::new(cx.listener(move |this, _, _, cx| {
-                                            this.open_runes(if editable { page_id } else { 0 }, cx)
-                                        }))),
-                                    )
-                                    .h(px(44.))
-                                    .px(px(12.)),
-                                ),
-                        ),
-                ),
-            )
+    }
+
+    fn exits(&self, fit: Fit, cx: &Context<Self>) -> Div {
+        let store = self.store.read(cx);
+        let model = &store.model;
+        let official = matches!(model.ux.mode, UxMode::Official | UxMode::GaveUp);
+        let side = fit.p(44.);
+        row()
+            .absolute()
+            .right(fit.p(20.))
+            .bottom(fit.p(24.))
+            .gap(fit.p(8.))
+            .child(icon_button("quit", Icon::Leave, "退出选人", Tone::Outline, side, Some(self.opens(Which::Quit, cx))))
+            .when(official, |d| {
+                let click = Some(self.act(Intent::TakeOver));
+                d.child(icon_button("take-over", Icon::CloseOfficial, "关掉官方界面", Tone::Gold, side, click))
+            })
+            .child(icon_button(
+                "official",
+                Icon::Official,
+                "切回官方界面",
+                Tone::Outline,
+                side,
+                (!opening(store)).then(|| self.act(Intent::HandBack)),
+            ))
     }
 }
 
-fn current_skin<'a>(skins: &'a [CarouselSkin], me: &Seat) -> Option<&'a CarouselSkin> {
-    skins.iter().find(|s| s.id == me.skin || s.child_skins.iter().any(|c| c.id == me.skin)).or(skins.first())
+fn opening(store: &Store) -> bool {
+    store.model.ops.busy(OpKey::LaunchUx) || store.model.ops.busy(OpKey::ShowUx)
 }
 
-impl ChampSelect {
-    /// 英雄格子该放在窗口的哪里（顶栏以下的区域为准）；这一刻不显示格子时为空。
-    /// 格子由外壳单独画：放在本视图里面的话，座位或倒计时一变它也得跟着重画。
-    pub fn grid_place(&self, window: &Window, cx: &gpui::App) -> Option<gpui::Bounds<Pixels>> {
-        let board = self.store.read(cx).model.board.as_ref()?;
-        let locked = board.my_action.is_none() && board.me().is_some_and(|m| m.locked);
-        if locked || board.form != Form::Grid {
-            return None;
-        }
-        let size = window.viewport_size();
-        let body = f32::from(size.height) - f32::from(TOP_BAR);
-        let tall = (body - f32::from(HEAD)) * GRID;
-        let left = 16. + LEFT + 16.;
-        Some(gpui::Bounds {
-            origin: gpui::point(px(left), px(body - 16. - tall)),
-            size: gpui::size(px(f32::from(size.width) - left - RIGHT - 32.), px(tall)),
-        })
-    }
+/// 我已经锁定，没有别的动作要做。
+pub fn locked(board: &Board) -> Option<&Seat> {
+    board.me().filter(|m| m.locked && board.my_action.is_none())
+}
+
+fn centred(child: Div) -> Div {
+    div().absolute().inset_0().flex().items_center().justify_center().child(child)
+}
+
+/// 圆头像；轮到这个人时外面一圈亮边，只是意向时压暗。
+fn portrait(store: &Store, id: i64, ring: Option<gpui::Rgba>, dim: bool, fit: Fit) -> Div {
+    div()
+        .relative()
+        .flex_none()
+        .rounded_full()
+        .border(fit.p(3.))
+        .border_color(ring.map_or(alpha(gold(), 0.), |c| alpha(c, 1.)))
+        .child(face(store, id, fit.p(78.), fit.p(39.)).when(id <= 0, |d| d.bg(ink3())).when(dim, |d| d.opacity(0.55)))
 }
 
 impl Render for ChampSelect {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(board) = self.store.read(cx).model.board.clone() else { return div() };
-        let locked = board.me().filter(|m| m.locked && board.my_action.is_none()).cloned();
-        // 双方座位同高：窗口矮时先保证座位，够高以后多出来的都给聊天。
-        let rows = board.allies.len().max(board.enemies.len()).max(1) as f32;
-        let height = f32::from(window.viewport_size().height) - f32::from(TOP_BAR) - f32::from(HEAD);
-        let seat = ((height - 24. - FOOT) / rows - 6.).clamp(SEAT_MIN, SEAT_MAX);
-        // 上面留给原画，下面放格子；窗口越高画面越大
-        let table = |share: f32, panel: AnyElement| div().h(px(height * share)).flex_none().child(panel).into_any_element();
-        let centre = match &locked {
-            Some(me) => self.skin_strip(me, cx),
-            None if board.form == Form::Grid => table(GRID, div().into_any_element()),
-            None => table(0.52, self.cards_panel(cx)),
-        };
-        let (bench, way_out) = (self.bench(cx), self.way_out(cx));
-        col().size_full().relative().child(self.header(cx)).child(
-            div()
-                .flex()
-                .flex_1()
-                .min_h_0()
-                .px(px(16.))
-                .pb(px(16.))
-                .gap(px(16.))
-                .child(
-                    col()
-                        .w(px(LEFT))
-                        .flex_none()
-                        .gap(px(6.))
-                        .child(col().gap(px(6.)).children(board.allies.iter().map(|s| self.ally(s, seat, cx))))
-                        .child(panel().flex_1().min_h_0().p(px(12.)).child(self.chat.clone())),
+        let store = self.store.read(cx);
+        let Some(board) = &store.model.board else { return div() };
+        let fit = Fit::new(window);
+        let way_out = self.way_out(fit, cx);
+        let me = locked(board);
+        let choosing = board.form == Form::Cards && board.my_action.is_some();
+        let stuck = way_out.is_some();
+        div()
+            .relative()
+            .size_full()
+            .children(self.bans(board, fit, cx))
+            .children(self.bench(fit, cx))
+            .children(board.allies.iter().enumerate().map(|(i, s)| self.ally(i, s, fit, cx)))
+            .children(board.enemies.iter().enumerate().map(|(i, s)| self.enemy(i, s, fit, cx)))
+            .child(
+                div()
+                    .absolute()
+                    .left(fit.p(20.))
+                    .bottom(fit.p(24.))
+                    .w(fit.p(fit.side() - 40.))
+                    .h(fit.p(fit.h - 670.))
+                    .child(self.chat.clone()),
+            )
+            .when(choosing && !stuck, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top(fit.p(138.))
+                        .flex()
+                        .justify_center()
+                        .child(bold("选择你的英雄", fit.p(32.)).text_color(gold())),
                 )
+            })
+            .children(way_out)
+            .children(me.map(|me| self.skins(me, fit, cx)))
+            .when(!stuck, |d| d.children(self.lock(board, fit, cx)))
+            // 选卡片时先不摆符文，免得抢眼
+            .when(!choosing, |d| d.child(self.kit(fit, cx)))
+            .child(self.exits(fit, cx))
+    }
+}
+
+// ---------------------------------------------------------------- 弹出的小菜单
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Which {
+    Spell(usize),
+    Page,
+    Quit,
+}
+
+pub struct MenuClosed;
+
+/// 从底部弹出的菜单。由外壳画在格子上面；点别处就收起。
+pub struct Menu {
+    store: Entity<Store>,
+    which: Which,
+}
+
+impl EventEmitter<MenuClosed> for Menu {}
+
+impl Menu {
+    fn new(store: Entity<Store>, which: Which, cx: &mut Context<Self>) -> Self {
+        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        Self { store, which }
+    }
+
+    /// 做这件事并收起菜单。
+    fn choose(&self, intent: Option<Intent>, cx: &Context<Self>) -> Click {
+        Box::new(cx.listener(move |this, _, _, cx| {
+            if let Some(intent) = intent.clone() {
+                this.store.update(cx, |s, cx| s.act(intent, cx));
+            }
+            cx.emit(MenuClosed);
+        }))
+    }
+
+    fn spells(&self, slot: usize, fit: Fit, cx: &Context<Self>) -> Div {
+        let store = self.store.read(cx);
+        let model = &store.model;
+        let now = model.board.as_ref().and_then(|b| b.me()).map_or([0, 0], |m| m.spells);
+        let mode = model.game_mode();
+        // 海克斯大乱斗的技能沿用大乱斗那一套；清单里没有单列时按大乱斗显示
+        let known = model.spells.values().any(|s| s.game_modes.iter().any(|m| m == mode));
+        let mode = if known { mode } else { "ARAM" };
+        let mut list: Vec<_> =
+            model.spells.values().filter(|s| !s.name.is_empty() && s.game_modes.iter().any(|m| m == mode)).collect();
+        list.sort_by_key(|s| s.id);
+        row().w(fit.p(4. * 80.)).flex_wrap().items_start().children(list.into_iter().map(|s| {
+            let on = now[slot] == s.id;
+            col()
+                .id(("spell", s.id as u64))
+                .w(fit.p(80.))
+                .py(fit.p(6.))
+                .items_center()
+                .gap(fit.p(3.))
+                .cursor_pointer()
+                .rounded(fit.p(8.))
+                .hover(|s| s.bg(ink3()))
                 .child(
-                    col()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(GAP)
-                        .children(way_out)
-                        .child(div().flex_1().min_h_0().flex().flex_col().justify_end().child(self.headline(cx)))
-                        .children(bench)
-                        .child(centre),
+                    div()
+                        .rounded(fit.p(10.))
+                        .border(px(2.))
+                        .border_color(alpha(gold(), if on { 1. } else { 0. }))
+                        .child(spell_face(store, s.id, fit.p(54.), fit.p(8.))),
                 )
-                .child(
-                    col()
-                        .w(px(RIGHT))
-                        .flex_none()
-                        .gap(px(6.))
-                        .justify_between()
-                        .child(col().gap(px(6.)).children(board.enemies.iter().map(|s| self.enemy(s, seat, cx))))
-                        .child(self.loadout(cx)),
-                ),
+                .child(div().text_size(fit.p(14.)).text_color(if on { snow_hi() } else { fog() }).child(s.name.clone()))
+                .on_click(self.choose(Some(Intent::Spell { slot, id: s.id }), cx))
+        }))
+    }
+
+    fn pages(&self, fit: Fit, cx: &Context<Self>) -> Div {
+        let store = self.store.read(cx);
+        let list = col().id("pages").max_h(fit.p(400.)).overflow_y_scroll().children(store.model.pages.iter().map(|p| {
+            row()
+                .id(("page", p.id as u64))
+                .flex_none()
+                .h(fit.p(46.))
+                .px(fit.p(10.))
+                .gap(fit.p(10.))
+                .rounded(fit.p(8.))
+                .cursor_pointer()
+                .hover(|s| s.bg(ink3()))
+                .when(p.current, |d| d.bg(ink3()))
+                .child(perk(store, p.selected_perk_ids.first().copied().unwrap_or(0), fit.p(30.)))
+                .child(div().flex_1().min_w_0().truncate().text_size(fit.p(15.)).child(p.name.clone()))
+                .on_click(self.choose(Some(Intent::SelectPage(p.id)), cx))
+        }));
+        col().w(fit.p(280.)).child(list)
+    }
+
+    fn quit(&self, fit: Fit, cx: &Context<Self>) -> Div {
+        col().p(fit.p(8.)).gap(fit.p(14.)).child(bold("会受排队惩罚", fit.p(18.)).text_color(warn())).child(
+            row()
+                .gap(fit.p(8.))
+                .child(button("quit-yes", "确定退出", Tone::Danger, Some(self.choose(Some(Intent::Dodge), cx))).h(px(40.)))
+                .child(button("quit-no", "取消", Tone::Outline, Some(self.choose(None, cx))).h(px(40.))),
         )
     }
 }
 
-/// 倒计时单独成一个视图：它在动的时候，其余界面不重绘。
-pub struct Countdown {
+impl Render for Menu {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let fit = Fit::new(window);
+        let body = match self.which {
+            Which::Spell(slot) => self.spells(slot, fit, cx),
+            Which::Page => self.pages(fit, cx),
+            Which::Quit => self.quit(fit, cx),
+        };
+        let place = div().absolute().bottom(fit.p(78.)).flex();
+        let place = match self.which {
+            Which::Quit => place.right(fit.p(20.)),
+            _ => place.left_0().right_0().justify_center(),
+        };
+        let panel = div()
+            .id("menu")
+            .occlude()
+            .p(fit.p(10.))
+            .rounded(fit.p(10.))
+            .bg(ink2())
+            .border_1()
+            .border_color(ink3())
+            .shadow_lg()
+            .child(body);
+        div()
+            .id("menu-outside")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_click(self.choose(None, cx))
+            .child(place.child(enter("menu", div().child(panel.on_click(|_, _, cx| cx.stop_propagation())))))
+    }
+}
+
+// ---------------------------------------------------------------- 海斗的卡片
+
+/// 发到手的几张英雄卡片。点一下就选定，只提交一次；没成会恢复可点。
+/// 单独成一个视图：鼠标在卡片上来回时，座位和备战席不用跟着重画。
+pub struct Cards {
     store: Entity<Store>,
 }
 
-impl Countdown {
-    pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
+impl Cards {
+    fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
         Self { store }
     }
 }
 
+impl Render for Cards {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let fit = Fit::new(window);
+        let store = self.store.read(cx);
+        let model = &store.model;
+        let action = model.board.as_ref().and_then(|b| b.my_action.as_ref()).map(|a| a.id);
+        let taken = action.filter(|&id| {
+            matches!(
+                model.ops.state(OpKey::CompleteAction(id)),
+                Some(OpState::InFlight { .. } | OpState::Checking { .. } | OpState::Done)
+            )
+        });
+        let chosen = taken.and_then(|_| model.selected());
+        let top = 225. + (fit.h - 900.) / 2.;
+        // 张数按后台给的来；万一很多就缩窄，保证放得下
+        let count = model.cards.len().max(1) as f32;
+        let width = ((fit.centre - 20. * (count - 1.)) / count).min(250.);
+        row().absolute().left_0().right_0().top(fit.p(top)).justify_center().gap(fit.p(20.)).children(
+            model.cards.iter().enumerate().map(|(nth, &id)| {
+                let on = chosen == Some(id);
+                let click = (chosen.is_none() && model.can_pick(id)).then(|| act(&self.store, Intent::Take(id)));
+                let tags = model.champions.get(&id).map(|c| c.roles.iter().map(|r| text::role(r)).collect::<Vec<_>>());
+                let face = div()
+                    .id(("card", id as u64))
+                    .relative()
+                    .w(fit.p(width))
+                    .h(fit.p(375.))
+                    .rounded(fit.p(14.))
+                    .overflow_hidden()
+                    .bg(ink2())
+                    .children(store.champion_tile(id, 0).map(|i| cover(i).rounded(fit.p(14.))))
+                    .child(fade_up(ink0(), 0.05, 0.42).rounded(fit.p(14.)))
+                    .child(
+                        col()
+                            .absolute()
+                            .left(fit.p(12.))
+                            .right(fit.p(12.))
+                            .bottom(fit.p(24.))
+                            .items_center()
+                            .gap(fit.p(4.))
+                            .child(div().text_size(fit.p(15.)).text_color(fog()).child(tags.unwrap_or_default().join(" ")))
+                            .child(bold(model.champion_name(id).to_string(), fit.p(24.)).truncate().text_color(snow_hi())),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(fit.p(14.))
+                            .border(px(4.))
+                            .border_color(alpha(gold(), if on { 1. } else { 0. }))
+                            .when(click.is_some(), |d| d.group_hover("card", |s| s.border_color(snow()))),
+                    )
+                    .group("card")
+                    .when_some(click, |d, f| d.cursor_pointer().on_click(f));
+                let dim = chosen.is_some() && !on;
+                let face = div().child(face).with_animation(
+                    ("dim", id as u64 * 2 + dim as u64),
+                    Animation::new(Duration::from_millis(150)).with_max_fps(60.),
+                    move |d, t| if dim { d.opacity(1. - 0.75 * t) } else { d },
+                );
+                // 像发牌一样依次升上来，每张只播一次
+                let late = 70. * nth as f32;
+                div().relative().child(face).with_animation(
+                    ("deal", id as u64),
+                    Animation::new(Duration::from_millis(260 + late as u64)).with_max_fps(60.),
+                    move |d, t| {
+                        let t = ((t * (260. + late) - late) / 260.).clamp(0., 1.);
+                        let t = 1. - (1. - t).powi(4);
+                        d.opacity(t).top(px((1. - t) * 40.))
+                    },
+                )
+            }),
+        )
+    }
+}
+
+// ---------------------------------------------------------------- 倒计时
+
+/// 倒计时单独成一个视图：它在动的时候，其余界面不重绘。铺满整窗，但只画顶部和自己那一行的数字。
+pub struct Countdown {
+    store: Entity<Store>,
+    /// 上面盖着符文编辑，自己那一行的数字先不画
+    pub covered: bool,
+}
+
+impl Countdown {
+    pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        Self { store, covered: false }
+    }
+}
+
+fn stage_title(board: &Board) -> SharedString {
+    let picking = |act| board.allies.iter().chain(&board.enemies).any(|s| s.acting == Some(act));
+    match board.stage {
+        _ if board.form != Form::Grid => "".into(),
+        Stage::Planning => "预选英雄".into(),
+        Stage::MyBan => "轮到你禁用".into(),
+        Stage::WaitBan => "禁用进行中".into(),
+        Stage::MyPick => "轮到你选择".into(),
+        Stage::WaitPick => {
+            let ally: Vec<String> = board.allies.iter().filter(|s| s.acting.is_some()).map(|s| s.floor.to_string()).collect();
+            match () {
+                _ if !ally.is_empty() => format!("等待 {} 楼选择", ally.join("、")).into(),
+                _ if picking(Acting::Pick) => "对方正在选择".into(),
+                _ => "双方禁用已公布".into(),
+            }
+        }
+        Stage::Finalizing => "最后调整".into(),
+        Stage::Starting => "即将进入游戏".into(),
+    }
+}
+
 impl Render for Countdown {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let fit = Fit::new(window);
         let store = self.store.read(cx);
         let model = &store.model;
         let Some(board) = &model.board else { return div().into_any_element() };
-        let picking = |act| board.allies.iter().chain(&board.enemies).filter(move |s| s.acting == Some(act));
-        let title: SharedString = match board.stage {
-            Stage::Planning => "预选英雄".into(),
-            Stage::MyBan => "轮到你禁用".into(),
-            Stage::WaitBan => "禁用进行中".into(),
-            Stage::MyPick => "轮到你选择".into(),
-            Stage::WaitPick if board.form != Form::Grid => "等待队友选定".into(),
-            Stage::WaitPick => {
-                let ally: Vec<String> = board.allies.iter().filter(|s| s.acting.is_some()).map(|s| s.floor.to_string()).collect();
-                match () {
-                    _ if !ally.is_empty() => format!("等待 {} 楼选择", ally.join("、")).into(),
-                    _ if picking(Acting::Pick).next().is_some() => "对方正在选择".into(),
-                    _ => "双方禁用已公布".into(),
-                }
-            }
-            Stage::Finalizing => "最后调整".into(),
-            Stage::Starting => "即将进入游戏".into(),
-        };
+        let title = stage_title(board);
         let mine = matches!(board.stage, Stage::MyBan | Stage::MyPick);
         let tone = match board.stage {
-            Stage::MyBan => foe(),
-            _ if mine => gold(),
-            _ => fog(),
+            Stage::MyBan => foe_hi(),
+            Stage::MyPick => gold(),
+            _ => snow(),
         };
+        // 左边的条是己方，右边的是对方；谁在动作谁的条在走
+        let theirs = board.enemies.iter().any(|s| s.acting.is_some());
+        let ours = !theirs || board.allies.iter().any(|s| s.acting.is_some());
+        // 自己那一行也放一个大数字，眼睛不用来回跑
+        let seat = board.allies.iter().position(|s| s.me && s.acting.is_some()).filter(|_| mine && !self.covered);
+        let lane = board.me().is_some_and(|m| !text::position(&m.position).is_empty());
         let (now, deadline, total) = (store.now(), model.deadline, model.phase_total.max(1));
         let left = deadline.map_or(0, |d| d.saturating_sub(now));
         let face = move |left: f32| {
             let seconds = (left / 1000.).ceil() as u64;
             let urgent = mine && seconds <= 5;
-            // 最后五秒每跳一秒数字放大一瞬，只有两档字号，不逐帧重排
-            let beat = urgent && left > 0. && seconds as f32 * 1000. - left < 200.;
-            let number =
-                loud(if deadline.is_some() { seconds.to_string() } else { "—".into() }, px(if beat { 60. } else { 50. }))
-                    .w(px(62.))
-                    .text_center()
-                    .line_height(px(50.))
-                    .text_color(if urgent { foe_hi() } else { snow_hi() });
-            col()
-                .items_center()
-                .gap(px(6.))
-                .w(px(420.))
+            let text: SharedString = if deadline.is_some() { seconds.to_string() } else { "—".into() }.into();
+            let color = if urgent { foe_hi() } else { tone };
+            let share = (left / total as f32).clamp(0., 1.);
+            let bar = |right: bool, on: bool, color: gpui::Rgba| {
+                div()
+                    .w(fit.p(270.))
+                    .h(fit.p(4.))
+                    .flex()
+                    .when(!right, |d| d.justify_end())
+                    .rounded_full()
+                    .bg(alpha(fog(), 0.22))
+                    .when(on, |d| d.child(div().h_full().rounded_full().bg(color).w(relative(share))))
+            };
+            let titled = !title.is_empty();
+            div()
+                .size_full()
+                .relative()
                 .child(
-                    row()
+                    col()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top(fit.p(if titled { 16. } else { 91. }))
                         .items_center()
-                        .gap(px(14.))
-                        .child(bold(title.clone(), px(18.)).text_color(if mine { tone } else { snow() }))
-                        .child(number),
+                        .when(titled, |d| {
+                            d.child(bold(title.clone(), fit.p(26.)).line_height(fit.p(34.)).text_color(if mine {
+                                color
+                            } else {
+                                snow_hi()
+                            }))
+                        })
+                        .child(
+                            row()
+                                .child(bar(false, ours, color))
+                                .child(
+                                    bold(text.clone(), fit.p(44.))
+                                        .line_height(fit.p(50.))
+                                        .w(fit.p(100.))
+                                        .text_center()
+                                        .text_color(color),
+                                )
+                                .child(bar(true, theirs, foe())),
+                        ),
                 )
-                .child(
-                    // 从两端向中间收
-                    row().w_full().h(px(3.)).justify_center().rounded_full().bg(alpha(fog(), 0.25)).child(
-                        div()
-                            .h_full()
-                            .rounded_full()
-                            .bg(if urgent { foe() } else { tone })
-                            .w(relative((left / total as f32).clamp(0., 1.))),
-                    ),
-                )
+                .children(seat.map(|nth| {
+                    div()
+                        .absolute()
+                        .left_0()
+                        .w(fit.p(fit.side() - if lane { 50. } else { 14. }))
+                        .top(fit.p(SEAT_TOP + SEAT_STEP * nth as f32 + 28.))
+                        .text_right()
+                        .child(bold(text, fit.p(32.)).line_height(fit.p(44.)).text_color(if urgent {
+                            foe_hi()
+                        } else {
+                            snow_hi()
+                        }))
+                }))
         };
         if left == 0 {
             return face(0.).into_any_element();
@@ -878,9 +1019,25 @@ impl Render for Countdown {
         // 数字每秒变一次，条每秒只动十几个像素，10 帧时每步不到一像素，足够顺滑；到点后动画结束，不再重绘。
         let id = SharedString::from(format!("clock-{}", deadline.unwrap_or(0)));
         div()
+            .size_full()
             .with_animation(id, Animation::new(Duration::from_millis(left)).with_max_fps(10.), move |d, t| {
                 d.child(face(left as f32 * (1. - t)))
             })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_leaves_room_on_both_sides() {
+        for (w, h) in [(1240., 760.), (1440., 900.), (1920., 1080.), (2560., 1440.), (1280., 1000.)] {
+            let fit = Fit::of(w, h);
+            assert!(fit.h >= 899., "{w}x{h} 高度不够摆下稿子");
+            assert!(fit.side() * fit.k >= 290., "{w}x{h} 两侧太窄");
+            assert!(fit.lock() > SEAT_TOP + SEAT_STEP * 5.);
+        }
     }
 }
