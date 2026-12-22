@@ -76,9 +76,7 @@ mod win {
                 Diagnostics::ToolHelp::{
                     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
                 },
-                Threading::{
-                    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-                },
+                Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
             },
         },
         core::PWSTR,
@@ -103,8 +101,7 @@ mod win {
         unsafe {
             let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return found };
             let snapshot = Handle(snapshot);
-            let mut entry =
-                PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
             let mut more = Process32FirstW(snapshot.0, &mut entry).is_ok();
             while more {
                 let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
@@ -127,16 +124,18 @@ mod win {
         unsafe {
             let mut len = 0u32;
             // 第一次调用只为取得所需长度，必然返回错误码。
-            let _ = NtQueryInformationProcess(
-                process.0, PROCESS_COMMAND_LINE_INFORMATION, std::ptr::null_mut(), 0, &mut len,
-            );
+            let _ = NtQueryInformationProcess(process.0, PROCESS_COMMAND_LINE_INFORMATION, std::ptr::null_mut(), 0, &mut len);
             if len == 0 || len > 1 << 20 {
                 return None;
             }
             // 用 u64 保证 UNICODE_STRING 的对齐。
             let mut buffer = vec![0u64; (len as usize).div_ceil(8)];
             NtQueryInformationProcess(
-                process.0, PROCESS_COMMAND_LINE_INFORMATION, buffer.as_mut_ptr().cast::<c_void>(), len, &mut len,
+                process.0,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                buffer.as_mut_ptr().cast::<c_void>(),
+                len,
+                &mut len,
             )
             .ok()
             .ok()?;

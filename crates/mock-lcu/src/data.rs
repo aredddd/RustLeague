@@ -17,7 +17,7 @@ pub fn statics() -> Vec<(&'static str, Value)> {
     let path = |n: &str| -> &'static str { Box::leak(format!("{A}{n}").into_boxed_str()) };
     vec![
         (path("champion-summary.json"), Value::Array(champions())),
-        (path("perks.json"), Value::Array(load(include_str!("../data/perks.json")))),
+        (path("perks.json"), perks()),
         (path("perkstyles.json"), json!({ "schemaVersion": 2, "styles": load(include_str!("../data/styles.json")) })),
         (path("summoner-spells.json"), Value::Array(load(include_str!("../data/spells.json")))),
         (path("items.json"), Value::Array(load(include_str!("../data/items.json")))),
@@ -46,7 +46,8 @@ fn queues() -> Value {
     ])
 }
 
-pub const ALLIES: [(&str, &str); 4] = [("青山入我怀", "0317"), ("别追我没闪", "8848"), ("晚风告白", "52013"), ("打野在吃烤肉", "6666")];
+pub const ALLIES: [(&str, &str); 4] =
+    [("青山入我怀", "0317"), ("别追我没闪", "8848"), ("晚风告白", "52013"), ("打野在吃烤肉", "6666")];
 
 pub fn summoner(id: i64, name: &str, tag: &str, level: i64) -> Value {
     json!({
@@ -105,6 +106,17 @@ pub fn friend_summoner(id: i64) -> Option<Value> {
     FRIENDS.iter().find(|f| f.0 == id).map(|f| summoner(id, f.1, f.2, 80 + id % 300))
 }
 
+/// 占位说明带上真实数据里常见的标签，用来验证去标签和换行。
+fn perks() -> Value {
+    let mut list = load(include_str!("../data/perks.json"));
+    for perk in &mut list {
+        perk["shortDesc"] = json!(
+            "模拟环境的占位说明：命中敌方英雄后获得<font color='#fff'>一层效果</font>，叠满后效果增强，脱离战斗一段时间后消失。"
+        );
+    }
+    Value::Array(list)
+}
+
 pub fn ranked(lp: i64) -> Value {
     json!({ "queues": [
         { "queueType": "RANKED_SOLO_5x5", "tier": "EMERALD", "division": "II", "leaguePoints": lp, "wins": 87, "losses": 79,
@@ -137,8 +149,11 @@ pub fn dice(seed: i64, salt: i64, range: std::ops::Range<i64>) -> i64 {
 
 pub fn games(now_ms: i64) -> Vec<Value> {
     let champs: Vec<i64> = champions().iter().filter_map(|c| c["id"].as_i64()).collect();
-    let items: Vec<i64> =
-        load(include_str!("../data/items.json")).iter().filter_map(|i| i["id"].as_i64()).filter(|i| (3000..4000).contains(i)).collect();
+    let items: Vec<i64> = load(include_str!("../data/items.json"))
+        .iter()
+        .filter_map(|i| i["id"].as_i64())
+        .filter(|i| (3000..4000).contains(i))
+        .collect();
     let mut at = now_ms - 2_400_000;
     (0..20)
         .map(|n| {
@@ -178,7 +193,7 @@ pub fn games(now_ms: i64) -> Vec<Value> {
             let identities: Vec<Value> = (1..=10)
                 .map(|p| {
                     let (name, tag) = match p { 1 => ("渡口听雨".into(), "60606".to_string()), 2..=5 => { let a = ALLIES[p as usize - 2]; (a.0.to_string(), a.1.into()) } _ => (format!("对手{}号", p - 5), "0000".into()) };
-                    json!({ "participantId": p, "player": { "gameName": name, "tagLine": tag, "summonerId": if p == 1 { ME } else { 9000 + p }, "puuid": format!("p{p}"), "profileIcon": 20 + p } })
+                    json!({ "participantId": p, "player": { "gameName": name, "tagLine": tag, "summonerId": if p == 1 { ME } else { 9000 + p }, "puuid": if p == 1 { format!("00000000-0000-4000-8000-{ME:012}") } else { format!("p{p}") }, "profileIcon": 20 + p } })
                 })
                 .collect();
             let team = |t: i64, w: bool| json!({ "teamId": t, "win": if w { "Win" } else { "Fail" }, "towerKills": dice(id, t, 1..11), "dragonKills": dice(id, t + 1, 0..5), "baronKills": dice(id, t + 2, 0..2), "bans": [] });

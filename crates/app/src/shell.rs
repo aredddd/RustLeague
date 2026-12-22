@@ -1,0 +1,189 @@
+//! 应用层：窗口的打开与关闭、托盘、和看门狗的配合。
+
+use std::sync::Arc;
+
+use flow::{Intent, UxMode};
+use gpui::{
+    App, AppContext, Bounds, Entity, Global, Subscription, TitlebarOptions, WindowBounds, WindowHandle, WindowOptions, point, px,
+    size,
+};
+use lcu::{Engine, discover::ProcessSource, engine::EngineConfig};
+use tray_icon::{
+    Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+    menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
+};
+
+use crate::{
+    root::Root,
+    store::{Store, WindowRequest},
+    watchdog::Watchdog,
+};
+
+struct Shell {
+    store: Entity<Store>,
+    window: Option<WindowHandle<Root>>,
+    /// 缩到托盘前的位置，回来时还在原处
+    bounds: Option<WindowBounds>,
+    _tray: Option<TrayIcon>,
+    _watch: Vec<Subscription>,
+}
+
+impl Global for Shell {}
+
+enum TrayAction {
+    Open,
+    Official,
+    Quit,
+}
+
+pub fn launch(source: Arc<dyn ProcessSource>, cx: &mut App) {
+    crate::init(cx);
+    let dog = Watchdog::spawn();
+    let teller = dog.clone();
+    let (engine, events) = Engine::spawn(EngineConfig {
+        source,
+        wanted: flow::model::wanted,
+        on_credentials: Box::new(move |c| teller.credentials(c)),
+    });
+    let store = cx.new(|cx| Store::new(engine, events, cx));
+    let watch = vec![
+        cx.subscribe(&store, |_, request, cx| match request {
+            WindowRequest::Show => show(cx),
+            WindowRequest::Hide => hide(cx),
+        }),
+        cx.observe(&store, move |store, cx| {
+            dog.set_ours(matches!(store.read(cx).model.ux.mode, UxMode::Ours | UxMode::GaveUp));
+        }),
+    ];
+    let tray = tray(cx).inspect_err(|e| eprintln!("托盘图标创建失败：{e}")).ok();
+    cx.set_global(Shell { store, window: None, bounds: None, _tray: tray, _watch: watch });
+    show(cx);
+}
+
+pub fn show(cx: &mut App) {
+    let shell = cx.global::<Shell>();
+    if let Some(window) = shell.window
+        && window.update(cx, |_, window, _| window.activate_window()).is_ok()
+    {
+        cx.activate(true);
+        return;
+    }
+    let shell = cx.global::<Shell>();
+    let (store, saved) = (shell.store.clone(), shell.bounds);
+    let options = WindowOptions {
+        window_bounds: Some(
+            saved.unwrap_or_else(|| WindowBounds::Windowed(Bounds::centered(None, size(px(1440.), px(900.)), cx))),
+        ),
+        window_min_size: Some(size(px(1240.), px(760.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("轻端".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(16.), px(16.))),
+        }),
+        ..Default::default()
+    };
+    let opened = cx.open_window(options, move |window, cx| {
+        window.on_window_should_close(cx, |_, cx| {
+            // 用户点关闭就是退出；官方界面由看门狗恢复
+            cx.quit();
+            true
+        });
+        cx.new(|cx| Root::new(store, cx))
+    });
+    cx.spawn(async move |cx| match opened.await {
+        Ok(window) => cx.update(|cx| {
+            cx.global_mut::<Shell>().window = Some(window);
+            cx.activate(true);
+        }),
+        Err(e) => {
+            eprintln!("窗口打开失败：{e}");
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
+}
+
+/// 进入对局：窗口整个关掉，图片全部释放，只剩后台连接和托盘图标。
+fn hide(cx: &mut App) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        // 游戏由后台拉起，提前允许它把自己放到最前面。
+        use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    if let Some(window) = cx.global_mut::<Shell>().window.take() {
+        let bounds = window
+            .update(cx, |_, window, _| {
+                let bounds = window.window_bounds();
+                window.remove_window();
+                bounds
+            })
+            .ok();
+        cx.global_mut::<Shell>().bounds = bounds;
+    }
+    let store = cx.global::<Shell>().store.clone();
+    cx.defer(move |cx| store.update(cx, |s, cx| s.release_pictures(cx)));
+}
+
+fn tray(cx: &mut App) -> anyhow::Result<TrayIcon> {
+    let menu = Menu::new();
+    let open = MenuItem::new("打开轻端", true, None);
+    let official = MenuItem::new("切回官方界面", true, None);
+    let quit = MenuItem::new("退出并恢复官方界面", true, None);
+    menu.append_items(&[&open, &official, &PredefinedMenuItem::separator(), &quit])?;
+
+    let (tx, rx) = async_channel::unbounded();
+    let from_menu = tx.clone();
+    let (open, official, quit) = (open.id().clone(), official.id().clone(), quit.id().clone());
+    MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
+        let action = match e.id {
+            id if id == open => TrayAction::Open,
+            id if id == official => TrayAction::Official,
+            id if id == quit => TrayAction::Quit,
+            _ => return,
+        };
+        let _ = from_menu.try_send(action);
+    })));
+    TrayIconEvent::set_event_handler(Some(move |e| {
+        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+            let _ = tx.try_send(TrayAction::Open);
+        }
+    }));
+    cx.spawn(async move |cx| {
+        while let Ok(action) = rx.recv().await {
+            cx.update(|cx| match action {
+                TrayAction::Open => show(cx),
+                TrayAction::Official => {
+                    let store = cx.global::<Shell>().store.clone();
+                    store.update(cx, |s, cx| s.act(Intent::HandBack, cx));
+                }
+                TrayAction::Quit => cx.quit(),
+            });
+        }
+    })
+    .detach();
+    Ok(TrayIconBuilder::new()
+        .with_tooltip("轻端")
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .with_icon(icon()?)
+        .build()?)
+}
+
+/// 自绘图标：一枚纸色棋子，右下缺一角朱砂。
+fn icon() -> anyhow::Result<Icon> {
+    const N: u32 = 32;
+    let mut pixels = Vec::with_capacity((N * N * 4) as usize);
+    for y in 0..N {
+        for x in 0..N {
+            let distance = |cx: f32, cy: f32, r: f32| {
+                (r - ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt() + 0.5).clamp(0., 1.)
+            };
+            let (disc, cut, dot) = (distance(14.5, 14.5, 13.5), distance(24., 24., 8.5), distance(24., 24., 6.));
+            let paper = disc * (1. - cut);
+            let mix = |a: f32, b: f32| if paper + dot > 0. { ((a * paper + b * dot) / (paper + dot)) as u8 } else { 0 };
+            pixels.extend([mix(236., 228.), mix(229., 91.), mix(213., 66.), ((paper + dot).min(1.) * 255.) as u8]);
+        }
+    }
+    Ok(Icon::from_rgba(pixels, N, N)?)
+}

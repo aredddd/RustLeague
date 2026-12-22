@@ -95,8 +95,7 @@ impl LcuHttp {
 
     async fn open(&self) -> Result<Sender, HttpError> {
         let io = TokioIo::new(self.open_tls().await?);
-        let (sender, conn) =
-            hyper::client::conn::http1::handshake(io).await.map_err(|_| HttpError::NotSent)?;
+        let (sender, conn) = hyper::client::conn::http1::handshake(io).await.map_err(|_| HttpError::NotSent)?;
         tokio::spawn(conn);
         Ok(sender)
     }
@@ -262,9 +261,16 @@ impl ServerCertVerifier for LoopbackOnly {
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         use SignatureScheme::*;
         vec![
-            RSA_PKCS1_SHA1, RSA_PKCS1_SHA256, RSA_PKCS1_SHA384, RSA_PKCS1_SHA512,
-            RSA_PSS_SHA256, RSA_PSS_SHA384, RSA_PSS_SHA512,
-            ECDSA_NISTP256_SHA256, ECDSA_NISTP384_SHA384, ED25519,
+            RSA_PKCS1_SHA1,
+            RSA_PKCS1_SHA256,
+            RSA_PKCS1_SHA384,
+            RSA_PKCS1_SHA512,
+            RSA_PSS_SHA256,
+            RSA_PSS_SHA384,
+            RSA_PSS_SHA512,
+            ECDSA_NISTP256_SHA256,
+            ECDSA_NISTP384_SHA384,
+            ED25519,
         ]
     }
 }

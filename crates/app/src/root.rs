@@ -1,0 +1,255 @@
+//! 外壳：顶栏、按阶段切换屏幕、浮层与提示。
+
+use flow::{Intent, OpKey, Phase, UxMode, model::ToastKind};
+use gpui::{AnyElement, Context, Entity, IntoElement, Render, Window, WindowControlArea, div, prelude::*, px};
+
+use crate::{
+    after::After, champ::ChampSelect, history::History, lobby::LobbyView, ready::ReadyCheck, social::Social, store::Store, text,
+    theme::*, widgets::*,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Lobby,
+    History,
+}
+
+pub struct Root {
+    store: Entity<Store>,
+    pub champ: Entity<ChampSelect>,
+    pub social: Entity<Social>,
+    lobby: Entity<LobbyView>,
+    history: Entity<History>,
+    after: Entity<After>,
+    ready: Entity<ReadyCheck>,
+    tab: Tab,
+}
+
+impl Root {
+    pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        Self {
+            champ: cx.new(|cx| ChampSelect::new(store.clone(), cx)),
+            social: cx.new(|cx| Social::new(store.clone(), cx)),
+            lobby: cx.new(|cx| LobbyView::new(store.clone(), cx)),
+            history: cx.new(|cx| History::new(store.clone(), cx)),
+            after: cx.new(|cx| After::new(store.clone(), cx)),
+            ready: cx.new(|cx| ReadyCheck::new(store.clone(), cx)),
+            tab: Tab::Lobby,
+            store,
+        }
+    }
+
+    pub fn show(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.tab = tab;
+        if tab == Tab::History {
+            self.history.update(cx, |h, cx| h.refresh(cx));
+        }
+        cx.notify();
+    }
+
+    fn act(&self, intent: Intent) -> Click {
+        let store = self.store.clone();
+        Box::new(move |_, _, cx| store.update(cx, |s, cx| s.act(intent.clone(), cx)))
+    }
+
+    fn top_bar(&self, tabs: bool, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+        let model = &self.store.read(cx).model;
+        let tab = |label: &'static str, which: Tab| {
+            let on = self.tab == which;
+            row()
+                .id(label)
+                .h_full()
+                .px(px(14.))
+                .relative()
+                .cursor_pointer()
+                .child(display(label, px(18.)).text_color(if on { paper_hi() } else { mist() }))
+                .hover(|s| s.opacity(0.8))
+                .when(on, |d| d.child(div().absolute().left(px(14.)).right(px(14.)).bottom_0().h(px(2.)).bg(paper())))
+                .on_click(cx.listener(move |this, _, _, cx| this.show(which, cx)))
+        };
+        let official = matches!(model.ux.mode, UxMode::Official | UxMode::GaveUp);
+        let hand_back = button(
+            "official",
+            if model.ops.busy(OpKey::LaunchUx) { "正在打开…" } else { "切回官方界面" },
+            Tone::Outline,
+            (model.connected && !model.ops.busy(OpKey::LaunchUx)).then(|| self.act(Intent::HandBack)),
+        )
+        .h(px(30.));
+        row()
+            .h(TOP_BAR)
+            .flex_none()
+            .bg(ink0())
+            .window_control_area(WindowControlArea::Drag)
+            .when(cfg!(target_os = "macos") && !window.is_fullscreen(), |d| d.pl(px(84.)))
+            .when(!cfg!(target_os = "macos"), |d| d.pl(PAD))
+            .child(display("轻端", px(21.)).text_color(paper_hi()).pr(px(18.)))
+            .when(tabs, |d| d.child(tab("大厅", Tab::Lobby)).child(tab("战绩", Tab::History)))
+            .child(div().flex_1())
+            .children(model.me.as_ref().filter(|_| model.connected).map(|m| {
+                let rank = model.ranked.queues.iter().find(|r| r.queue_type == "RANKED_SOLO_5x5");
+                row()
+                    .gap(px(10.))
+                    .pr(px(16.))
+                    .text_size(px(13.))
+                    .child(m.name().to_string())
+                    .children(rank.map(|r| note(format!("{} {}", text::rank(&r.tier, &r.division), r.league_points))))
+            }))
+            .when(official && model.connected, |d| {
+                let label = if model.ux.mode == UxMode::Official { "关掉官方界面" } else { "再试着关掉官方界面" };
+                d.child(button("take-over", label, Tone::Paper, Some(self.act(Intent::TakeOver))).h(px(30.)).mr(px(8.)))
+            })
+            .child(hand_back)
+            .child(div().w(px(12.)))
+            .when(cfg!(target_os = "windows"), |d| d.children(window_buttons(window)))
+    }
+
+    fn connecting(&self, cx: &Context<Self>) -> AnyElement {
+        let model = &self.store.read(cx).model;
+        let steps = [("打开客户端", model.client_running), ("连上后台", model.connected), ("登录完成", model.me.is_some())];
+        let now = steps.iter().position(|s| !s.1).unwrap_or(steps.len());
+        let (title, detail) = match now {
+            _ if model.ux_unreadable && !model.connected => {
+                ("权限不够", "客户端是以管理员身份运行的，轻端也要用管理员身份才能连上它")
+            }
+            0 if model.ever_connected => ("客户端已退出", "重新用 WeGame 启动后会自动连上"),
+            0 => ("等你打开游戏", "用 WeGame 照常启动英雄联盟并登录，这里会自动接上"),
+            1 => ("正在连接", "客户端已经在运行，通常几秒就好"),
+            _ => ("等待登录", "登录完成后自动进入大厅"),
+        };
+        let elevate = (model.ux_unreadable && !model.connected).then(|| {
+            row().pt(px(20.)).child(hero_button(
+                "elevate",
+                "以管理员身份重新打开",
+                Tone::Paper,
+                crate::elevate::available()
+                    .then(|| Box::new(|_: &_, _: &mut _, cx: &mut gpui::App| crate::elevate::relaunch(cx)) as Click),
+            ))
+        });
+        col()
+            .size_full()
+            .justify_center()
+            .px(px(96.))
+            .gap(px(14.))
+            .child(display(title, px(72.)).text_color(paper_hi()))
+            .child(div().text_size(size::LEAD).text_color(fog()).child(detail))
+            .children(elevate)
+            .child(row().pt(px(44.)).gap(px(28.)).children(steps.iter().enumerate().map(|(i, (label, done))| {
+                let tint = if *done {
+                    celadon()
+                } else if i == now {
+                    paper()
+                } else {
+                    mist()
+                };
+                col()
+                    .w(px(180.))
+                    .gap(px(10.))
+                    .child(div().h(px(3.)).rounded_full().bg(if *done || i == now { tint } else { ink3() }))
+                    .child(div().text_size(px(13.)).text_color(tint).child(*label))
+            })))
+            .into_any_element()
+    }
+
+    fn toasts(&self, above: f32, cx: &Context<Self>) -> impl IntoElement {
+        let model = &self.store.read(cx).model;
+        col().absolute().bottom(px(above)).left_0().right_0().items_center().gap(px(8.)).children(model.toasts.iter().map(|t| {
+            let bad = t.kind == ToastKind::Error;
+            let dismiss = self.act(Intent::DismissToast(t.id));
+            enter(
+                ("toast", t.id),
+                div().child(
+                    row()
+                        .id(("toast-body", t.id))
+                        .max_w(px(640.))
+                        .min_h(px(44.))
+                        .py(px(10.))
+                        .px(px(18.))
+                        .gap(px(12.))
+                        .rounded(RADIUS)
+                        .shadow_lg()
+                        .occlude()
+                        .cursor_pointer()
+                        .bg(if bad { cinnabar() } else { paper() })
+                        .text_color(if bad { paper_hi() } else { ink0() })
+                        .child(t.text.clone())
+                        .on_click(dismiss),
+                ),
+            )
+        }))
+    }
+}
+
+/// Windows 自绘标题栏按钮。图形用两三条线拼出来，不依赖图标字体。
+fn window_buttons(window: &Window) -> Vec<AnyElement> {
+    let glyph = |s: &'static str| div().text_size(px(13.)).child(s);
+    let cell = |area: WindowControlArea, close: bool, inner: gpui::Div| {
+        row()
+            .id(match area {
+                WindowControlArea::Min => "min",
+                WindowControlArea::Max => "max",
+                _ => "close",
+            })
+            .window_control_area(area)
+            .occlude()
+            .w(px(46.))
+            .h_full()
+            .justify_center()
+            .text_color(fog())
+            .hover(move |s| if close { s.bg(cinnabar()).text_color(paper_hi()) } else { s.bg(ink2()).text_color(paper()) })
+            .child(inner)
+            .into_any_element()
+    };
+    let max = if window.is_maximized() { "❐" } else { "☐" };
+    vec![
+        cell(WindowControlArea::Min, false, glyph("—")),
+        cell(WindowControlArea::Max, false, glyph(max)),
+        cell(WindowControlArea::Close, true, glyph("✕")),
+    ]
+}
+
+impl Render for Root {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let model = &self.store.read(cx).model;
+        let live = model.connected && model.me.is_some();
+        let busy = matches!(
+            model.phase,
+            Phase::GameStart
+                | Phase::InGame
+                | Phase::Reconnect
+                | Phase::WaitingForStats
+                | Phase::PreEndOfGame
+                | Phase::EndOfGame
+                | Phase::Failed
+        );
+        let selecting = live && model.board.is_some();
+        let home = live && !selecting && !busy;
+        let ready = live && ReadyCheck::visible(self.store.read(cx));
+        let body: AnyElement = match () {
+            _ if !live => self.connecting(cx),
+            _ if selecting => self.champ.clone().into_any_element(),
+            _ if busy => self.after.clone().into_any_element(),
+            _ => div()
+                .flex()
+                .size_full()
+                .child(div().flex_1().min_w_0().h_full().map(|d| match self.tab {
+                    Tab::Lobby => d.child(self.lobby.clone()),
+                    Tab::History => d.child(self.history.clone()),
+                }))
+                .child(self.social.clone())
+                .into_any_element(),
+        };
+        col()
+            .size_full()
+            .relative()
+            .bg(ink0())
+            .text_color(paper())
+            .font_family(BODY)
+            .text_size(size::BODY)
+            .child(self.top_bar(home, window, cx))
+            .child(div().flex_1().min_h_0().child(body))
+            .when(ready, |d| d.child(self.ready.clone()))
+            // 不能盖住底部的锁定、开始等主操作
+            .child(self.toasts(if selecting || home { 152. } else { 100. }, cx))
+    }
+}

@@ -79,9 +79,13 @@ impl OpKey {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpState {
-    InFlight { since: Millis },
+    InFlight {
+        since: Millis,
+    },
     /// 结果未知，正在核对。
-    Checking { since: Millis },
+    Checking {
+        since: Millis,
+    },
     Done,
     Failed(String),
 }

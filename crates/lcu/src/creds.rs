@@ -31,10 +31,8 @@ fn arg(line: &str, key: &str) -> Option<String> {
         let at = from + i;
         let boundary = line[..at].chars().next_back().is_none_or(|c| c.is_whitespace() || c == '"');
         if boundary {
-            let value: String = line[at + key.len()..]
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-                .collect();
+            let value: String =
+                line[at + key.len()..].chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
             return (!value.is_empty()).then_some(value);
         }
         from = at + key.len();

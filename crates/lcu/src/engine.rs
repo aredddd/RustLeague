@@ -15,10 +15,20 @@ use crate::{
 #[derive(Clone, Debug)]
 pub enum Command {
     /// 读一个资源。`rev` 原样带回，用来判断结果是否已经过时。
-    Fetch { uri: String, rev: u64 },
+    Fetch {
+        uri: String,
+        rev: u64,
+    },
     /// 写请求，只发一次。`op` 原样带回。
-    Send { op: u64, method: Method, path: String, body: Option<Value> },
-    Asset { path: String },
+    Send {
+        op: u64,
+        method: Method,
+        path: String,
+        body: Option<Value>,
+    },
+    Asset {
+        path: String,
+    },
     /// 调整检测官方界面的频率（对局中放慢）。
     PollEvery(Duration),
     Shutdown,
@@ -37,12 +47,14 @@ pub enum EngineEvent {
     Asset { path: String, result: Result<Bytes, HttpError> },
 }
 
+pub type CredentialsHook = Box<dyn Fn(Option<&Credentials>) + Send>;
+
 pub struct EngineConfig {
     pub source: Arc<dyn ProcessSource>,
     /// 只有返回 true 的事件才会解析并转发。
     pub wanted: fn(&str) -> bool,
     /// 凭证变化时回调，用于通知看门狗进程。
-    pub on_credentials: Box<dyn Fn(Option<&Credentials>) + Send>,
+    pub on_credentials: CredentialsHook,
 }
 
 #[derive(Clone)]
@@ -93,11 +105,7 @@ enum Flow {
 }
 
 impl Worker {
-    fn new(
-        config: EngineConfig,
-        commands: async_channel::Receiver<Command>,
-        events: async_channel::Sender<EngineEvent>,
-    ) -> Self {
+    fn new(config: EngineConfig, commands: async_channel::Receiver<Command>, events: async_channel::Sender<EngineEvent>) -> Self {
         Self {
             config,
             commands,
@@ -235,9 +243,6 @@ async fn connect(creds: &Credentials) -> Option<(Arc<LcuHttp>, LcuSocket)> {
 
 /// 供看门狗和异常退出时使用：阻塞地请求后台重新打开官方界面。
 pub fn restore_official_ux(creds: &Credentials) -> Result<(), HttpError> {
-    let runtime =
-        tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| HttpError::NotSent)?;
-    runtime.block_on(async {
-        LcuHttp::new(creds).send_once(Method::Post, "/riotclient/launch-ux", None).await.map(drop)
-    })
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| HttpError::NotSent)?;
+    runtime.block_on(async { LcuHttp::new(creds).send_once(Method::Post, "/riotclient/launch-ux", None).await.map(drop) })
 }

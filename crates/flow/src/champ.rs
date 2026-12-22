@@ -128,8 +128,7 @@ impl Board {
             let committed = pick.is_some_and(|a| a.completed);
             // 自定义、大乱斗等没有选择动作的模式，后台直接给出英雄，视为已定。
             let locked = m.champion_id > 0 && (committed || pick.is_none());
-            let champion =
-                [m.champion_id, hovering, m.champion_pick_intent].into_iter().find(|&id| id > 0).unwrap_or(0);
+            let champion = [m.champion_id, hovering, m.champion_pick_intent].into_iter().find(|&id| id > 0).unwrap_or(0);
             let me = ally && m.cell_id == s.local_player_cell_id;
             Seat {
                 cell: m.cell_id,
@@ -213,14 +212,10 @@ fn swaps_with(s: &ChampSelectSession, cell: i64) -> Vec<Swap> {
             Some(Swap { kind, id: c.id, state })
         })
     };
-    [
-        pick(SwapKind::Champion, &s.trades),
-        pick(SwapKind::Order, &s.pick_order_swaps),
-        pick(SwapKind::Position, &s.position_swaps),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
+    [pick(SwapKind::Champion, &s.trades), pick(SwapKind::Order, &s.pick_order_swaps), pick(SwapKind::Position, &s.position_swaps)]
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// 倒计时换算成本机单调时钟上的截止时刻。
@@ -265,7 +260,10 @@ mod tests {
 
     #[test]
     fn planning_targets_my_future_pick() {
-        let b = Board::build(&session("PLANNING", vec![vec![action(1, 1, "ban", 0, false, false)], vec![action(9, 1, "pick", 0, false, false)]]));
+        let b = Board::build(&session(
+            "PLANNING",
+            vec![vec![action(1, 1, "ban", 0, false, false)], vec![action(9, 1, "pick", 0, false, false)]],
+        ));
         assert_eq!(b.stage, Stage::Planning);
         assert_eq!(b.hover_target.unwrap().id, 9);
         assert!(b.my_action.is_none());
@@ -273,10 +271,16 @@ mod tests {
 
     #[test]
     fn my_ban_then_my_pick() {
-        let b = Board::build(&session("BAN_PICK", vec![vec![action(1, 1, "ban", 33, false, true)], vec![action(9, 1, "pick", 0, false, false)]]));
+        let b = Board::build(&session(
+            "BAN_PICK",
+            vec![vec![action(1, 1, "ban", 33, false, true)], vec![action(9, 1, "pick", 0, false, false)]],
+        ));
         assert_eq!((b.stage, b.my_action.as_ref().unwrap().id), (Stage::MyBan, 1));
         assert_eq!(b.me().unwrap().ban_hover, 33);
-        let b = Board::build(&session("BAN_PICK", vec![vec![action(1, 1, "ban", 33, true, false)], vec![action(9, 1, "pick", 0, false, true)]]));
+        let b = Board::build(&session(
+            "BAN_PICK",
+            vec![vec![action(1, 1, "ban", 33, true, false)], vec![action(9, 1, "pick", 0, false, true)]],
+        ));
         assert_eq!(b.stage, Stage::MyPick);
         assert_eq!(b.ally_bans, [33]);
         assert!(b.taken(33));
@@ -321,7 +325,12 @@ mod tests {
 
     #[test]
     fn deadline_corrects_small_lag_only() {
-        let t = Timer { adjusted_time_left_in_phase: 30_000.0, internal_now_in_epoch_ms: 1_000_000.0, total_time_in_phase: 30_000.0, ..Default::default() };
+        let t = Timer {
+            adjusted_time_left_in_phase: 30_000.0,
+            internal_now_in_epoch_ms: 1_000_000.0,
+            total_time_in_phase: 30_000.0,
+            ..Default::default()
+        };
         assert_eq!(deadline(&t, 1_002_000.0, 500), Some(28_500));
         assert_eq!(deadline(&t, 9_000_000.0, 500), Some(30_500), "时钟差太大时不修正");
         assert_eq!(deadline(&t, 900_000.0, 500), Some(30_500));

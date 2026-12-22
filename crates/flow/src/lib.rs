@@ -9,8 +9,8 @@ pub mod ux;
 
 pub use champ::{Board, Seat, Stage, SwapKind};
 pub use model::{Effect, Intent, Model, Phase, Toast, ToastKind, wanted};
-pub use runes::RuneDraft;
 pub use ops::{OpKey, OpState, Ops};
+pub use runes::RuneDraft;
 pub use ux::{UxGuard, UxMode};
 
 /// 单调时钟毫秒。与墙上时间分开，避免系统改时间影响倒计时。

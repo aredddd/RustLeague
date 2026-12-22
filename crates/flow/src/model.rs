@@ -51,8 +51,19 @@ pub mod uri {
 /// 事件流里只解析这些前缀，其余（商城、战利品、任务等）直接丢弃。
 pub fn wanted(u: &str) -> bool {
     const PREFIXES: [&str; 13] = [
-        uri::PHASE, uri::ME, uri::LOBBY, uri::INVITES, uri::SEARCH, uri::READY, uri::FRIENDS, uri::CONVERSATIONS,
-        uri::CHAT_ME, uri::RANKED, uri::LP_CHANGE, uri::EOG, uri::HONOR_STEP,
+        uri::PHASE,
+        uri::ME,
+        uri::LOBBY,
+        uri::INVITES,
+        uri::SEARCH,
+        uri::READY,
+        uri::FRIENDS,
+        uri::CONVERSATIONS,
+        uri::CHAT_ME,
+        uri::RANKED,
+        uri::LP_CHANGE,
+        uri::EOG,
+        uri::HONOR_STEP,
     ];
     const EXACT: [&str; 6] = [uri::SESSION, uri::PICKABLE, uri::BANNABLE, uri::SKINS, uri::PAGES, uri::PERK_INVENTORY];
     EXACT.contains(&u) || PREFIXES.iter().any(|p| u.starts_with(p))
@@ -102,8 +113,16 @@ impl Phase {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
-    Fetch { uri: String, rev: u64 },
-    Send { op: u64, method: Method, path: String, body: Option<Value> },
+    Fetch {
+        uri: String,
+        rev: u64,
+    },
+    Send {
+        op: u64,
+        method: Method,
+        path: String,
+        body: Option<Value>,
+    },
     /// 检测官方界面的间隔（毫秒）
     Poll(u64),
     /// 游戏已拉起：关掉窗口，缩到托盘
@@ -119,7 +138,9 @@ pub enum Intent {
     HandBack,
     CreateQueue(i64),
     /// 自定义房间，参数为是否征召（有禁用环节）
-    CreateCustom { draft: bool },
+    CreateCustom {
+        draft: bool,
+    },
     StartCustom,
     LeaveLobby,
     Positions(String, String),
@@ -129,19 +150,32 @@ pub enum Intent {
     Decline,
     Hover(i64),
     Lock,
-    Swap { kind: SwapKind, id: i64, verb: &'static str },
+    Swap {
+        kind: SwapKind,
+        id: i64,
+        verb: &'static str,
+    },
     Bench(i64),
-    Spell { slot: usize, id: i64 },
+    Spell {
+        slot: usize,
+        id: i64,
+    },
     Skin(i64),
     SelectPage(i64),
     SavePage(RuneDraft),
     DeletePage(i64),
     Dodge,
-    Chat { conversation: String, body: String },
+    Chat {
+        conversation: String,
+        body: String,
+    },
     OpenChat(String),
     CloseChat,
     InviteFriend(i64),
-    AnswerInvite { id: String, accept: bool },
+    AnswerInvite {
+        id: String,
+        accept: bool,
+    },
     Kick(i64),
     SkipHonor,
     PlayAgain,
@@ -255,8 +289,20 @@ impl Model {
                 self.connected = true;
                 self.ever_connected = true;
                 for u in [
-                    uri::PHASE, uri::ME, uri::LOBBY, uri::INVITES, uri::SEARCH, uri::READY, uri::SESSION, uri::FRIENDS,
-                    uri::CONVERSATIONS, uri::CHAT_ME, uri::RANKED, uri::PAGES, uri::PERK_INVENTORY, uri::EOG,
+                    uri::PHASE,
+                    uri::ME,
+                    uri::LOBBY,
+                    uri::INVITES,
+                    uri::SEARCH,
+                    uri::READY,
+                    uri::SESSION,
+                    uri::FRIENDS,
+                    uri::CONVERSATIONS,
+                    uri::CHAT_ME,
+                    uri::RANKED,
+                    uri::PAGES,
+                    uri::PERK_INVENTORY,
+                    uri::EOG,
                 ] {
                     self.fetch(u, &mut fx);
                 }
@@ -275,9 +321,7 @@ impl Model {
                 }
                 match result {
                     Ok(value) => self.resource(&uri, Some(value), now, epoch_ms, true, &mut fx),
-                    Err(HttpError::Status { status: 404, .. }) => {
-                        self.resource(&uri, None, now, epoch_ms, true, &mut fx)
-                    }
+                    Err(HttpError::Status { status: 404, .. }) => self.resource(&uri, None, now, epoch_ms, true, &mut fx),
                     Err(e) if uri == uri::HISTORY => self.history_error = Some(e.to_string()),
                     Err(e) if uri.starts_with(uri::GAME) => self.error(format!("对局详情读取失败：{e}"), now),
                     Err(_) if STATIC.contains(&uri.as_str()) => self.static_retry = Some(now + 2_000),
@@ -321,8 +365,12 @@ impl Model {
 
     fn fetch_static(&self, fx: &mut Effects) {
         let missing = [
-            self.champions.is_empty(), self.spells.is_empty(), self.perks.is_empty(), self.styles.is_empty(),
-            self.items.is_empty(), self.queues.is_empty(),
+            self.champions.is_empty(),
+            self.spells.is_empty(),
+            self.perks.is_empty(),
+            self.styles.is_empty(),
+            self.items.is_empty(),
+            self.queues.is_empty(),
         ];
         for (u, _) in STATIC.iter().zip(missing).filter(|(_, m)| *m) {
             self.fetch(u, fx);
@@ -345,9 +393,10 @@ impl Model {
             }
             uri::LOBBY => {
                 self.lobby = self.take(data, now);
-                let ids = self.lobby.iter().flat_map(|l| {
-                    l.members.iter().chain(&l.game_config.custom_team100).chain(&l.game_config.custom_team200)
-                });
+                let ids = self
+                    .lobby
+                    .iter()
+                    .flat_map(|l| l.members.iter().chain(&l.game_config.custom_team100).chain(&l.game_config.custom_team200));
                 let ids: Vec<i64> = ids.filter(|m| !m.is_bot).map(|m| m.summoner_id).collect();
                 self.need_summoners(&ids, fx);
             }
@@ -386,7 +435,9 @@ impl Model {
                 self.can_add_page = self.take::<PerkInventory>(data, now).is_some_and(|i| i.can_add_custom_page)
             }
             uri::EOG => self.eog = self.take::<EndOfGame>(data, now).filter(|e| e.game_id > 0),
-            uri::HONOR_STEP => self.honor_step = self.take::<PreEndOfGameStep>(data, now).map(|s| s.name).filter(|n| !n.is_empty()),
+            uri::HONOR_STEP => {
+                self.honor_step = self.take::<PreEndOfGameStep>(data, now).map(|s| s.name).filter(|n| !n.is_empty())
+            }
             uri::HISTORY => {
                 self.history_error = None;
                 self.history = self.take::<MatchHistory>(data, now).map(|h| {
@@ -700,7 +751,14 @@ impl Model {
                 if let Some((action, champion)) = self.lock_target() {
                     self.hover_next = None;
                     let body = json!({ "championId": champion, "completed": true, "type": action.kind });
-                    self.request(OpKey::CompleteAction(action.id), Method::Patch, &format!("{CS}/actions/{}", action.id), Some(body), now, f);
+                    self.request(
+                        OpKey::CompleteAction(action.id),
+                        Method::Patch,
+                        &format!("{CS}/actions/{}", action.id),
+                        Some(body),
+                        now,
+                        f,
+                    );
                 }
             }
             Intent::Swap { kind, id, verb } => {
@@ -719,10 +777,17 @@ impl Model {
                     self.request(OpKey::Spells, Method::Patch, &format!("{CS}/my-selection"), Some(body), now, f);
                 }
             }
-            Intent::Skin(id) => {
-                self.request(OpKey::Skin, Method::Patch, &format!("{CS}/my-selection"), Some(json!({ "selectedSkinId": id })), now, f)
+            Intent::Skin(id) => self.request(
+                OpKey::Skin,
+                Method::Patch,
+                &format!("{CS}/my-selection"),
+                Some(json!({ "selectedSkinId": id })),
+                now,
+                f,
+            ),
+            Intent::SelectPage(id) => {
+                self.request(OpKey::SelectPage, Method::Put, "/lol-perks/v1/currentpage", Some(json!(id)), now, f)
             }
-            Intent::SelectPage(id) => self.request(OpKey::SelectPage, Method::Put, "/lol-perks/v1/currentpage", Some(json!(id)), now, f),
             Intent::SavePage(draft) => {
                 if !draft.complete() {
                     self.error("符文还没选满，不能保存".into(), now);
@@ -739,7 +804,9 @@ impl Model {
                     self.post(OpKey::SavePage, uri::PAGES, Some(body), now, f);
                 }
             }
-            Intent::DeletePage(id) => self.request(OpKey::DeletePage, Method::Delete, &format!("{}/{id}", uri::PAGES), None, now, f),
+            Intent::DeletePage(id) => {
+                self.request(OpKey::DeletePage, Method::Delete, &format!("{}/{id}", uri::PAGES), None, now, f)
+            }
             Intent::Dodge => {
                 // 正式对局沿用 LeagueAkari 在国服可用的退出方式。
                 if self.session.as_ref().is_some_and(|s| s.is_custom_game) {
@@ -762,7 +829,13 @@ impl Model {
                         "body": body, "fromId": id, "fromPid": "", "fromSummonerId": id, "id": conversation,
                         "isHistorical": false, "timestamp": "", "type": "chat"
                     });
-                    self.post(OpKey::Chat(self.chat_seq), &format!("{}/{conversation}/messages", uri::CONVERSATIONS), Some(message), now, f);
+                    self.post(
+                        OpKey::Chat(self.chat_seq),
+                        &format!("{}/{conversation}/messages", uri::CONVERSATIONS),
+                        Some(message),
+                        now,
+                        f,
+                    );
                 }
             }
             Intent::OpenChat(id) => {
@@ -773,9 +846,13 @@ impl Model {
                 self.open_chat = Some(id);
             }
             Intent::CloseChat => self.open_chat = None,
-            Intent::InviteFriend(id) => {
-                self.post(OpKey::Invite(id), &format!("{}/invitations", uri::LOBBY), Some(json!([{ "toSummonerId": id }])), now, f)
-            }
+            Intent::InviteFriend(id) => self.post(
+                OpKey::Invite(id),
+                &format!("{}/invitations", uri::LOBBY),
+                Some(json!([{ "toSummonerId": id }])),
+                now,
+                f,
+            ),
             Intent::AnswerInvite { id, accept } => {
                 let verb = if accept { "accept" } else { "decline" };
                 self.post(OpKey::AnswerInvite, &format!("{}/{id}/{verb}", uri::INVITES), None, now, f);
@@ -816,11 +893,7 @@ impl Model {
     /// 界面上高亮的英雄：本地刚点的优先，否则取后台记录的。
     pub fn selected(&self) -> Option<i64> {
         let target = self.board.as_ref()?.hover_target.as_ref()?;
-        self.hover
-            .filter(|(id, _)| *id == target.id)
-            .map(|(_, c)| c)
-            .or(Some(target.champion_id))
-            .filter(|&c| c > 0)
+        self.hover.filter(|(id, _)| *id == target.id).map(|(_, c)| c).or(Some(target.champion_id)).filter(|&c| c > 0)
     }
 
     pub fn can_pick(&self, champion: i64) -> bool {
@@ -971,7 +1044,6 @@ impl Model {
 }
 
 const HOVER_BIT: u64 = 1 << 63;
-
 
 fn child<'a>(u: &'a str, parent: &str) -> Option<&'a str> {
     u.strip_prefix(parent)?.strip_prefix('/')

@@ -114,9 +114,8 @@ impl Mock {
                 tokio::spawn(async move {
                     let Ok(tls) = acceptor.accept(tcp).await else { return };
                     let service = service_fn(move |req| serve(shared.clone(), req));
-                    let conn = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(tls), service)
-                        .with_upgrades();
+                    let conn =
+                        hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(tls), service).with_upgrades();
                     tokio::select! { _ = conn => {}, _ = stop.changed() => {} }
                 });
             }
@@ -225,11 +224,7 @@ impl std::error::Error for Dropped {}
 
 fn reply(status: u16, body: &Value) -> Response<Full<Bytes>> {
     let bytes = if body.is_null() { Bytes::new() } else { Bytes::from(body.to_string()) };
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Full::new(bytes))
-        .expect("响应合法")
+    Response::builder().status(status).header(header::CONTENT_TYPE, "application/json").body(Full::new(bytes)).expect("响应合法")
 }
 
 async fn serve(shared: Arc<Shared>, mut req: Request<Incoming>) -> Result<Response<Full<Bytes>>, Dropped> {
@@ -269,8 +264,8 @@ async fn serve(shared: Arc<Shared>, mut req: Request<Incoming>) -> Result<Respon
     let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
     shared.writes.lock().unwrap().push(format!("{method} {path}"));
     match shared.take_fault(&path) {
-        Some(FaultKind::LostRequest) => return Err(Dropped),
-        Some(FaultKind::Reject) => return Ok(reply(500, &json!({ "message": "模拟的拒绝" }))),
+        Some(FaultKind::LostRequest) => Err(Dropped),
+        Some(FaultKind::Reject) => Ok(reply(500, &json!({ "message": "模拟的拒绝" }))),
         fault => {
             let (status, body) = shared.with(|w| w.handle(&method, &path, &body));
             if fault == Some(FaultKind::LostReply) {
@@ -306,4 +301,3 @@ where
         }
     }
 }
-

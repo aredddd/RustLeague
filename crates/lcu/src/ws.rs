@@ -33,12 +33,9 @@ impl LcuSocket {
         let mut request = "wss://127.0.0.1/".into_client_request().map_err(|_| HttpError::NotSent)?;
         request.headers_mut().insert(header::AUTHORIZATION, http.auth().clone());
         // 好友列表、战利品之类的推送可能很大，放宽单条上限。
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(64 << 20))
-            .max_frame_size(Some(64 << 20));
+        let config = WebSocketConfig::default().max_message_size(Some(64 << 20)).max_frame_size(Some(64 << 20));
         let stream = http.open_tls().await?;
-        let (mut socket, _) =
-            client_async_with_config(request, stream, Some(config)).await.map_err(|_| HttpError::NotSent)?;
+        let (mut socket, _) = client_async_with_config(request, stream, Some(config)).await.map_err(|_| HttpError::NotSent)?;
         // LeagueAkari 的经验：单独订阅 champ-select 系列会错过时机，所以订阅全部，再在本地过滤。
         socket.send(Message::text(r#"[5,"OnJsonApiEvent"]"#)).await.map_err(|_| HttpError::NotSent)?;
         Ok(Self(socket))

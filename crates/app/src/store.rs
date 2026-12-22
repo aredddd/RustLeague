@@ -1,0 +1,243 @@
+//! 界面与后台引擎之间的唯一连接点：持有状态机、执行副作用、缓存图片。
+
+use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use flow::{Effect, Intent, Millis, Model};
+use gpui::{App, AppContext, Context, EventEmitter, RenderImage, Task};
+use image::Frame;
+use lcu::{Command, Engine, EngineEvent, HttpError};
+use smallvec::smallvec;
+
+/// 状态机要求窗口做的事，由 `app` 层落实。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowRequest {
+    Show,
+    Hide,
+}
+
+enum Picture {
+    Loading,
+    Ready(Arc<RenderImage>),
+    Missing,
+    /// 没连上时请求的，重连后可以再要
+    Retry,
+}
+
+pub struct Store {
+    pub model: Model,
+    engine: Engine,
+    start: Instant,
+    pictures: RefCell<HashMap<String, Picture>>,
+    /// 大图按使用先后淘汰，避免内存只涨不落
+    large: VecDeque<String>,
+    wake: Option<Task<()>>,
+    _pump: Task<()>,
+}
+
+const LARGE_PIXELS: u32 = 600 * 400;
+const LARGE_KEEP: usize = 5;
+
+impl EventEmitter<WindowRequest> for Store {}
+
+impl Store {
+    pub fn new(engine: Engine, events: async_channel::Receiver<EngineEvent>, cx: &mut Context<Self>) -> Self {
+        let pump = cx.spawn(async move |this, cx| {
+            while let Ok(first) = events.recv().await {
+                // 一次取完积压的事件，只重绘一次。
+                let mut batch = vec![first];
+                while let Ok(more) = events.try_recv() {
+                    batch.push(more);
+                }
+                if this.update(cx, |this, cx| this.receive(batch, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            model: Model::default(),
+            engine,
+            start: Instant::now(),
+            pictures: RefCell::default(),
+            large: VecDeque::new(),
+            wake: None,
+            _pump: pump,
+        }
+    }
+
+    pub fn now(&self) -> Millis {
+        self.start.elapsed().as_millis() as Millis
+    }
+
+    pub fn epoch_ms() -> f64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() * 1000.0)
+    }
+
+    pub fn act(&mut self, intent: Intent, cx: &mut Context<Self>) {
+        let effects = self.model.act(intent, self.now());
+        self.run(effects, cx);
+        self.reschedule(cx);
+        cx.notify();
+    }
+
+    fn receive(&mut self, batch: Vec<EngineEvent>, cx: &mut Context<Self>) {
+        for event in batch {
+            match event {
+                EngineEvent::Asset { path, result } => self.decode(path, result, cx),
+                event => {
+                    if matches!(event, EngineEvent::Connected { .. }) {
+                        self.pictures.borrow_mut().retain(|_, p| !matches!(p, Picture::Retry));
+                    }
+                    let effects = self.model.on_event(event, self.now(), Self::epoch_ms());
+                    self.run(effects, cx);
+                }
+            }
+        }
+        self.reschedule(cx);
+        cx.notify();
+    }
+
+    fn run(&mut self, effects: Vec<Effect>, cx: &mut Context<Self>) {
+        for effect in effects {
+            match effect {
+                Effect::Fetch { uri, rev } => self.engine.send(Command::Fetch { uri, rev }),
+                Effect::Send { op, method, path, body } => self.engine.send(Command::Send { op, method, path, body }),
+                Effect::Poll(ms) => self.engine.send(Command::PollEvery(Duration::from_millis(ms))),
+                Effect::Show => cx.emit(WindowRequest::Show),
+                Effect::Hide => cx.emit(WindowRequest::Hide),
+            }
+        }
+    }
+
+    /// 只在确实有事要等时才设定时器，平时完全静止。
+    fn reschedule(&mut self, cx: &mut Context<Self>) {
+        let now = self.now();
+        self.wake = self.model.next_wake(now).map(|at| {
+            let wait = Duration::from_millis(at.saturating_sub(now).max(20));
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |this, cx| {
+                    let effects = this.model.tick(this.now());
+                    this.run(effects, cx);
+                    this.reschedule(cx);
+                    cx.notify();
+                });
+            })
+        });
+    }
+
+    // ------------------------------------------------------------ 图片
+
+    /// 取图；没有就向客户端要，拿到后自动重绘。
+    pub fn picture(&self, path: &str) -> Option<Arc<RenderImage>> {
+        if path.is_empty() {
+            return None;
+        }
+        let mut pictures = self.pictures.borrow_mut();
+        match pictures.get(path) {
+            Some(Picture::Ready(image)) => Some(image.clone()),
+            Some(_) => None,
+            None => {
+                pictures.insert(path.into(), Picture::Loading);
+                self.engine.send(Command::Asset { path: path.into() });
+                None
+            }
+        }
+    }
+
+    /// 先要首选图，确认没有时退回备选（炫彩等没有独立原画）。
+    pub fn picture_or(&self, first: &str, second: &str) -> Option<Arc<RenderImage>> {
+        let found = self.picture(first);
+        let missing = matches!(self.pictures.borrow().get(first), None | Some(Picture::Missing));
+        if found.is_none() && missing { self.picture(second) } else { found }
+    }
+
+    pub fn pictures_pending(&self) -> usize {
+        self.pictures.borrow().values().filter(|p| matches!(p, Picture::Loading)).count()
+    }
+
+    fn decode(&mut self, path: String, result: Result<impl AsRef<[u8]> + Send + 'static, HttpError>, cx: &mut Context<Self>) {
+        let bytes = match result {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let state = if matches!(e, HttpError::Status { .. }) { Picture::Missing } else { Picture::Retry };
+                self.pictures.borrow_mut().insert(path, state);
+                return;
+            }
+        };
+        let work = cx.background_spawn(async move {
+            let mut pixels = image::load_from_memory(bytes.as_ref()).ok()?.into_rgba8();
+            // GPUI 要求 BGRA
+            pixels.pixels_mut().for_each(|p| p.0.swap(0, 2));
+            Some((pixels.width() * pixels.height(), Arc::new(RenderImage::new(smallvec![Frame::new(pixels)]))))
+        });
+        cx.spawn(async move |this, cx| {
+            let done = work.await;
+            let _ = this.update(cx, |this, cx| this.keep(path, done, cx));
+        })
+        .detach();
+    }
+
+    fn keep(&mut self, path: String, done: Option<(u32, Arc<RenderImage>)>, cx: &mut Context<Self>) {
+        let state = match done {
+            Some((pixels, image)) => {
+                if pixels >= LARGE_PIXELS {
+                    self.large.push_back(path.clone());
+                }
+                Picture::Ready(image)
+            }
+            None => Picture::Missing,
+        };
+        self.pictures.borrow_mut().insert(path, state);
+        while self.large.len() > LARGE_KEEP {
+            if let Some(old) = self.large.pop_front()
+                && let Some(Picture::Ready(image)) = self.pictures.borrow_mut().remove(&old)
+            {
+                drop_image(image, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 进游戏前调用：把所有图片还给系统。
+    pub fn release_pictures(&mut self, cx: &mut Context<Self>) {
+        self.large.clear();
+        let all = std::mem::take(&mut *self.pictures.borrow_mut());
+        for picture in all.into_values() {
+            if let Picture::Ready(image) = picture {
+                drop_image(image, cx);
+            }
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.engine.send(Command::Shutdown);
+    }
+
+    // ------------------------------------------------------------ 常用路径
+
+    pub fn champion_icon(&self, id: i64) -> Option<Arc<RenderImage>> {
+        let path = self.model.champions.get(&id).map(|c| c.square_portrait_path.as_str())?;
+        self.picture(path)
+    }
+
+    /// 英雄立绘方图；`skin` 为 0 时用默认皮肤。
+    pub fn champion_tile(&self, id: i64, skin: i64) -> Option<Arc<RenderImage>> {
+        let path = |skin: i64| format!("/lol-game-data/assets/v1/champion-tiles/{id}/{skin}.jpg");
+        let base = id * 1000;
+        if skin > base && skin < base + 1000 { self.picture_or(&path(skin), &path(base)) } else { self.picture(&path(base)) }
+    }
+
+    pub fn profile_icon(&self, id: i64) -> Option<Arc<RenderImage>> {
+        self.picture(&format!("/lol-game-data/assets/v1/profile-icons/{id}.jpg"))
+    }
+}
+
+fn drop_image(image: Arc<RenderImage>, cx: &mut Context<Store>) {
+    // 等当前更新结束再释放，避免正在绘制的窗口还引用它。
+    cx.defer(move |cx: &mut App| cx.drop_image(image, None));
+}

@@ -95,10 +95,7 @@ impl RuneDraft {
     }
 
     pub fn complete(&self) -> bool {
-        self.primary > 0
-            && self.sub > 0
-            && self.second.len() == 2
-            && self.main.iter().chain(&self.shards).all(|&p| p > 0)
+        self.primary > 0 && self.sub > 0 && self.second.len() == 2 && self.main.iter().chain(&self.shards).all(|&p| p > 0)
     }
 
     pub fn perk_ids(&self) -> Vec<i64> {

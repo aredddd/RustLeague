@@ -24,11 +24,8 @@ impl Rig {
     async fn new(name: &str, script: Script) -> Self {
         let dir = std::env::temp_dir().join(format!("mock-lcu-{name}-{}", std::process::id()));
         let mock = Mock::start(&dir, script).await.unwrap();
-        let (engine, events) = Engine::spawn(EngineConfig {
-            source: Arc::new(DirSource(dir.clone())),
-            wanted,
-            on_credentials: Box::new(|_| {}),
-        });
+        let (engine, events) =
+            Engine::spawn(EngineConfig { source: Arc::new(DirSource(dir.clone())), wanted, on_credentials: Box::new(|_| {}) });
         Self { mock, model: Model::default(), engine, events, start: Instant::now(), effects: vec![], dir }
     }
 
@@ -75,7 +72,7 @@ impl Rig {
         self.mock.writes().iter().filter(|w| w.contains(part)).count()
     }
 
-    async fn to_lobby(&mut self) {
+    async fn reach_lobby(&mut self) {
         self.until("登录数据", |m| m.me.is_some() && !m.queues.is_empty() && !m.champions.is_empty()).await;
         self.act(Intent::CreateQueue(420));
         self.until("进入房间", |m| m.phase == Phase::Lobby && m.lobby.is_some()).await;
@@ -96,7 +93,7 @@ fn fast(speed: f64) -> Script {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_game_with_a_dodge_first() {
     let mut rig = Rig::new("full", Script { dodges: 1, ..fast(20.0) }).await;
-    rig.to_lobby().await;
+    rig.reach_lobby().await;
     rig.act(Intent::Positions("TOP".into(), "MIDDLE".into()));
     rig.act(Intent::StartSearch);
     rig.until("排队", |m| m.phase == Phase::Matchmaking && m.search.is_some()).await;
@@ -106,7 +103,10 @@ async fn full_game_with_a_dodge_first() {
     rig.until("选人", |m| m.board.is_some()).await;
     // 有人秒退：选人数据必须清干净，回到排队
     rig.until("回到排队", |m| m.phase == Phase::Matchmaking && m.board.is_none()).await;
-    rig.until("第二次就位确认", |m| m.ready.as_ref().is_some_and(|r| r.state == "InProgress" && r.player_response == "None")).await;
+    rig.until("第二次就位确认", |m| {
+        m.ready.as_ref().is_some_and(|r| r.state == "InProgress" && r.player_response == "None")
+    })
+    .await;
     rig.act(Intent::Accept);
     rig.until("预选", |m| m.board.as_ref().is_some_and(|b| b.stage == Stage::Planning) && !m.pickable.is_empty()).await;
     rig.act(Intent::Hover(86));
@@ -145,7 +145,7 @@ async fn full_game_with_a_dodge_first() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accept_with_lost_reply_is_verified_not_resent() {
     let mut rig = Rig::new("lost", fast(6.0)).await;
-    rig.to_lobby().await;
+    rig.reach_lobby().await;
     rig.mock.fault("ready-check/accept", FaultKind::LostReply);
     rig.act(Intent::StartSearch);
     rig.until("就位确认", |m| m.ready.is_some()).await;
@@ -161,7 +161,7 @@ async fn accept_with_lost_reply_is_verified_not_resent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lost_accept_request_lets_user_try_again() {
     let mut rig = Rig::new("lostreq", fast(3.0)).await;
-    rig.to_lobby().await;
+    rig.reach_lobby().await;
     rig.mock.fault("ready-check/accept", FaultKind::LostRequest);
     rig.act(Intent::StartSearch);
     rig.until("就位确认", |m| m.ready.is_some()).await;
@@ -177,7 +177,7 @@ async fn lost_accept_request_lets_user_try_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lock_with_lost_reply_is_sent_once() {
     let mut rig = Rig::new("lock", fast(4.0)).await;
-    rig.to_lobby().await;
+    rig.reach_lobby().await;
     rig.mock.jump("pick", true);
     rig.until("轮到我", |m| m.board.as_ref().is_some_and(|b| b.stage == Stage::MyPick) && !m.pickable.is_empty()).await;
     rig.act(Intent::Hover(58));
@@ -217,7 +217,7 @@ async fn official_ux_is_closed_and_backend_restart_is_survived() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn swaps_runes_chat_and_invites() {
     let mut rig = Rig::new("misc", fast(5.0)).await;
-    rig.to_lobby().await;
+    rig.reach_lobby().await;
     rig.act(Intent::InviteFriend(2001));
     rig.until("好友进队", |m| m.lobby.as_ref().is_some_and(|l| l.members.len() == 2)).await;
     rig.act(Intent::OpenChat("2001@hn10.pvp.net".into()));

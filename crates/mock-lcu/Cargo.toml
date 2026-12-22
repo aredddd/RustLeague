@@ -7,7 +7,6 @@ publish.workspace = true
 description = "模拟的客户端后台：真实 HTTPS/WSS，按剧本走完一整局"
 
 [dependencies]
-lcu.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 futures-util.workspace = true
@@ -23,5 +22,6 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["h
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 
 [dev-dependencies]
+lcu.workspace = true
 flow.workspace = true
 async-channel = "2.5"

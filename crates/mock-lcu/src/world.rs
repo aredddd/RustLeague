@@ -100,9 +100,9 @@ struct Draft {
     frozen: bool,
 }
 
-const POSITIONS: [&str; 5] = ["top", "jungle", "middle", "bottom", "utility"];
 const ROOM: &str = "champ-select-room@champ-select.hn10.pvp.net";
-const CHATTER: [(i64, &str); 4] = [(0, "大家好，我打野"), (3, "中单可以给我吗"), (1, "三楼先选吧，我看你战绩不错"), (4, "稳住能赢")];
+const CHATTER: [(i64, &str); 4] =
+    [(0, "大家好，我打野"), (3, "中单可以给我吗"), (1, "三楼先选吧，我看你战绩不错"), (4, "稳住能赢")];
 
 fn epoch_ms() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() * 1000.0)
@@ -149,7 +149,10 @@ impl World {
         world.res.insert("/lol-chat/v1/conversations".into(), json!([]));
         world.res.insert("/lol-lobby/v2/received-invitations".into(), json!([]));
         world.res.insert("/lol-ranked/v1/current-ranked-stats".into(), data::ranked(world.lp));
-        world.res.insert("/lol-perks/v1/inventory".into(), json!({ "canAddCustomPage": true, "ownedPageCount": 5, "customPageCount": 3 }));
+        world.res.insert(
+            "/lol-perks/v1/inventory".into(),
+            json!({ "canAddCustomPage": true, "ownedPageCount": 5, "customPageCount": 3 }),
+        );
         world.sync_pages();
         world.sync_history();
         world.out.clear();
@@ -217,10 +220,13 @@ impl World {
         }
         if self.social_at.take_if(|at| now >= *at).is_some() {
             self.say("2001@hn10.pvp.net", 2001, "来双排吗？我刚打完定级");
-            self.set("/lol-lobby/v2/received-invitations", json!([{
-                "invitationId": "inv-1", "fromSummonerId": 2002, "fromSummonerName": "三更补刀", "canAcceptInvitation": true,
-                "state": "Pending", "gameConfig": { "queueId": 440, "gameMode": "CLASSIC", "mapId": 11 }
-            }]));
+            self.set(
+                "/lol-lobby/v2/received-invitations",
+                json!([{
+                    "invitationId": "inv-1", "fromSummonerId": 2002, "fromSummonerName": "三更补刀", "canAcceptInvitation": true,
+                    "state": "Pending", "gameConfig": { "queueId": 440, "gameMode": "CLASSIC", "mapId": 11 }
+                }]),
+            );
         }
         while let Some(i) = self.joins.iter().position(|(at, _)| now >= *at) {
             let (_, id) = self.joins.remove(i);
@@ -351,8 +357,21 @@ impl World {
                 // 排位里自己拿到上单，其余补位
                 let position = if ally { ["jungle", "utility", "top", "middle", "bottom"][i] } else { "" };
                 Member {
-                    summoner, name, tag, position, champion: 0, intent: 0, skin: 0,
-                    spells: match position { "jungle" => [4, 11], "utility" => [4, 3], "top" => [4, 12], "middle" => [4, 14], "bottom" => [4, 7], _ => [0, 0] },
+                    summoner,
+                    name,
+                    tag,
+                    position,
+                    champion: 0,
+                    intent: 0,
+                    skin: 0,
+                    spells: match position {
+                        "jungle" => [4, 11],
+                        "utility" => [4, 3],
+                        "top" => [4, 12],
+                        "middle" => [4, 14],
+                        "bottom" => [4, 7],
+                        _ => [0, 0],
+                    },
                 }
             })
             .collect();
@@ -366,10 +385,19 @@ impl World {
             self.script.dodges -= 1;
         }
         self.cs = Some(Draft {
-            custom, members, local: 2, groups, stage: 0, ends: now + self.secs(15.0), total: 15.0,
-            bot_moves: vec![], revealed: false, swaps: BTreeMap::new(),
+            custom,
+            members,
+            local: 2,
+            groups,
+            stage: 0,
+            ends: now + self.secs(15.0),
+            total: 15.0,
+            bot_moves: vec![],
+            revealed: false,
+            swaps: BTreeMap::new(),
             offers: if dodge { vec![] } else { vec![(now + self.secs(9.0), 203)] },
-            said: 0, counter: 0,
+            said: 0,
+            counter: 0,
             dodge_at: dodge.then(|| now + self.secs(22.0)),
             frozen: false,
         });
@@ -380,7 +408,9 @@ impl World {
         self.set("/lol-champ-select/v1/bannable-champion-ids", json!(all));
         self.set("/lol-champ-select/v1/skin-carousel-skins", json!([]));
         self.res.insert(format!("/lol-chat/v1/conversations/{ROOM}/messages"), json!([]));
-        self.upsert_conversation(json!({ "id": ROOM, "type": "championSelect", "name": "", "gameName": "", "unreadMessageCount": 0 }));
+        self.upsert_conversation(
+            json!({ "id": ROOM, "type": "championSelect", "name": "", "gameName": "", "unreadMessageCount": 0 }),
+        );
         // 队友各自亮出意向
         for cell in [0, 1, 3, 4] {
             let at = now + self.secs(1.5 + cell as f64 * 1.3);
@@ -407,7 +437,11 @@ impl World {
         };
         let used = self.used();
         let start = data::dice(self.serial * 31 + cell, salt, 0..pool.len() as i64) as usize;
-        (0..pool.len()).map(|i| pool[(start + i) % pool.len()]).chain(self.champs.iter().copied()).find(|c| !used.contains(c)).unwrap_or(1)
+        (0..pool.len())
+            .map(|i| pool[(start + i) % pool.len()])
+            .chain(self.champs.iter().copied())
+            .find(|c| !used.contains(c))
+            .unwrap_or(1)
     }
 
     fn used(&self) -> Vec<i64> {
@@ -490,7 +524,14 @@ impl World {
             false
         });
         let mut moves = vec![];
-        d.bot_moves.retain(|m| if now >= m.0 { moves.push(*m); false } else { true });
+        d.bot_moves.retain(|m| {
+            if now >= m.0 {
+                moves.push(*m);
+                false
+            } else {
+                true
+            }
+        });
         for id in accepted {
             self.do_swap(id);
             changed = true;
@@ -554,7 +595,9 @@ impl World {
             d.members[cell as usize].intent = champion;
             return true;
         }
-        let Some(a) = d.groups.get_mut(d.stage - 1).and_then(|g| g.iter_mut().find(|a| a.cell == cell && !a.done)) else { return false };
+        let Some(a) = d.groups.get_mut(d.stage - 1).and_then(|g| g.iter_mut().find(|a| a.cell == cell && !a.done)) else {
+            return false;
+        };
         let pick = a.kind == "pick";
         let choice = if pick && used.contains(&champion) { self.bot_choice(cell, 5) } else { champion };
         let Some(d) = &mut self.cs else { return false };
@@ -664,7 +707,11 @@ impl World {
             })
         };
         let bans = |ally: bool| -> Vec<i64> {
-            d.groups[0].iter().filter(|a| a.done && (a.cell < 5) == ally && !hidden(a) && a.champion != 0).map(|a| a.champion).collect()
+            d.groups[0]
+                .iter()
+                .filter(|a| a.done && (a.cell < 5) == ally && !hidden(a) && a.champion != 0)
+                .map(|a| a.champion)
+                .collect()
         };
         // 倒计时以真实毫秒给出，界面看到的就是真实剩余时间
         let left = d.ends.saturating_duration_since(now).as_secs_f64() * 1000.0;
@@ -688,7 +735,11 @@ impl World {
         if champion <= 0 {
             return;
         }
-        let name = data::champions().iter().find(|c| c["id"] == champion).and_then(|c| c["name"].as_str().map(str::to_string)).unwrap_or_default();
+        let name = data::champions()
+            .iter()
+            .find(|c| c["id"] == champion)
+            .and_then(|c| c["name"].as_str().map(str::to_string))
+            .unwrap_or_default();
         let skins: Vec<Value> = ["", "星夜 ", "霜原 ", "机关 ", "游园 ", "玄铁 ", "未央 "]
             .iter()
             .enumerate()
@@ -747,10 +798,13 @@ impl World {
             ]
         }));
         self.set("/lol-ranked/v1/current-ranked-stats", data::ranked(self.lp));
-        self.set("/lol-ranked/v1/current-lp-change-notification", json!({
-            "gameId": 9_000_000 + self.serial, "queueType": "RANKED_SOLO_5x5", "tier": "EMERALD", "division": "II",
-            "leaguePoints": self.lp, "leaguePointsDelta": if win { 21 } else { -18 }
-        }));
+        self.set(
+            "/lol-ranked/v1/current-lp-change-notification",
+            json!({
+                "gameId": 9_000_000 + self.serial, "queueType": "RANKED_SOLO_5x5", "tier": "EMERALD", "division": "II",
+                "leaguePoints": self.lp, "leaguePointsDelta": if win { 21 } else { -18 }
+            }),
+        );
         self.set_phase("EndOfGame");
         self.until = None;
     }
@@ -861,7 +915,9 @@ impl World {
             }
             ("PUT", [.., "localMember", "position-preferences"]) => {
                 let Some(mut lobby) = self.res.get("/lol-lobby/v2/lobby").cloned() else { return fail(404, "LOBBY_NOT_FOUND") };
-                for (from, to) in [("firstPreference", "firstPositionPreference"), ("secondPreference", "secondPositionPreference")] {
+                for (from, to) in
+                    [("firstPreference", "firstPositionPreference"), ("secondPreference", "secondPositionPreference")]
+                {
                     lobby["localMember"][to] = body[from].clone();
                     lobby["members"][0][to] = body[from].clone();
                 }
@@ -937,7 +993,9 @@ impl World {
                 self.sync_ready(now, "InProgress");
                 NO_CONTENT
             }
-            ("PATCH", ["lol-champ-select", "v1", "session", "actions", id]) => self.patch_action(now, id.parse().unwrap_or(-1), body),
+            ("PATCH", ["lol-champ-select", "v1", "session", "actions", id]) => {
+                self.patch_action(now, id.parse().unwrap_or(-1), body)
+            }
             ("PATCH", ["lol-champ-select", "v1", "session", "my-selection"]) => {
                 let Some(d) = &mut self.cs else { return fail(404, "NO_SESSION") };
                 let me = &mut d.members[d.local as usize];
@@ -955,7 +1013,10 @@ impl World {
                 self.sync_draft(now);
                 NO_CONTENT
             }
-            ("POST", ["lol-champ-select", "v1", "session", "champion-swaps" | "pick-order-swaps" | "position-swaps", id, verb]) => {
+            (
+                "POST",
+                ["lol-champ-select", "v1", "session", "champion-swaps" | "pick-order-swaps" | "position-swaps", id, verb],
+            ) => {
                 let id: i64 = id.parse().unwrap_or(-1);
                 let until = now + self.secs(2.0);
                 let Some(d) = &mut self.cs else { return fail(404, "NO_SESSION") };
@@ -1029,7 +1090,9 @@ impl World {
         let used = self.used();
         let Some(d) = &mut self.cs else { return fail(404, "NO_SESSION") };
         let (stage, local) = (d.stage, d.local);
-        let Some((group, a)) = d.groups.iter_mut().enumerate().find_map(|(g, acts)| acts.iter_mut().find(|a| a.id == id).map(|a| (g, a))) else {
+        let Some((group, a)) =
+            d.groups.iter_mut().enumerate().find_map(|(g, acts)| acts.iter_mut().find(|a| a.id == id).map(|a| (g, a)))
+        else {
             return fail(404, "ACTION_NOT_FOUND");
         };
         if a.cell != local || a.done {
@@ -1064,7 +1127,11 @@ impl World {
 
     pub fn read(&self, path: &str) -> Reply {
         if let Some(id) = path.strip_prefix("/lol-match-history/v1/games/").and_then(|s| s.parse::<i64>().ok()) {
-            return self.games.iter().find(|g| g["gameId"] == id).map_or_else(|| fail(404, "GAME_NOT_FOUND"), |g| (200, g.clone()));
+            return self
+                .games
+                .iter()
+                .find(|g| g["gameId"] == id)
+                .map_or_else(|| fail(404, "GAME_NOT_FOUND"), |g| (200, g.clone()));
         }
         if let Some(id) = path.strip_prefix("/lol-summoner/v1/summoners/").and_then(|s| s.parse::<i64>().ok()) {
             return data::friend_summoner(id).map_or_else(|| fail(404, "SUMMONER_NOT_FOUND"), |s| (200, s));
@@ -1079,7 +1146,7 @@ impl World {
     pub fn jump(&mut self, scene: &str, freeze: bool) {
         let now = Instant::now();
         self.script.dodges = 0;
-        if self.res.get("/lol-lobby/v2/lobby").is_none() {
+        if !self.res.contains_key("/lol-lobby/v2/lobby") {
             self.create_lobby(&json!({ "queueId": 420 }));
         }
         match scene {
@@ -1089,7 +1156,13 @@ impl World {
             "penalty" => self.punish(now, "QUEUE_DODGER", 300.0),
             "planning" | "ban" | "pick" | "wait" | "final" => {
                 self.begin_draft(now, false);
-                let target = match scene { "planning" => 0, "ban" => 1, "pick" => 5, "wait" => 6, _ => 9 };
+                let target = match scene {
+                    "planning" => 0,
+                    "ban" => 1,
+                    "pick" => 5,
+                    "wait" => 6,
+                    _ => 9,
+                };
                 for cell in [0, 1, 3, 4] {
                     let c = self.bot_choice(cell, 0);
                     self.bot_move(cell, c, false);
@@ -1103,7 +1176,11 @@ impl World {
                     let choice = if self.cs.as_ref().is_some_and(|d| d.stage == 1) { 122 } else { 164 };
                     if let Some(d) = &mut self.cs {
                         let (stage, local) = (d.stage, d.local);
-                        if let Some(a) = stage.checked_sub(1).and_then(|s| d.groups.get_mut(s)).and_then(|g| g.iter_mut().find(|a| a.cell == local && !a.done)) {
+                        if let Some(a) = stage
+                            .checked_sub(1)
+                            .and_then(|s| d.groups.get_mut(s))
+                            .and_then(|g| g.iter_mut().find(|a| a.cell == local && !a.done))
+                        {
                             a.champion = choice;
                         }
                     }

@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["vendor"]
 members = ["crates/lcu", "crates/flow", "crates/mock-lcu", "crates/app"]
 
 [workspace.package]
@@ -22,6 +23,10 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+
+# 只改了着色器的来源：在 Mac 上打包 Windows 版时没有 fxc.exe，改为运行时编译。
+[patch.crates-io]
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
 
 [profile.dev]
 debug = "line-tables-only"
