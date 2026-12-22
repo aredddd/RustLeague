@@ -163,3 +163,45 @@ fn sellable(m: &Model) -> i64 {
     });
     item.expect("目录里总有能买的").item_id
 }
+
+fn asked(rig: &Rig) -> usize {
+    rig.effects.iter().filter(|e| matches!(e, flow::Effect::Fetch { uri, .. } if uri == "/lol-store/v1/catalog")).count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn store_is_ready_before_it_is_opened() {
+    let mut rig = Rig::new("warm", fast(1.0)).await;
+    rig.until("没点商城也读好了", |m| !m.goods.catalog.is_empty()).await;
+    assert_eq!(asked(&rig), 1);
+    rig.act(Intent::Load(Section::Store));
+    assert_eq!(*rig.model.goods.load(Section::Store), Load::Ready, "点进去不该再看到读取中");
+    assert_eq!(asked(&rig), 1, "目录只读一次");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opening_the_store_while_it_is_warming_does_not_ask_twice() {
+    let mut rig = Rig::new("warm-twice", fast(1.0)).await;
+    rig.until("开始读了", |m| *m.goods.load(Section::Store) == Load::Loading).await;
+    rig.act(Intent::Load(Section::Store));
+    rig.until("读好", |m| !m.goods.catalog.is_empty()).await;
+    assert_eq!(asked(&rig), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn store_waits_until_champ_select_is_over() {
+    let mut rig = Rig::new("warm-busy", fast(1.0)).await;
+    rig.reach_lobby().await;
+    rig.mock.jump("pick", true);
+    rig.until("进选人", |m| m.board.is_some()).await;
+    rig.idle(5_000).await;
+    assert_eq!(asked(&rig), 0, "选人时不抢资源");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_warming_stays_quiet() {
+    let mut rig = Rig::new("warm-fail", mock_lcu::Script { broken: "catalog", ..fast(1.0) }).await;
+    rig.until("读失败", |m| matches!(m.goods.load(Section::Store), Load::Failed(_))).await;
+    assert!(rig.model.toasts.is_empty(), "没点商城就不该弹提示");
+    rig.act(Intent::Load(Section::Store));
+    assert_eq!(asked(&rig), 2, "点进去会重新读");
+}

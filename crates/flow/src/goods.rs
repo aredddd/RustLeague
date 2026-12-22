@@ -41,6 +41,11 @@ pub const SHELVES: [&str; 5] = ["CHAMPION", "CHAMPION_SKIN", "SUMMONER_ICON", "W
 /// 经典模式的皮肤编号段，正常模式用不了，不展示。
 const CLASSIC_IDS: i64 = 10_000_000;
 
+/// 登录后等这么久才去读商城，让大厅先画出来
+pub(crate) const WARM_AFTER: Millis = 3_000;
+const WARM_AGAIN: Millis = 20_000;
+pub(crate) const WARM_TRIES: u8 = 3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Section {
     Loot,
@@ -75,6 +80,8 @@ pub struct Track {
 
 #[derive(Default)]
 pub struct Goods {
+    /// 提前读商城：(什么时候, 还能试几次)
+    pub(crate) warm: Option<(Millis, u8)>,
     pub loot: Vec<Loot>,
     pub recipes: HashMap<String, Vec<LootRecipe>>,
     pub missions: Vec<Mission>,
@@ -262,9 +269,30 @@ fn internal(text: &str) -> bool {
 }
 
 impl Model {
+    /// 商城目录有几兆，在大厅里悄悄先读好，点进去就是现成的。
+    pub(crate) fn warm_store(&mut self, now: Millis, fx: &mut Effects) {
+        let Some((_, tries)) = self.goods.warm.filter(|w| now >= w.0 && self.at_ease()) else { return };
+        if !self.goods.catalog.is_empty() || tries == 0 {
+            self.goods.warm = None;
+            return;
+        }
+        // 刚登录时后台可能还没准备好，会报错或给空目录，过会儿再试
+        self.goods.warm = Some((now + WARM_AGAIN, tries - 1));
+        if *self.goods.load(Section::Store) != Load::Loading {
+            self.load_section(Section::Store, fx);
+        }
+    }
+
+    pub(crate) fn warm_wake(&self) -> Option<Millis> {
+        self.goods.warm.filter(|_| self.at_ease()).map(|w| w.0)
+    }
+
     pub(crate) fn load_section(&mut self, section: Section, fx: &mut Effects) {
+        // 目录正在路上就不再要一份
+        let coming = section == Section::Store && *self.goods.load(section) == Load::Loading;
+        let bare = section == Section::Store && self.goods.catalog.is_empty();
         // 已经有内容时悄悄刷新，不闪“正在读取”
-        if *self.goods.load(section) != Load::Ready {
+        if *self.goods.load(section) != Load::Ready || bare {
             self.goods.load.insert(section, Load::Loading);
         }
         let mut need = |uris: &[&str], this: &Self| uris.iter().for_each(|u| this.fetch(u, fx));
@@ -275,9 +303,9 @@ impl Model {
                 need(&[uri::WALLET], self);
                 SHELVES.iter().for_each(|kind| need(&[&uri::owned(kind)], self));
                 // 目录很大，一次连接只读一次；价格在下单前会单独核对
-                if self.goods.catalog.is_empty() {
+                if bare && !coming {
                     need(&[uri::CATALOG], self);
-                } else {
+                } else if !bare {
                     self.goods.load.insert(section, Load::Ready);
                 }
             }

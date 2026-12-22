@@ -414,6 +414,7 @@ impl Model {
             self.recheck(now, &mut fx);
         }
         self.deal_tick(now, &mut fx);
+        self.warm_store(now, &mut fx);
         if self.connected && self.cards_retry.is_some_and(|t| now >= t) {
             self.cards_retry = Some(now + 1_000);
             self.fetch(uri::CARDS, &mut fx);
@@ -430,7 +431,10 @@ impl Model {
         let check = self.ops.checking().next().map(|_| self.recheck_at.max(now + 50));
         let ux = if self.connected { self.ux.next_check(now) } else { None };
         let patience = self.session.as_ref().map(|_| self.select_at + PATIENCE).filter(|&t| t > now);
-        [toast, check, ux, self.static_retry, self.cards_retry, patience, self.deal_wake(now)].into_iter().flatten().min()
+        [toast, check, ux, self.static_retry, self.cards_retry, patience, self.deal_wake(now), self.warm_wake()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     // ---------------------------------------------------------------- 资源
@@ -478,6 +482,10 @@ impl Model {
             }
             uri::ME => {
                 self.me = self.take(data, now);
+                if self.me.is_some() && *self.goods.load(goods::Section::Store) == goods::Load::Idle && self.goods.warm.is_none()
+                {
+                    self.goods.warm = Some((now + goods::WARM_AFTER, goods::WARM_TRIES));
+                }
                 if self.me.is_some() && self.ux.mode == UxMode::Pending {
                     // 能读到召唤师说明已登录完成，这时接管才安全。
                     self.ux.begin();
@@ -842,6 +850,11 @@ impl Model {
             Phase::GameStart | Phase::InGame | Phase::Reconnect => Zone::HandsOff,
             _ => Zone::Unknown,
         }
+    }
+
+    /// 人在大厅、没有排队也没有对局，可以趁空做点不急的事。
+    pub(crate) fn at_ease(&self) -> bool {
+        self.connected && self.zone() == Zone::Calm
     }
 
     fn guard_ux(&mut self, now: Millis, fx: &mut Effects) {

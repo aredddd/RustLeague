@@ -148,7 +148,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "app"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1443,7 +1443,7 @@ checksum = "8ce81f49ae8a0482e4c55ea62ebbd7e5a686af544c00b9d090bba3ff9be97b3d"
 
 [[package]]
 name = "flow"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "lcu",
  "serde",
@@ -2834,7 +2834,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "lcu"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "async-channel",
  "base64 0.22.1",
@@ -3104,7 +3104,7 @@ dependencies = [
 
 [[package]]
 name = "mock-lcu"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "async-channel",
  "base64 0.22.1",
