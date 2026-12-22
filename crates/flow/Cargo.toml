@@ -1,0 +1,12 @@
+[package]
+name = "flow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "纯逻辑状态机：吃事件、吐副作用，不碰网络和界面"
+
+[dependencies]
+lcu.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,222 @@
+//! 找到正在运行的客户端并取得凭证。
+//!
+//! 优先读 LeagueClientUx.exe 的命令行；读不到（界面已被关掉或权限不足）时再看 LeagueClient.exe
+//! 目录下的 lockfile。全程只读，不改客户端文件，不打开游戏进程。
+
+use std::path::PathBuf;
+
+use crate::creds::{Credentials, parse_command_line, parse_lockfile};
+
+/// 一次探测的结果。不含端口和密码以外的敏感信息，凭证本身不进入 `Debug`。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Probe {
+    pub client_pid: Option<u32>,
+    pub ux_running: bool,
+    /// 官方界面在运行，但读不到它的命令行：多半是对方以管理员身份运行。
+    pub ux_unreadable: bool,
+    pub creds: Option<Credentials>,
+}
+
+/// 原始进程信息的来源。Windows 读真实进程，模拟环境读一个目录。
+pub trait ProcessSource: Send + Sync + 'static {
+    fn client_pid(&self) -> Option<u32>;
+    /// 每个官方界面进程一项；读不到命令行的给 `None`。
+    fn ux_command_lines(&self) -> Vec<Option<String>>;
+    fn lockfile(&self) -> Option<String>;
+}
+
+pub fn probe(source: &dyn ProcessSource) -> Probe {
+    let lines = source.ux_command_lines();
+    let client_pid = source.client_pid();
+    let from_line = lines.iter().flatten().find_map(|l| parse_command_line(l));
+    let ux_unreadable = !lines.is_empty() && from_line.is_none();
+    let creds = from_line.or_else(|| {
+        // lockfile 可能是上次异常退出留下的，进程号对得上才可信。
+        source.lockfile().and_then(|t| parse_lockfile(&t)).filter(|c| Some(c.pid) == client_pid)
+    });
+    Probe { client_pid, ux_running: !lines.is_empty(), ux_unreadable, creds }
+}
+
+/// 模拟环境：mock-lcu 把“进程状态”写成一个目录里的几个文件。
+pub struct DirSource(pub PathBuf);
+
+impl DirSource {
+    fn read(&self, name: &str) -> Option<String> {
+        std::fs::read_to_string(self.0.join(name)).ok()
+    }
+}
+
+impl ProcessSource for DirSource {
+    fn client_pid(&self) -> Option<u32> {
+        self.read("client.pid")?.trim().parse().ok()
+    }
+
+    fn ux_command_lines(&self) -> Vec<Option<String>> {
+        // 空文件表示“进程在，但命令行读不到”。
+        self.read("ux.cmdline").map(|s| (!s.is_empty()).then_some(s)).into_iter().collect()
+    }
+
+    fn lockfile(&self) -> Option<String> {
+        self.read("lockfile")
+    }
+}
+
+#[cfg(windows)]
+pub use win::SystemSource;
+
+#[cfg(windows)]
+mod win {
+    use std::{ffi::c_void, path::PathBuf};
+
+    use windows::{
+        Wdk::System::Threading::{NtQueryInformationProcess, PROCESSINFOCLASS},
+        Win32::{
+            Foundation::{CloseHandle, HANDLE, UNICODE_STRING},
+            System::{
+                Diagnostics::ToolHelp::{
+                    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+                },
+                Threading::{
+                    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+                },
+            },
+        },
+        core::PWSTR,
+    };
+
+    use super::ProcessSource;
+
+    /// 只申请 `PROCESS_QUERY_LIMITED_INFORMATION`：足够读命令行和路径，读不了内存。
+    pub struct SystemSource;
+
+    struct Handle(HANDLE);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    fn pids(name: &str) -> Vec<u32> {
+        let mut found = Vec::new();
+        unsafe {
+            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return found };
+            let snapshot = Handle(snapshot);
+            let mut entry =
+                PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut more = Process32FirstW(snapshot.0, &mut entry).is_ok();
+            while more {
+                let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case(name) {
+                    found.push(entry.th32ProcessID);
+                }
+                more = Process32NextW(snapshot.0, &mut entry).is_ok();
+            }
+        }
+        found
+    }
+
+    fn open(pid: u32) -> Option<Handle> {
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok().map(Handle) }
+    }
+
+    fn command_line(pid: u32) -> Option<String> {
+        const PROCESS_COMMAND_LINE_INFORMATION: PROCESSINFOCLASS = PROCESSINFOCLASS(60);
+        let process = open(pid)?;
+        unsafe {
+            let mut len = 0u32;
+            // 第一次调用只为取得所需长度，必然返回错误码。
+            let _ = NtQueryInformationProcess(
+                process.0, PROCESS_COMMAND_LINE_INFORMATION, std::ptr::null_mut(), 0, &mut len,
+            );
+            if len == 0 || len > 1 << 20 {
+                return None;
+            }
+            // 用 u64 保证 UNICODE_STRING 的对齐。
+            let mut buffer = vec![0u64; (len as usize).div_ceil(8)];
+            NtQueryInformationProcess(
+                process.0, PROCESS_COMMAND_LINE_INFORMATION, buffer.as_mut_ptr().cast::<c_void>(), len, &mut len,
+            )
+            .ok()
+            .ok()?;
+            let text = &*buffer.as_ptr().cast::<UNICODE_STRING>();
+            if text.Buffer.is_null() {
+                return None;
+            }
+            let units = std::slice::from_raw_parts(text.Buffer.0, text.Length as usize / 2);
+            Some(String::from_utf16_lossy(units))
+        }
+    }
+
+    fn image_path(pid: u32) -> Option<PathBuf> {
+        let process = open(pid)?;
+        let mut buffer = [0u16; 1024];
+        let mut len = buffer.len() as u32;
+        unsafe {
+            QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut len).ok()?;
+        }
+        Some(PathBuf::from(String::from_utf16_lossy(&buffer[..len as usize])))
+    }
+
+    impl ProcessSource for SystemSource {
+        fn client_pid(&self) -> Option<u32> {
+            pids("LeagueClient.exe").first().copied()
+        }
+
+        fn ux_command_lines(&self) -> Vec<Option<String>> {
+            pids("LeagueClientUx.exe").into_iter().map(command_line).collect()
+        }
+
+        fn lockfile(&self) -> Option<String> {
+            let dir = image_path(self.client_pid()?)?;
+            std::fs::read_to_string(dir.parent()?.join("lockfile")).ok()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fake {
+        pid: Option<u32>,
+        ux: Vec<Option<String>>,
+        lock: Option<&'static str>,
+    }
+    impl ProcessSource for Fake {
+        fn client_pid(&self) -> Option<u32> {
+            self.pid
+        }
+        fn ux_command_lines(&self) -> Vec<Option<String>> {
+            self.ux.clone()
+        }
+        fn lockfile(&self) -> Option<String> {
+            self.lock.map(Into::into)
+        }
+    }
+
+    const LINE: &str = r#""x" "--remoting-auth-token=tok" "--app-port=10" "--app-pid=7""#;
+
+    #[test]
+    fn command_line_wins_over_lockfile() {
+        let p = probe(&Fake { pid: Some(7), ux: vec![Some(LINE.into())], lock: Some("LeagueClient:7:11:other:https") });
+        assert_eq!(p.creds.unwrap().port, 10);
+        assert!(p.ux_running && !p.ux_unreadable);
+    }
+
+    #[test]
+    fn falls_back_to_lockfile_when_unreadable() {
+        let p = probe(&Fake { pid: Some(7), ux: vec![None], lock: Some("LeagueClient:7:11:other:https") });
+        assert_eq!(p.creds.unwrap().port, 11);
+        assert!(p.ux_unreadable);
+    }
+
+    #[test]
+    fn stale_lockfile_is_ignored() {
+        let p = probe(&Fake { pid: Some(8), ux: vec![], lock: Some("LeagueClient:7:11:other:https") });
+        assert!(p.creds.is_none());
+        let p = probe(&Fake { pid: None, ux: vec![], lock: Some("LeagueClient:7:11:other:https") });
+        assert!(p.creds.is_none());
+    }
+}

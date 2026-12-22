@@ -1,2 +1,5 @@
 /target
+/dist
 .DS_Store
+*.log
+/mock-run

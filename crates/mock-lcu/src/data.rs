@@ -1,0 +1,192 @@
+//! 静态数据与虚构的人物、战绩。champions 等文件只保留了编号、名称和路径，来自 CommunityDragon。
+
+use serde_json::{Value, json};
+
+pub const ME: i64 = 1001;
+
+fn load(text: &str) -> Vec<Value> {
+    serde_json::from_str(text).expect("内置数据有效")
+}
+
+pub fn champions() -> Vec<Value> {
+    load(include_str!("../data/champions.json"))
+}
+
+pub fn statics() -> Vec<(&'static str, Value)> {
+    const A: &str = "/lol-game-data/assets/v1/";
+    let path = |n: &str| -> &'static str { Box::leak(format!("{A}{n}").into_boxed_str()) };
+    vec![
+        (path("champion-summary.json"), Value::Array(champions())),
+        (path("perks.json"), Value::Array(load(include_str!("../data/perks.json")))),
+        (path("perkstyles.json"), json!({ "schemaVersion": 2, "styles": load(include_str!("../data/styles.json")) })),
+        (path("summoner-spells.json"), Value::Array(load(include_str!("../data/spells.json")))),
+        (path("items.json"), Value::Array(load(include_str!("../data/items.json")))),
+        ("/lol-game-queues/v1/queues", queues()),
+    ]
+}
+
+fn queues() -> Value {
+    let q = |id: i64, name: &str, short: &str, map: i64, mode: &str, ranked: bool, pos: bool, max: i64, on: bool| {
+        json!({
+            "id": id, "name": name, "shortName": short, "description": name, "mapId": map, "gameMode": mode,
+            "category": "PvP", "isRanked": ranked, "isVisible": true, "isCustom": false,
+            "queueAvailability": if on { "Available" } else { "PlatformDisabled" },
+            "showPositionSelector": pos, "maximumParticipantListSize": max,
+            "gameSelectModeGroup": if map == 11 { "kSummonersRift" } else { "kARAM" }, "gameSelectPriority": 0
+        })
+    };
+    json!([
+        q(420, "排位赛 单排/双排", "单双排", 11, "CLASSIC", true, true, 2, true),
+        q(440, "排位赛 灵活排位", "灵活排位", 11, "CLASSIC", true, true, 5, true),
+        q(430, "匹配模式", "匹配", 11, "CLASSIC", false, false, 5, true),
+        q(480, "快速模式", "快速", 11, "SWIFTPLAY", false, true, 5, true),
+        q(450, "极地大乱斗", "大乱斗", 12, "ARAM", false, false, 5, true),
+        q(2400, "海克斯大乱斗", "海克斯", 12, "KIWI", false, false, 5, true),
+        q(1700, "斗魂竞技场", "斗魂", 30, "CHERRY", false, false, 8, false),
+    ])
+}
+
+pub const ALLIES: [(&str, &str); 4] = [("青山入我怀", "0317"), ("别追我没闪", "8848"), ("晚风告白", "52013"), ("打野在吃烤肉", "6666")];
+
+pub fn summoner(id: i64, name: &str, tag: &str, level: i64) -> Value {
+    json!({
+        "summonerId": id, "accountId": id, "puuid": format!("00000000-0000-4000-8000-{id:012}"),
+        "gameName": name, "tagLine": tag, "displayName": name, "internalName": name,
+        "summonerLevel": level, "profileIconId": 20 + id % 60, "percentCompleteForNextLevel": 63
+    })
+}
+
+/// (编号, 名字, 标签, 状态, 签名, 对局状态, 分组)
+const FRIENDS: [(i64, &str, &str, &str, &str, &str, &str); 14] = [
+    (2001, "北辰不眠", "0001", "chat", "今晚上分", "outOfGame", "开黑"),
+    (2002, "三更补刀", "1024", "chat", "", "hosting_RANKED_SOLO_5x5", "开黑"),
+    (2003, "一碗阳春面", "777", "dnd", "", "inGame", "开黑"),
+    (2004, "雾里看塔", "2333", "dnd", "只玩辅助", "championSelect", "开黑"),
+    (2005, "橘子汽水", "CN1", "away", "吃饭去了", "outOfGame", "开黑"),
+    (2006, "落日飞车", "9527", "chat", "", "inQueue", "一般"),
+    (2007, "南巷旧人", "404", "dnd", "", "inGame", "一般"),
+    (2008, "小熊软糖", "0520", "chat", "缺中单", "outOfGame", "一般"),
+    (2009, "河道蟹保护协会", "110", "away", "", "outOfGame", "一般"),
+    (2010, "折纸飞机", "2026", "mobile", "", "", "一般"),
+    (2011, "夜航船", "3721", "offline", "", "", "一般"),
+    (2012, "松间明月", "1314", "offline", "", "", "一般"),
+    (2013, "半杯冰美式", "007", "offline", "戒游戏一个月", "", "一般"),
+    (2014, "山外小楼", "12306", "offline", "", "", "一般"),
+];
+
+pub fn friends() -> Vec<Value> {
+    FRIENDS
+        .iter()
+        .map(|(id, name, tag, availability, status, game, group)| {
+            json!({
+                "id": format!("{id}@hn10.pvp.net"), "pid": format!("{id}@hn10.pvp.net"), "summonerId": id,
+                "puuid": format!("00000000-0000-4000-8000-{id:012}"),
+                "gameName": name, "gameTag": tag, "name": name, "note": "", "icon": 20 + id % 60,
+                "availability": availability, "statusMessage": status,
+                "groupId": if *group == "一般" { 0 } else { 1 }, "groupName": group, "product": "league_of_legends",
+                "lastSeenOnlineTimestamp": null,
+                "lol": {
+                    "gameStatus": game, "championId": (id % 150).to_string(), "level": (30 + id % 400).to_string(),
+                    "rankedLeagueTier": (["GOLD", "PLATINUM", "EMERALD", "DIAMOND"][*id as usize % 4]),
+                    "rankedLeagueDivision": (["I", "II", "III", "IV"][*id as usize % 4])
+                }
+            })
+        })
+        .collect()
+}
+
+pub fn friend_summoner(id: i64) -> Option<Value> {
+    if id == ME {
+        return Some(summoner(ME, "渡口听雨", "60606", 312));
+    }
+    if let Some((_, name, tag)) = ALLIES.iter().enumerate().map(|(i, a)| (3001 + i as i64, a.0, a.1)).find(|a| a.0 == id) {
+        return Some(summoner(id, name, tag, 100 + id % 200));
+    }
+    FRIENDS.iter().find(|f| f.0 == id).map(|f| summoner(id, f.1, f.2, 80 + id % 300))
+}
+
+pub fn ranked(lp: i64) -> Value {
+    json!({ "queues": [
+        { "queueType": "RANKED_SOLO_5x5", "tier": "EMERALD", "division": "II", "leaguePoints": lp, "wins": 87, "losses": 79,
+          "isProvisional": false, "previousSeasonEndTier": "PLATINUM", "previousSeasonEndDivision": "I" },
+        { "queueType": "RANKED_FLEX_SR", "tier": "PLATINUM", "division": "I", "leaguePoints": 41, "wins": 23, "losses": 18,
+          "isProvisional": false, "previousSeasonEndTier": "GOLD", "previousSeasonEndDivision": "III" }
+    ]})
+}
+
+pub fn pages() -> Vec<Value> {
+    let page = |id: i64, name: &str, p: i64, s: i64, perks: [i64; 9], current: bool| {
+        json!({ "id": id, "name": name, "primaryStyleId": p, "subStyleId": s, "selectedPerkIds": perks, "current": current,
+                "isEditable": true, "isDeletable": true, "isValid": true, "isTemporary": false, "order": id })
+    };
+    vec![
+        page(1, "上单 征服者", 8000, 8400, [8010, 9111, 9104, 8299, 8444, 8242, 5005, 5008, 5001], true),
+        page(2, "对线 不灭", 8400, 8000, [8437, 8446, 8444, 8451, 9111, 9104, 5005, 5008, 5001], false),
+        page(3, "中单 电刑", 8100, 8200, [8112, 8143, 8140, 8135, 8226, 8210, 5008, 5008, 5001], false),
+    ]
+}
+
+/// 伪随机但固定，保证截图和测试可重复。
+pub fn dice(seed: i64, salt: i64, range: std::ops::Range<i64>) -> i64 {
+    let mut x = (seed.wrapping_mul(6_364_136_223_846_793_005) ^ salt.wrapping_mul(1_442_695_040_888_963_407)) as u64;
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    range.start + (x % (range.end - range.start) as u64) as i64
+}
+
+pub fn games(now_ms: i64) -> Vec<Value> {
+    let champs: Vec<i64> = champions().iter().filter_map(|c| c["id"].as_i64()).collect();
+    let items: Vec<i64> =
+        load(include_str!("../data/items.json")).iter().filter_map(|i| i["id"].as_i64()).filter(|i| (3000..4000).contains(i)).collect();
+    let mut at = now_ms - 2_400_000;
+    (0..20)
+        .map(|n| {
+            let id = 8_800_000_000 - n * 137;
+            at -= dice(id, 1, 2_200_000..9_000_000) + if n % 5 == 4 { 50_000_000 } else { 0 };
+            let win = dice(id, 2, 0..100) < 55;
+            let remake = n == 6;
+            let duration = if remake { 192 } else { dice(id, 3, 1_080..2_460) };
+            let queue = [420, 420, 440, 420, 450, 420, 420, 430][n as usize % 8];
+            let participants: Vec<Value> = (1..=10)
+                .map(|p| {
+                    let d = |salt: i64, r| dice(id * 11 + p, salt, r);
+                    let blue = p <= 5;
+                    let won = blue == win;
+                    let carry = if won { 3 } else { 0 };
+                    let support = p % 5 == 0;
+                    json!({
+                        "participantId": p, "teamId": if blue { 100 } else { 200 },
+                        "championId": champs[d(9, 0..champs.len() as i64) as usize], "spell1Id": 4,
+                        "spell2Id": ([12, 11, 14, 7, 3][(p as usize - 1) % 5]),
+                        "timeline": { "lane": (["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "BOTTOM"][(p as usize - 1) % 5]), "role": if support { "DUO_SUPPORT" } else { "SOLO" } },
+                        "stats": {
+                            "win": won, "kills": if remake { 0 } else { d(10, 0..11) + carry }, "deaths": if remake { 0 } else { d(11, 1..12) - carry.min(1) },
+                            "assists": if remake { 0 } else { d(12, 2..16) + carry }, "champLevel": if remake { 3 } else { d(13, 12..19) },
+                            "goldEarned": d(14, 8_000..17_000) * duration / 1_700, "totalMinionsKilled": if support { 30 } else { d(15, 120..260) * duration / 1_700 },
+                            "neutralMinionsKilled": d(16, 0..30), "totalDamageDealtToChampions": d(17, 9_000..41_000) * duration / 1_700,
+                            "totalDamageTaken": d(18, 12_000..45_000) * duration / 1_700, "visionScore": d(19, 8..60), "largestMultiKill": d(20, 1..5),
+                            "gameEndedInEarlySurrender": remake, "teamEarlySurrendered": false,
+                            "item0": items[d(21, 0..items.len() as i64) as usize], "item1": items[d(22, 0..items.len() as i64) as usize],
+                            "item2": items[d(23, 0..items.len() as i64) as usize], "item3": items[d(24, 0..items.len() as i64) as usize],
+                            "item4": if d(25, 0..3) > 0 { items[d(26, 0..items.len() as i64) as usize] } else { 0 }, "item5": 0, "item6": 3340,
+                            "perk0": 8010, "perkPrimaryStyle": 8000, "perkSubStyle": 8400
+                        }
+                    })
+                })
+                .collect();
+            let identities: Vec<Value> = (1..=10)
+                .map(|p| {
+                    let (name, tag) = match p { 1 => ("渡口听雨".into(), "60606".to_string()), 2..=5 => { let a = ALLIES[p as usize - 2]; (a.0.to_string(), a.1.into()) } _ => (format!("对手{}号", p - 5), "0000".into()) };
+                    json!({ "participantId": p, "player": { "gameName": name, "tagLine": tag, "summonerId": if p == 1 { ME } else { 9000 + p }, "puuid": format!("p{p}"), "profileIcon": 20 + p } })
+                })
+                .collect();
+            let team = |t: i64, w: bool| json!({ "teamId": t, "win": if w { "Win" } else { "Fail" }, "towerKills": dice(id, t, 1..11), "dragonKills": dice(id, t + 1, 0..5), "baronKills": dice(id, t + 2, 0..2), "bans": [] });
+            json!({
+                "gameId": id, "gameCreation": at, "gameDuration": duration, "gameMode": if queue == 450 { "ARAM" } else { "CLASSIC" },
+                "queueId": queue, "mapId": if queue == 450 { 12 } else { 11 }, "endOfGameResult": "GameComplete",
+                "participants": participants, "participantIdentities": identities, "teams": [team(100, win), team(200, !win)]
+            })
+        })
+        .collect()
+}

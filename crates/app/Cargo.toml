@@ -1,0 +1,39 @@
+[package]
+name = "app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "英雄联盟国服客户端的原生替代界面"
+
+[lib]
+name = "app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lol-client"
+path = "src/main.rs"
+
+[features]
+# 离屏截图与界面测试，只在开发时使用
+shots = ["gpui/test-support", "gpui_platform/test-support", "dep:mock-lcu", "dep:tokio"]
+
+[[bin]]
+name = "shots"
+path = "src/bin/shots.rs"
+required-features = ["shots"]
+
+[dependencies]
+lcu.workspace = true
+flow.workspace = true
+mock-lcu = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+anyhow.workspace = true
+image.workspace = true
+serde_json.workspace = true
+async-channel = "2.5"
+gpui = { version = "0.3", default-features = false, features = ["font-kit", "windows-manifest"] }
+gpui_platform = { version = "0.3", default-features = false, features = ["font-kit", "runtime_shaders"] }
+unicode-segmentation = "1"
+smallvec = "1"
+pinyin = "0.10"
