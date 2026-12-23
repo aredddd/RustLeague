@@ -81,6 +81,27 @@ pub fn launch(source: Arc<dyn ProcessSource>, mock: Option<PathBuf>, cx: &mut Ap
     show(true, cx);
 }
 
+/// 主窗口的设置。
+pub fn window_options(saved: Option<WindowBounds>, cx: &App) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(
+            saved.unwrap_or_else(|| WindowBounds::Windowed(Bounds::centered(None, size(px(1440.), px(900.)), cx))),
+        ),
+        window_min_size: Some(size(px(1240.), px(760.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("RustLeague".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(16.), px(16.))),
+        }),
+        // 图形库默认把不在前台的窗口限到每秒 30 帧，滚轮和悬停一眼能看出来卡。
+        // 我们静止时本来就不重画，用不着这个限制
+        inactive_frame_interval: None,
+        // 省电模式默认也是 30 帧，放宽到 60
+        low_power_frame_interval: Some(std::time::Duration::from_micros(16_667)),
+        ..Default::default()
+    }
+}
+
 /// 打开窗口；已经开着时，只有 `focus` 为真才提到前台。
 pub fn show(focus: bool, cx: &mut App) {
     let shell = cx.global::<Shell>();
@@ -101,19 +122,7 @@ pub fn show(focus: bool, cx: &mut App) {
     }
     let shell = cx.global::<Shell>();
     let (store, insight, saved) = (shell.store.clone(), shell.insight.clone(), shell.bounds);
-    let options = WindowOptions {
-        window_bounds: Some(
-            saved.unwrap_or_else(|| WindowBounds::Windowed(Bounds::centered(None, size(px(1440.), px(900.)), cx))),
-        ),
-        window_min_size: Some(size(px(1240.), px(760.))),
-        titlebar: Some(TitlebarOptions {
-            title: Some("RustLeague".into()),
-            appears_transparent: true,
-            traffic_light_position: Some(point(px(16.), px(16.))),
-        }),
-        focus,
-        ..Default::default()
-    };
+    let options = WindowOptions { focus, ..window_options(saved, cx) };
     let opened = cx.open_window(options, move |window, cx| {
         window.on_window_should_close(cx, |_, cx| {
             // 用户点关闭就是退出；官方界面由看门狗恢复
@@ -231,4 +240,16 @@ fn icon() -> anyhow::Result<Icon> {
         }
     }
     Ok(Icon::from_rgba(pixels, N, N)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn an_unfocused_window_is_not_held_to_thirty_frames(cx: &mut gpui::TestAppContext) {
+        let options = cx.update(|cx| window_options(None, cx));
+        assert_eq!(options.inactive_frame_interval, None);
+        assert!(options.low_power_frame_interval.is_some_and(|i| i.as_millis() <= 17));
+    }
 }

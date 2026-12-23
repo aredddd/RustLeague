@@ -8,7 +8,7 @@
 
 操作只发给本机客户端后台。选人数据和战绩另外读取几个网站：OP.GG（国际服）、掌盟（国服）和国服战绩服务。发给前两个的只有英雄、分路、段位；战绩服务用的是你登录客户端时已有的凭证。
 
-当前版本 0.5.0：选人时有推荐、对位胜率、出装和一键套用符文，双方阵容旁有近期战绩、组队和备注；海斗卡片和备战席标胜率，选定后有强化推荐；战绩页可以查别人；加了自动接受和自动再来一局两个开关。0.4.0 把选人和海斗整页重做，布局照官方习惯，直接打字就能搜英雄，海斗点卡片直接选定，常用操作换成图标。0.3.3 修了发不出聊天消息的问题。0.3.2 起商城目录在后台读好，换模式时画面立刻切过去。包含 0.2.1 对选人卡顿、官方界面来回跳、大乱斗没有卡片的修复。这些只在 Mac 上配模拟后台验证过，**还没在真机上确认**。实测步骤见 [docs/windows-test.md](docs/windows-test.md)。
+当前版本 0.5.1：窗口不在前台时，滚动和悬停不再被限到每秒 30 帧。0.5.0 起选人时有推荐、对位胜率、出装和一键套用符文，双方阵容旁有近期战绩、组队和备注；海斗卡片和备战席标胜率，选定后有强化推荐；战绩页可以查别人；加了自动接受和自动再来一局两个开关。0.4.0 把选人和海斗整页重做，布局照官方习惯，直接打字就能搜英雄，海斗点卡片直接选定，常用操作换成图标。0.3.3 修了发不出聊天消息的问题。0.3.2 起商城目录在后台读好，换模式时画面立刻切过去。包含 0.2.1 对选人卡顿、官方界面来回跳、大乱斗没有卡片的修复。这些只在 Mac 上配模拟后台验证过，**还没在真机上确认**。实测步骤见 [docs/windows-test.md](docs/windows-test.md)。
 
 ![大厅](docs/screenshots/lobby.jpg)
 
@@ -60,7 +60,7 @@ cargo fmt --all --check
 ```sh
 export PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH"
 cargo xwin build --release -p app --bin RustLeague --target x86_64-pc-windows-msvc -j4
-mkdir -p dist && cp target/x86_64-pc-windows-msvc/release/RustLeague.exe dist/RustLeague-0.5.0.exe
+mkdir -p dist && cp target/x86_64-pc-windows-msvc/release/RustLeague.exe dist/RustLeague-0.5.1.exe
 ```
 
 ## 代码结构
@@ -89,7 +89,7 @@ Mac（Apple M3 Pro）发布构建，配模拟数据实测。测量时屏幕锁�
 | 对局中（窗口已关，留在托盘） | 49 MB，CPU 0.00% |
 | 结算 | 80 MB，CPU 0.00% |
 
-选人的逐帧耗时另用 jank 测量，结果见 docs/report.md，口径见 docs/report-0.3.1.md：
+真实窗口的出帧用 tools/pace 测，结果见 docs/report-0.5.1.md。选人的逐帧耗时另用 jank 测量，结果见 docs/report.md，口径见 docs/report-0.3.1.md：
 
 ```sh
 cargo run --release -p app --features shots --bin jank

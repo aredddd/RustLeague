@@ -28,6 +28,11 @@ name = "jank"
 path = "src/bin/jank.rs"
 required-features = ["shots"]
 
+[[bin]]
+name = "pace"
+path = "src/bin/pace.rs"
+required-features = ["shots"]
+
 [dependencies]
 lcu.workspace = true
 flow.workspace = true
