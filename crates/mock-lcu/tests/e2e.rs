@@ -180,7 +180,95 @@ async fn whole_game_never_fights_the_official_ui() {
     assert!(rig.mock.kills().iter().all(|p| matches!(*p, "None" | "Lobby")), "{:?}", rig.mock.kills());
     assert_eq!(rig.mock.kills().len(), 2);
     let tucked = rig.sent("ux-minimize");
-    assert!((1..=3).contains(&tucked), "就位确认、选人、结算各最多一次：{tucked}");
+    assert!((1..=4).contains(&tucked), "就位确认、选人、轮到我选、结算各最多一次：{tucked}");
+}
+
+/// 主人真机反馈：轮到自己选英雄时官方界面又弹出来。每次都要收回去，选人里一次都不能关。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn official_ui_is_tucked_again_at_my_pick() {
+    let mut rig = Rig::new("popup", Script { native: true, ..fast(4.0) }).await;
+    rig.reach_lobby().await;
+    rig.mock.jump("ban", false);
+    rig.until("轮到我禁用", |m| m.board.as_ref().is_some_and(|b| b.stage == Stage::MyBan)).await;
+    rig.idle(1_500).await;
+    assert!(!rig.mock.ux_visible(), "进选人时弹出的已收起");
+    let before = rig.sent("ux-minimize");
+    let kills = rig.sent("kill-ux");
+    rig.act(Intent::Hover(122));
+    rig.act(Intent::Lock);
+    rig.until("轮到我选择", |m| m.board.as_ref().is_some_and(|b| b.stage == Stage::MyPick)).await;
+    rig.idle(1_500).await;
+    assert!(rig.model.board.as_ref().is_some_and(|b| b.stage == Stage::MyPick), "还在我的回合里");
+    assert!(!rig.mock.ux_visible(), "轮到我选时弹出的也收起");
+    assert_eq!(rig.sent("ux-minimize"), before + 1);
+    assert_eq!(rig.sent("kill-ux"), kills, "选人里不关");
+}
+
+fn at_my_ban(m: &flow::Model) -> bool {
+    m.board.as_ref().is_some_and(|b| b.stage == Stage::MyBan)
+}
+
+fn offered(m: &flow::Model) -> Vec<i64> {
+    m.champions.keys().copied().filter(|&c| m.offered(c)).collect()
+}
+
+/// 主人真机反馈：禁用列表是空的。后台在点下第一个英雄前只给 [-1]，这时要拿全部英雄顶上。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ban_turn_with_only_the_empty_ban_still_offers_champions() {
+    let mut rig = Rig::new("bans", fast(4.0)).await;
+    rig.reach_lobby().await;
+    rig.mock.jump("ban", true);
+    rig.until("轮到我禁用", |m| at_my_ban(m) && !m.champions.is_empty()).await;
+    rig.idle(1_500).await;
+    assert!(rig.model.guessing_bans(), "后台只给了空禁");
+    assert!(offered(&rig.model).len() > 100, "列表不能是空的：{}", offered(&rig.model).len());
+    assert!(!rig.model.offered(-1) && !rig.model.offered(0));
+    assert!(rig.mock.bodies("/actions/").is_empty(), "用户没点之前什么都不发");
+    assert!(rig.model.lock_target().is_none(), "没点英雄不能禁用");
+
+    rig.act(Intent::Hover(122));
+    rig.until("真清单到了", |m| at_my_ban(m) && !m.guessing_bans() && m.offered(86)).await;
+    rig.until("可以禁用", |m| m.lock_target().is_some()).await;
+    rig.act(Intent::Lock);
+    rig.until("禁用完成", |m| m.board.as_ref().is_some_and(|b| b.ally_bans.contains(&122))).await;
+    let bodies = rig.mock.bodies("/actions/");
+    assert!(bodies.iter().all(|b| b["championId"] == 122), "{bodies:?}");
+    assert_eq!(bodies.iter().filter(|b| b["completed"] == true).count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ban_works_even_if_the_list_never_comes() {
+    let mut rig = Rig::new("nobans", Script { no_bans: true, ..fast(4.0) }).await;
+    rig.reach_lobby().await;
+    rig.mock.jump("ban", true);
+    rig.until("轮到我禁用", |m| at_my_ban(m) && !m.champions.is_empty()).await;
+    rig.effects.clear();
+    rig.act(Intent::Hover(122));
+    rig.idle(2_600).await;
+    let asked = |e: &&Effect| matches!(e, Effect::Fetch { uri, .. } if uri.contains("bannable"));
+    let asked = rig.effects.iter().filter(asked).count();
+    assert!((2..=5).contains(&asked), "隔一秒重取一次：{asked}");
+    assert!(rig.model.guessing_bans() && rig.model.offered(86));
+    rig.act(Intent::Lock);
+    rig.until("禁用完成", |m| m.board.as_ref().is_some_and(|b| b.ally_bans.contains(&122))).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ban_that_did_nothing_can_be_clicked_again() {
+    let mut rig = Rig::new("deafban", fast(4.0)).await;
+    rig.reach_lobby().await;
+    rig.mock.jump("ban", true);
+    rig.until("轮到我禁用", |m| at_my_ban(m) && !m.champions.is_empty()).await;
+    rig.act(Intent::Hover(122));
+    rig.until("悬停完成", |m| m.lock_target().is_some() && !m.guessing_bans()).await;
+    rig.mock.fault("/actions/", FaultKind::Ignored);
+    rig.act(Intent::Lock);
+    let before = rig.mock.bodies("/actions/").len();
+    rig.idle(3_500).await;
+    assert!(at_my_ban(&rig.model));
+    assert!(rig.mock.bodies("/actions/").len() <= before + 1, "程序自己不重发");
+    rig.act(Intent::Lock);
+    rig.until("再点一次就成", |m| m.board.as_ref().is_some_and(|b| b.ally_bans.contains(&122))).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

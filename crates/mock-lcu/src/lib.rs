@@ -53,12 +53,15 @@ pub enum FaultKind {
     LostRequest,
     /// 明确拒绝
     Reject,
+    /// 答复成功，其实没生效
+    Ignored,
 }
 
 struct Shared {
     world: Mutex<World>,
     events: broadcast::Sender<String>,
     writes: Mutex<Vec<String>>,
+    bodies: Mutex<Vec<(String, Value)>>,
     faults: Mutex<Vec<Fault>>,
     dir: PathBuf,
     token: Mutex<(u16, u32, String)>,
@@ -77,6 +80,7 @@ impl Mock {
             world: Mutex::new(World::new(script)),
             events: broadcast::channel(4096).0,
             writes: Mutex::default(),
+            bodies: Mutex::default(),
             faults: Mutex::default(),
             dir: dir.to_path_buf(),
             token: Mutex::default(),
@@ -148,6 +152,11 @@ impl Mock {
     /// 收到的全部写请求，形如 `PATCH /lol-champ-select/...`。
     pub fn writes(&self) -> Vec<String> {
         self.shared.writes.lock().unwrap().clone()
+    }
+
+    /// 收到的写请求内容，路径里含有 `part` 的才算。
+    pub fn bodies(&self, part: &str) -> Vec<Value> {
+        self.shared.bodies.lock().unwrap().iter().filter(|(p, _)| p.contains(part)).map(|(_, b)| b.clone()).collect()
     }
 
     pub fn phase(&self) -> &'static str {
@@ -315,10 +324,12 @@ async fn serve(shared: Arc<Shared>, mut req: Request<Incoming>) -> Result<Respon
     let body = req.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
     let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
     shared.writes.lock().unwrap().push(format!("{method} {path}"));
+    shared.bodies.lock().unwrap().push((path.clone(), body.clone()));
     let slow = if path == "/lol-lobby/v2/lobby" { shared.world.lock().unwrap().script.room_ms } else { 0 };
     tokio::time::sleep(Duration::from_millis(slow)).await;
     match shared.take_fault(&path) {
         Some(FaultKind::LostRequest) => Err(Dropped),
+        Some(FaultKind::Ignored) => Ok(reply(204, &Value::Null)),
         Some(FaultKind::Reject) => Ok(reply(500, &json!({ "message": "Simulated refusal." }))),
         fault => {
             let refused = shape::refuse(&method, &path, &body).map(|why| (400, why));

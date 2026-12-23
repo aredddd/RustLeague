@@ -10,7 +10,6 @@ use insights::{Candidate, Choice, FEW_BASE, FEW_MATCHUP, HallMode, Lane, Pick, R
 
 use crate::{
     champ::{Fit, locked},
-    crew::position,
     icons::{Icon, icon, named},
     insight::{Insight, Turns},
     people::{self, NoteBox, rate, waiting},
@@ -283,7 +282,7 @@ impl Side {
                     .rounded(fit.p(8.))
                     .cursor_pointer()
                     .hover(|s| s.bg(ink2()))
-                    .child(lane(position(which), fit.p(26.), fog()))
+                    .child(lane(which.key(), fit.p(26.), fog()))
                     .on_click(cx.listener(move |this, _, _, cx| this.insight.read(cx).lane(cell, Some(which))));
                 named(button, which.label())
             }))
@@ -368,7 +367,7 @@ impl Side {
             .h(fit.p(36.))
             .px(fit.p(8.))
             .gap(fit.p(8.))
-            .child(lane(position(query.lane), fit.p(18.), fog()))
+            .child(lane(query.lane.key(), fit.p(18.), fog()))
             .children(query.versus.map(|foe| {
                 row().gap(fit.p(6.)).child(note("对").text_size(fit.p(13.))).child(face(store, foe, fit.p(28.), fit.p(6.)))
             }))

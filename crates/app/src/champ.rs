@@ -339,13 +339,20 @@ impl ChampSelect {
         };
         let ring = if picking || banning { Some(if banning { foe() } else { gold() }) } else { None };
         let swaps = self.swaps(&seat.swaps, fit, cx);
-        let lane_mark = (swaps.is_none() && !text::position(&seat.position).is_empty()).then(|| {
-            col()
-                .items_center()
-                .gap(fit.p(3.))
-                .child(lane(&seat.position, fit.p(22.), fog()))
-                .when(seat.autofilled, |d| d.child(div().text_size(fit.p(13.)).text_color(warn()).child("补位")))
+        // 分路固定在人名前面，有没有交换按钮都在同一个地方
+        let place = Some(text::position(&seat.position)).filter(|p| !p.is_empty()).map(|place| {
+            let color = if seat.me { gold() } else { snow_hi() };
+            row()
+                .flex_none()
+                .gap(fit.p(6.))
+                .child(lane(&seat.position, fit.p(20.), color))
+                .child(bold(place, fit.p(17.)).line_height(fit.p(22.)).whitespace_nowrap().text_color(color))
         });
+        // 有交换按钮时，分路后面放不下人名，挪到下一行；“正在禁用”“预选”已由底色、头像表示，让给人名
+        let crowded = place.is_some() && swaps.is_some() && !player.is_empty();
+        let plain = asked.is_none() && sent.is_none() && (seat.ban_hover <= 0 || !banning);
+        let state = if crowded && plain { Some((player.clone(), fog())) } else { state };
+        let player = if crowded { String::new() } else { player };
         row()
             .absolute()
             .left_0()
@@ -374,17 +381,17 @@ impl ChampSelect {
                     .ml(fit.p(15.))
                     .gap(fit.p(1.))
                     .child(bold(name, fit.p(18.)).truncate().text_color(snow_hi()))
-                    .when(!player.is_empty(), |d| {
-                        d.child(div().truncate().text_size(fit.p(15.)).line_height(fit.p(20.)).text_color(fog()).child(player))
+                    .when(place.is_some() || !player.is_empty(), |d| {
+                        let who = div().flex_1().min_w_0().truncate().text_size(fit.p(15.)).line_height(fit.p(22.));
+                        d.child(row().gap(fit.p(9.)).children(place).child(who.text_color(fog()).child(player)))
                     })
                     .children(state.map(|(text, tint)| {
-                        div().whitespace_nowrap().text_size(fit.p(15.)).line_height(fit.p(20.)).text_color(tint).child(text)
+                        div().truncate().text_size(fit.p(15.)).line_height(fit.p(20.)).text_color(tint).child(text)
                     })),
             )
             // 给倒计时的大数字留位置
             .when(seat.me && seat.acting.is_some(), |d| d.child(div().flex_none().w(fit.p(56.))))
             .children(swaps)
-            .children(lane_mark)
     }
 
     /// 和这个人能做的交换，排在行尾。有请求在途时只留和它有关的。

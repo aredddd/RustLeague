@@ -4,7 +4,8 @@
 //! 这是它的正常行为，拦不住。所以这里的原则是不和它对抗：
 //!
 //! - 只有在大厅里（没有排队、没有对局）才关官方界面。选人末尾关掉它会被当成秒退，绝不能做；
-//! - 就位确认、选人、结算期间，它每冒出来一回最多替用户收起一次，再出来就随它去，并在界面上说明；
+//! - 就位确认、选人、结算期间只收起、不关闭。后台一局里会让它露面好几次（例如轮到自己选英雄时），
+//!   每次露面收一次；收不下去，或短时间内反复弹，就随它去，并在界面上说明；
 //! - 回到大厅后关一次；又回来就隔一段时间再试一次；还回来就停手，直到用户自己点。
 
 use crate::Millis;
@@ -29,7 +30,7 @@ pub enum Zone {
     Unknown,
     /// 大厅：可以关。
     Calm,
-    /// 排队、就位确认、选人、结算：不能关，每段最多收起一次。带的数字区分是第几段。
+    /// 排队、就位确认、选人、结算：不能关，只能收起。带的数字区分是第几段。
     Busy(u32),
     /// 选人末尾到游戏里：完全不碰。
     HandsOff,
@@ -64,13 +65,19 @@ const SHOWN: Millis = 600;
 /// 收起后这么久还在，就算它不肯走。
 const STUBBORN: Millis = 3_000;
 const TRIES: usize = 2;
+/// 收过一次又露面时不用再等它画完
+const AGAIN: Millis = 200;
+/// 一段里最多收这么多次
+const TUCKS: usize = 6;
+/// 这么短的时间里已经收了三次，说明是在来回抢，停手
+const FLURRY: Millis = 10_000;
 
 #[derive(Debug)]
 pub struct UxGuard {
     pub mode: UxMode,
     /// 只收起、不关闭：多占内存，换来进选人时后台不用重新启动它。
     pub keep: bool,
-    /// 这一段里已经收过一次又出来了，不再动它。界面据此说明。
+    /// 这一段里收不住它，不再动它。界面据此说明。
     pub yielded: bool,
     zone: Zone,
     zone_since: Millis,
@@ -79,8 +86,10 @@ pub struct UxGuard {
     shown_since: Millis,
     /// 这次回到大厅以来已经动手的时刻
     tries: Vec<Millis>,
-    /// 当前忙碌段里收起的时刻
-    tucked: Option<Millis>,
+    /// 当前忙碌段里每次收起的时刻
+    tucks: Vec<Millis>,
+    /// 连续几次收了没反应
+    stuck: usize,
 }
 
 impl Default for UxGuard {
@@ -95,7 +104,8 @@ impl Default for UxGuard {
             running_since: 0,
             shown_since: 0,
             tries: vec![],
-            tucked: None,
+            tucks: vec![],
+            stuck: 0,
         }
     }
 }
@@ -116,8 +126,7 @@ impl UxGuard {
                 self.tries.clear();
             }
             if zone != Zone::HandsOff {
-                self.tucked = None;
-                self.yielded = false;
+                self.forget_tucks();
             }
             self.zone = zone;
             self.zone_since = now;
@@ -161,19 +170,32 @@ impl UxGuard {
         if !self.seen.on_screen() || self.yielded || now < self.busy_at() {
             return None;
         }
-        if self.tucked.is_some() {
+        self.stuck = if self.tucks.last().is_some_and(|&at| self.shown_since <= at) { self.stuck + 1 } else { 0 };
+        let flurry = self.tucks.iter().rev().nth(2).is_some_and(|&at| now < at + FLURRY);
+        if self.stuck >= 2 || flurry || self.tucks.len() >= TUCKS {
             self.yielded = true;
             return None;
         }
-        self.tucked = Some(now);
+        self.tucks.push(now);
         Some(UxAct::Minimize)
     }
 
+    fn forget_tucks(&mut self) {
+        self.tucks.clear();
+        self.stuck = 0;
+        self.yielded = false;
+    }
+
+    /// 这一段里收起过几次，写日志用。
+    pub fn tucked(&self) -> usize {
+        self.tucks.len()
+    }
+
     fn busy_at(&self) -> Millis {
-        match self.tucked {
-            // 收起后又重新露面，立刻认输；一直没收下去则多等一会儿
-            Some(at) if self.shown_since > at => self.shown_since,
-            Some(at) => at + STUBBORN,
+        match self.tucks.last() {
+            // 收起后又重新露面；一直没收下去则多等一会儿
+            Some(&at) if self.shown_since > at => self.shown_since + AGAIN,
+            Some(&at) => at + STUBBORN,
             None => self.shown_since.max(self.zone_since) + SHOWN,
         }
     }
@@ -189,8 +211,7 @@ impl UxGuard {
     pub fn take_over(&mut self) {
         self.mode = UxMode::Ours;
         self.tries.clear();
-        self.tucked = None;
-        self.yielded = false;
+        self.forget_tucks();
         self.zone_since = 0;
         self.running_since = 0;
         self.shown_since = 0;
@@ -283,20 +304,44 @@ mod tests {
     }
 
     #[test]
-    fn tucks_away_once_per_stretch_then_yields() {
+    fn tucks_away_every_time_the_backend_shows_it() {
         let mut g = ours();
-        assert_eq!(watch(&mut g, SHOWN, Zone::Busy(1), 0, 1_000), [(600, UxAct::Minimize)]);
-        assert!(watch(&mut g, HIDDEN, Zone::Busy(1), 1_000, 3_000).is_empty());
-        assert!(watch(&mut g, SHOWN, Zone::Busy(1), 3_000, 100_000).is_empty());
+        // 进选人、轮到我禁、轮到我选，各弹一次
+        for t in [0, 30_000, 60_000] {
+            let acts = watch(&mut g, SHOWN, Zone::Busy(1), t, t + 1_000);
+            assert!(acts.len() == 1 && acts[0].1 == UxAct::Minimize, "{acts:?}");
+            assert!(watch(&mut g, HIDDEN, Zone::Busy(1), t + 1_000, t + 30_000).is_empty());
+        }
+        assert!(!g.yielded && g.may_steal_focus());
+        // 选人末尾再出来，一下都不碰
+        assert!(watch(&mut g, SHOWN, Zone::HandsOff, 90_000, 200_000).is_empty());
+    }
+
+    #[test]
+    fn stops_when_it_keeps_popping_back() {
+        let mut g = ours();
+        let mut acts = 0;
+        for t in (0..60_000).step_by(1_500) {
+            acts += watch(&mut g, SHOWN, Zone::Busy(1), t, t + 1_000).len();
+            watch(&mut g, HIDDEN, Zone::Busy(1), t + 1_000, t + 1_500);
+        }
+        assert_eq!(acts, 3, "十秒里收了三次还弹，就不抢了");
         assert!(g.yielded && !g.may_steal_focus());
-        // 下一段（例如就位确认之后的选人）可以再收一次
+        // 下一段（例如就位确认之后的选人）重新开始
         assert_eq!(watch(&mut g, SHOWN, Zone::Busy(2), 100_000, 101_000), [(100_600, UxAct::Minimize)]);
+        // 隔得再久，一段里也有上限
+        let mut acts = 1;
+        for t in (120_000..900_000).step_by(20_000) {
+            watch(&mut g, HIDDEN, Zone::Busy(2), t, t + 1_000);
+            acts += watch(&mut g, SHOWN, Zone::Busy(2), t + 1_000, t + 2_000).len();
+        }
+        assert_eq!(acts, TUCKS);
     }
 
     #[test]
     fn yields_when_minimize_has_no_effect() {
         let mut g = ours();
-        assert_eq!(watch(&mut g, SHOWN, Zone::Busy(1), 0, 60_000).len(), 1);
+        assert_eq!(watch(&mut g, SHOWN, Zone::Busy(1), 0, 60_000).len(), 2);
         assert!(g.yielded);
     }
 

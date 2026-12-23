@@ -1,14 +1,13 @@
 //! 面向用户的中文文案与格式化。
 
+use insights::Lane;
+
+/// 客户端位置代号的中文名。五条分路的叫法只写在 [`Lane::label`]；“补位”只来自排队时的选择。
 pub fn position(p: &str) -> &'static str {
-    match p.to_ascii_uppercase().as_str() {
-        "TOP" => "上路",
-        "JUNGLE" => "打野",
-        "MIDDLE" => "中路",
-        "BOTTOM" => "下路",
-        "UTILITY" => "辅助",
-        "FILL" => "补位",
-        _ => "",
+    match Lane::parse(p) {
+        Some(lane) => lane.label(),
+        None if p.eq_ignore_ascii_case("FILL") => "补位",
+        None => "",
     }
 }
 
@@ -158,5 +157,28 @@ mod tests {
         assert_eq!(percent(0.5234), "52.3%");
         assert_eq!([games(812), games(12_340), games(2_345_678)], ["812 场", "1.2 万场", "234 万场"]);
         assert_eq!(ago(0, 3 * 3_600_000), "3 小时前");
+    }
+}
+
+#[cfg(test)]
+mod position_tests {
+    use super::position;
+
+    #[test]
+    fn support_is_never_called_autofill() {
+        for (code, name) in [
+            ("top", "上单"),
+            ("jungle", "打野"),
+            ("middle", "中单"),
+            ("bottom", "下路"),
+            ("utility", "辅助"),
+            ("UTILITY", "辅助"),
+            ("FILL", "补位"),
+            ("fill", "补位"),
+            ("UNSELECTED", ""),
+            ("", ""),
+        ] {
+            assert_eq!(position(code), name, "{code}");
+        }
     }
 }

@@ -72,6 +72,27 @@ pub fn complaint(message: &str, said: &[String]) -> String {
     out
 }
 
+/// 英雄清单里有几个真英雄。-1 是“空禁”，不算。
+pub fn roster(data: Option<&Value>) -> String {
+    match data.and_then(Value::as_array) {
+        None => "没有".into(),
+        Some(list) => {
+            let real = list.iter().filter_map(Value::as_i64).filter(|&id| id > 0).count();
+            format!("{real} 个英雄，共 {} 项{}", list.len(), if list.iter().any(|v| v == -1) { "，含空禁" } else { "" })
+        }
+    }
+}
+
+/// 请求里可以原样记的部分：只有禁用、选择时的英雄编号和是否锁定，别的内容一概不记。
+pub fn choice(path: &str, body: Option<&Value>) -> String {
+    if !path.starts_with("/lol-champ-select/v1/session/actions/") {
+        return String::new();
+    }
+    let Some(body) = body else { return String::new() };
+    let kind = body["type"].as_str().map_or("", word);
+    format!(" 英雄 {} 锁定 {} {kind}", body["championId"], body["completed"].as_bool().unwrap_or(false))
+}
+
 /// 当前选人情况的一句话，有变化才写日志。
 pub fn brief(model: &Model) -> Option<String> {
     let (s, board) = (model.session.as_ref()?, model.board.as_ref()?);
@@ -93,12 +114,12 @@ pub fn brief(model: &Model) -> Option<String> {
             } else {
                 "未到"
             };
-            format!("{}{state}", word(&a.kind))
+            format!("{}{state}({})", word(&a.kind), a.champion_id)
         })
         .collect();
     let config = model.lobby.as_ref().map(|l| &l.game_config);
     Some(format!(
-        "选人：队列 {} 房间队列 {} 模式 {} 自定义 {} 阶段 {}/{:?} 形态 {form} 我的动作 [{}] 已有英雄 {} 卡片 {} 备战席 {}({}) 重随 {}({}) 可选英雄 {} 分路数据 {} 队友 {} 对手 {}",
+        "选人：队列 {} 房间队列 {} 模式 {} 自定义 {} 阶段 {}/{:?} 形态 {form} 我的动作 [{}] 已有英雄 {} 卡片 {} 备战席 {}({}) 重随 {}({}) 可选英雄 {} 可禁用 {}{} 分路数据 {} 队友 {} 对手 {}",
         s.queue_id,
         config.map_or(0, |c| c.queue_id),
         word(model.game_mode()),
@@ -113,6 +134,8 @@ pub fn brief(model: &Model) -> Option<String> {
         s.rerolls_remaining,
         s.allow_rerolling,
         model.pickable.len(),
+        model.bannable.len(),
+        if model.guessing_bans() { "（没给，用全部英雄顶替）" } else { "" },
         model.lanes.len(),
         s.my_team.len(),
         s.their_team.len(),
@@ -151,6 +174,17 @@ mod tests {
         let long = format!("{} secre", "x ".repeat(197));
         assert_eq!(long.len(), lcu::REASON_MAX);
         assert!(!complaint(&long, &["secret".into()]).contains("secre"));
+    }
+
+    #[test]
+    fn rosters_and_choices_show_numbers_only() {
+        assert_eq!(roster(Some(&json!([-1]))), "0 个英雄，共 1 项，含空禁");
+        assert_eq!(roster(Some(&json!([1, 2]))), "2 个英雄，共 2 项");
+        assert_eq!(roster(None), "没有");
+        let action = "/lol-champ-select/v1/session/actions/3";
+        let body = json!({ "championId": 122, "completed": true, "type": "ban", "note": "张三" });
+        assert_eq!(choice(action, Some(&body)), " 英雄 122 锁定 true ban");
+        assert_eq!(choice("/lol-chat/v1/conversations/x/messages", Some(&json!({ "body": "你好" }))), "");
     }
 
     #[test]

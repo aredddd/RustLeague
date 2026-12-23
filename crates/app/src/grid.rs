@@ -3,11 +3,12 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use flow::{Intent, Stage};
+use flow::{Board, Intent, Stage};
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable, IntoElement, Render, UniformListScrollHandle, Window, div,
     prelude::*, px, relative, uniform_list,
 };
+use insights::Lane;
 
 use crate::{
     champ::Fit,
@@ -15,13 +16,11 @@ use crate::{
     input::{InputEvent, TextInput},
     search::{self, Entry},
     store::Store,
-    text,
     theme::*,
     widgets::*,
 };
 
 const COLUMNS: usize = 6;
-const LANES: [&str; 5] = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"];
 /// 格子里“随机”那一格的编号
 const RANDOM: i64 = 0;
 
@@ -32,7 +31,7 @@ pub struct Grid {
     query: String,
     /// 按拼音排好的全部英雄
     index: Vec<Entry>,
-    lane: Option<&'static str>,
+    lane: Option<Lane>,
     scroll: UniformListScrollHandle,
     /// 上次画的时候，和格子有关的全部内容
     seen: Vec<i64>,
@@ -104,36 +103,29 @@ impl Grid {
             store.icons_epoch(),
             model.selected().unwrap_or(0),
             (board.stage == Stage::MyBan) as i64,
-            board.my_action.as_ref().is_some_and(|a| a.kind == "ban") as i64,
+            board.banning() as i64,
             board.hover_target.is_some() as i64,
             model.lanes.len() as i64,
         ];
         out.extend(self.index.iter().map(|e| {
             let id = e.id;
             let banned = board.ally_bans.contains(&id) || board.enemy_bans.contains(&id);
-            let flags = [
-                model.can_pick(id),
-                board.taken(id),
-                banned,
-                board.wanted_by_ally(id),
-                model.pickable.contains(&id),
-                model.bannable.contains(&id),
-            ];
+            let flags = [model.can_pick(id), board.taken(id), banned, board.wanted_by_ally(id), model.offered(id)];
             flags.iter().fold(id, |n, &f| n * 2 + f as i64)
         }));
         out
     }
 
     fn banning(&self, cx: &App) -> bool {
-        let board = self.store.read(cx).model.board.as_ref();
-        board.and_then(|b| b.my_action.as_ref()).is_some_and(|a| a.kind == "ban")
+        self.store.read(cx).model.board.as_ref().is_some_and(Board::banning)
     }
 
     fn candidates(&self, cx: &App) -> Vec<i64> {
         let model = &self.store.read(cx).model;
-        let pool = if self.banning(cx) { &model.bannable } else { &model.pickable };
-        let here = |id: i64| self.lane.is_none_or(|l| model.lanes.get(&id).is_some_and(|all| all.iter().any(|x| x == l)));
-        self.index.iter().filter(|e| pool.contains(&e.id) && here(e.id) && e.matches(&self.query)).map(|e| e.id).collect()
+        let here = |id: i64| {
+            self.lane.is_none_or(|l| model.lanes.get(&id).is_some_and(|all| all.iter().any(|x| Lane::parse(x) == Some(l))))
+        };
+        self.index.iter().filter(|e| model.offered(e.id) && here(e.id) && e.matches(&self.query)).map(|e| e.id).collect()
     }
 
     /// 和官方一样：从眼前这些能选的里随便挑一个点上，锁不锁由用户自己决定。
@@ -151,23 +143,23 @@ impl Grid {
         let known = !self.store.read(cx).model.lanes.is_empty();
         let side = fit.p(44.).max(px(40.));
         let lanes = row().gap(fit.p(6.)).when(known, |d| {
-            d.children(LANES.map(|which| {
+            d.children(Lane::ALL.map(|which| {
                 let on = self.lane == Some(which);
                 let button = row()
-                    .id(which)
+                    .id(("lane", which as u64))
                     .size(side)
                     .justify_center()
                     .rounded(fit.p(8.))
                     .cursor_pointer()
                     .when(on, |d| d.bg(ink3()))
                     .hover(|s| s.bg(ink2()))
-                    .child(lane(which, fit.p(22.), if on { gold() } else { fog() }))
+                    .child(lane(which.key(), fit.p(22.), if on { gold() } else { fog() }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.lane = (this.lane != Some(which)).then_some(which);
                         this.to_top();
                         cx.notify();
                     }));
-                named(button, text::position(which))
+                named(button, which.label())
             }))
         });
         let search = row()
@@ -255,7 +247,7 @@ impl Render for Grid {
             list.insert(0, RANDOM);
         }
         let body: AnyElement = if list.is_empty() {
-            let loading = self.store.read(cx).model.pickable.is_empty();
+            let loading = !self.index.iter().any(|e| self.store.read(cx).model.offered(e.id));
             col()
                 .flex_1()
                 .items_center()

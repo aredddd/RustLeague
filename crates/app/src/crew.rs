@@ -142,7 +142,7 @@ impl Crew {
                         .cursor_pointer()
                         .rounded(fit.p(8.))
                         .hover(|s| s.bg(ink3()))
-                        .child(lane(position(which), fit.p(22.), if on { gold() } else { snow() }))
+                        .child(lane(which.key(), fit.p(22.), if on { gold() } else { snow() }))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.editing = None;
                             // 再点已经指定的那一路，就恢复自动
@@ -174,7 +174,7 @@ impl Crew {
             .rounded(fit.p(8.))
             .cursor_pointer()
             .hover(|s| s.bg(ink2()))
-            .child(lane(pick.lane.map_or("", position), fit.p(22.), if guess { mist() } else { fog() }))
+            .child(lane(pick.lane.map_or("", Lane::key), fit.p(22.), if guess { mist() } else { fog() }))
             .when(guess, |d| d.child(div().text_size(fit.p(12.)).line_height(fit.p(14.)).text_color(mist()).child("推测")))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.editing = Some(cell);
@@ -214,17 +214,6 @@ fn pill(rate: f64, small: bool, fit: Fit) -> Div {
         .line_height(fit.p(18.))
         .text_color(if small { mist() } else { snow() })
         .child(text::percent(rate))
-}
-
-/// 自绘分路图标认的写法。
-pub fn position(lane: Lane) -> &'static str {
-    match lane {
-        Lane::Top => "TOP",
-        Lane::Jungle => "JUNGLE",
-        Lane::Mid => "MIDDLE",
-        Lane::Bot => "BOTTOM",
-        Lane::Support => "UTILITY",
-    }
 }
 
 /// 谁坐在哪、备战席有谁。会话每秒都在变，这些不变就不用重画。

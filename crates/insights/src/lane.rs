@@ -27,11 +27,23 @@ impl Lane {
         })
     }
 
+    /// 客户端的写法，也是发给客户端时用的。
+    pub fn key(self) -> &'static str {
+        match self {
+            Lane::Top => "TOP",
+            Lane::Jungle => "JUNGLE",
+            Lane::Mid => "MIDDLE",
+            Lane::Bot => "BOTTOM",
+            Lane::Support => "UTILITY",
+        }
+    }
+
+    /// 全部界面共用的叫法。
     pub fn label(self) -> &'static str {
         match self {
-            Lane::Top => "上路",
+            Lane::Top => "上单",
             Lane::Jungle => "打野",
-            Lane::Mid => "中路",
+            Lane::Mid => "中单",
             Lane::Bot => "下路",
             Lane::Support => "辅助",
         }
@@ -144,6 +156,12 @@ mod tests {
     fn client_values_from_both_vocabularies() {
         assert_eq!(Lane::parse("BOTTOM"), Lane::parse("adc"));
         assert_eq!(Lane::parse("utility"), Some(Lane::Support));
+        // 队友的 assignedPosition 到查询参数，一路不能串
+        let asked = ["top", "jungle", "middle", "bottom", "utility"].map(|p| Lane::parse(p).unwrap().opgg());
+        assert_eq!(asked, ["top", "jungle", "mid", "adc", "support"]);
+        assert!(Lane::ALL.iter().all(|l| Lane::parse(l.key()) == Some(*l) && Lane::parse(l.opgg()) == Some(*l)));
+        // “补位”是排队时的选择，不是一条分路
+        assert!(["FILL", "", "NONE", "UNSELECTED"].iter().all(|p| Lane::parse(p).is_none()));
         assert_eq!(Lane::parse(""), None);
         assert_eq!(Lane::parse("NONE"), None);
     }

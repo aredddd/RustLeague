@@ -80,6 +80,7 @@ pub struct Seat {
     /// 从 1 开始的楼层
     pub floor: usize,
     pub me: bool,
+    /// 没有分路的模式为空
     pub position: String,
     /// 空串表示名字被隐藏
     pub name: String,
@@ -93,7 +94,6 @@ pub struct Seat {
     pub ban_hover: i64,
     pub spells: [i64; 2],
     pub skin: i64,
-    pub autofilled: bool,
     pub swaps: Vec<Swap>,
 }
 
@@ -117,8 +117,25 @@ impl Board {
         let actions = || s.actions.iter().flatten();
         let mine = |a: &&Action| a.actor_cell_id == s.local_player_cell_id && !a.completed;
         let real = |a: &&Action| matches!(a.kind.as_str(), "ban" | "pick");
-        let my_action = actions().filter(real).find(|a| mine(a) && a.is_in_progress).cloned();
+        let planning = s.timer.phase == "PLANNING";
+        // 官方界面不看 isInProgress，而是把第一组没做完的当作当前组；没有任何动作标着进行中时照它的办法
+        let current = s.actions.iter().find(|g| g.iter().any(|a| !a.completed));
+        let waiting = s.timer.phase == "BAN_PICK" && !actions().any(|a| a.is_in_progress);
+        let my_action = actions()
+            .filter(real)
+            // 预选阶段禁用那一组可能已经标成进行中，但这时点英雄是亮意向，不能写进禁用动作
+            .find(|a| mine(a) && a.is_in_progress && !(planning && a.kind == "ban"))
+            .or_else(|| current.filter(|_| waiting)?.iter().filter(real).find(mine))
+            .cloned();
         let next_pick = actions().find(|a| mine(a) && a.kind == "pick").cloned();
+
+        let has_picks = actions().any(|a| a.kind == "pick");
+        let form = match () {
+            _ if s.allow_subset_champion_picks => Form::Cards,
+            _ if s.bench_enabled && !has_picks => Form::Bench,
+            _ => Form::Grid,
+        };
+        let laned = form == Form::Grid && !s.is_custom_game;
 
         let stage = match s.timer.phase.as_str() {
             "PLANNING" => Stage::Planning,
@@ -146,7 +163,7 @@ impl Board {
                 cell: m.cell_id,
                 floor: i + 1,
                 me,
-                position: m.assigned_position.to_ascii_uppercase(),
+                position: if laned { m.assigned_position.to_ascii_uppercase() } else { String::new() },
                 name: visible_name(m),
                 champion,
                 locked,
@@ -155,7 +172,6 @@ impl Board {
                 ban_hover: current.filter(|a| a.kind == "ban").map_or(0, |a| a.champion_id),
                 spells: [m.spell1_id, m.spell2_id].map(valid_spell),
                 skin: m.selected_skin_id,
-                autofilled: m.is_autofilled,
                 swaps: if ally && !me { swaps_with(s, m.cell_id) } else { Vec::new() },
             }
         };
@@ -170,12 +186,6 @@ impl Board {
         };
 
         let ban_actions = actions().filter(|a| a.kind == "ban" && a.actor_cell_id >= 0).count();
-        let has_picks = actions().any(|a| a.kind == "pick");
-        let form = match () {
-            _ if s.allow_subset_champion_picks => Form::Cards,
-            _ if s.bench_enabled && !has_picks => Form::Bench,
-            _ => Form::Grid,
-        };
         Self {
             stage,
             form,
@@ -187,6 +197,11 @@ impl Board {
             hover_target: my_action.clone().or(next_pick),
             my_action,
         }
+    }
+
+    /// 正轮到我禁用。
+    pub fn banning(&self) -> bool {
+        self.my_action.as_ref().is_some_and(|a| a.kind == "ban")
     }
 
     pub fn me(&self) -> Option<&Seat> {
@@ -303,6 +318,41 @@ mod tests {
         assert_eq!(b.stage, Stage::MyPick);
         assert_eq!(b.ally_bans, [33]);
         assert!(b.taken(33));
+    }
+
+    /// 预选阶段后台已经把禁用组标成进行中：点英雄只能是亮意向，不能发到禁用动作上。
+    #[test]
+    fn planning_never_touches_the_ban_even_when_it_is_marked_in_progress() {
+        let b = Board::build(&session(
+            "PLANNING",
+            vec![vec![action(1, 1, "ban", 0, false, true)], vec![action(9, 1, "pick", 0, false, false)]],
+        ));
+        assert!(b.my_action.is_none() && !b.banning());
+        assert_eq!(b.hover_target.unwrap().id, 9);
+    }
+
+    #[test]
+    fn my_turn_is_found_without_the_in_progress_mark() {
+        let groups = |marked: bool| {
+            vec![
+                vec![action(1, 0, "ban", 5, true, false), action(2, 1, "ban", 0, false, false)],
+                vec![action(9, 1, "pick", 0, false, marked)],
+            ]
+        };
+        let b = Board::build(&session("BAN_PICK", groups(false)));
+        assert_eq!((b.stage, b.my_action.unwrap().id), (Stage::MyBan, 2));
+        // 有动作标着进行中时，以标记为准
+        assert_eq!(Board::build(&session("BAN_PICK", groups(true))).my_action.unwrap().id, 9);
+    }
+
+    #[test]
+    fn positions_only_where_lanes_exist() {
+        let s = session("BAN_PICK", vec![vec![action(9, 1, "pick", 0, false, true)]]);
+        assert_eq!(Board::build(&s).allies[0].position, "TOP");
+        for (cards, custom) in [(true, false), (false, true)] {
+            let s = ChampSelectSession { allow_subset_champion_picks: cards, is_custom_game: custom, ..s.clone() };
+            assert!(Board::build(&s).allies.iter().all(|a| a.position.is_empty()));
+        }
     }
 
     #[test]

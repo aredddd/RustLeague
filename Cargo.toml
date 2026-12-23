@@ -4,7 +4,7 @@ exclude = ["vendor"]
 members = ["crates/lcu", "crates/flow", "crates/insights", "crates/mock-lcu", "crates/app", "tools/compare", "tools/icon"]
 
 [workspace.package]
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 license = "MIT"
 publish = false

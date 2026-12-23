@@ -126,6 +126,13 @@ impl Ops {
         Some((key, state))
     }
 
+    /// 后台说成功了，会话里却看不到：改回“结果未知”，等核对。
+    pub fn doubt(&mut self, key: OpKey, now: Millis) {
+        if let Some(state @ OpState::Done) = self.states.get_mut(&key) {
+            *state = OpState::Checking { since: now };
+        }
+    }
+
     /// 核对完毕。
     pub fn settle(&mut self, key: OpKey, took_effect: bool) {
         if matches!(self.states.get(&key), Some(OpState::Checking { .. })) {

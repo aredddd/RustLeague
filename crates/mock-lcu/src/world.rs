@@ -31,6 +31,8 @@ pub struct Script {
     pub backdrop: i64,
     /// 路径里含有这段文字的读取一律失败，空表示都正常
     pub broken: &'static str,
+    /// 可禁用清单一直只有“空禁”，点了英雄也不来
+    pub no_bans: bool,
     /// 离开和建立房间要多少毫秒，真客户端大约一两秒
     pub room_ms: u64,
 }
@@ -47,6 +49,7 @@ impl Default for Script {
             native: true,
             backdrop: 412000,
             broken: "",
+            no_bans: false,
             room_ms: 0,
         }
     }
@@ -144,6 +147,7 @@ struct Aram {
     push_at: Option<Instant>,
 }
 
+const BANNABLE: &str = "/lol-champ-select/v1/bannable-champion-ids";
 const CARDS: &str = "/lol-lobby-team-builder/champ-select/v1/subset-champion-list";
 const ROOM: &str = "champ-select-room@champ-select.hn10.pvp.net";
 const CHATTER: [(i64, &str); 4] =
@@ -425,7 +429,7 @@ impl World {
                 let ally = i < 5;
                 let (summoner, name, tag) = if ally { names[i].clone() } else { (0, String::new(), String::new()) };
                 // 排位里自己拿到上单，其余补位
-                let position = if ally && !aram { ["jungle", "utility", "top", "middle", "bottom"][i] } else { "" };
+                let position = if ally && !aram && !custom { ["jungle", "utility", "top", "middle", "bottom"][i] } else { "" };
                 Member {
                     summoner,
                     name,
@@ -495,7 +499,8 @@ impl World {
         let all = self.champs.clone();
         let owned: Vec<i64> = all.iter().copied().filter(|c| data::dice(*c, 77, 0..100) < 86).collect();
         self.set("/lol-champ-select/v1/pickable-champion-ids", json!(owned));
-        self.set("/lol-champ-select/v1/bannable-champion-ids", json!(all));
+        // 真机记录：在禁用动作上点下第一个英雄之前，清单里只有一个 -1（空禁）
+        self.set(BANNABLE, json!([-1]));
         self.set("/lol-champ-select/v1/skin-carousel-skins", json!([]));
         self.res.insert(format!("/lol-chat/v1/conversations/{ROOM}/messages"), json!([]));
         self.upsert_conversation(
@@ -566,6 +571,8 @@ impl World {
         if stage == 2 {
             d.revealed = true;
         }
+        let my_pick =
+            !aram && (1..=groups).contains(&stage) && d.groups[stage - 1].iter().any(|a| a.cell == d.local && a.kind == "pick");
         if stage == groups + 1 && !aram {
             d.offers.push((now + Duration::from_secs_f64(5.0 / speed), 103));
         }
@@ -582,6 +589,10 @@ impl World {
                 self.plan_bot(now + self.secs(base), cell, choice, false);
                 self.plan_bot(now + self.secs(base + 2.0), cell, choice, true);
             }
+        }
+        if my_pick {
+            // 国服真机反馈：轮到自己选英雄时官方界面又弹出来
+            self.pop_ux();
         }
         self.sync_draft(now);
     }
@@ -1323,6 +1334,12 @@ impl World {
         a.champion = champion;
         a.done = complete;
         let pick = a.kind == "pick";
+        if !pick && !self.script.no_bans {
+            let all: Vec<i64> =
+                if complete { vec![-1] } else { self.champs.iter().copied().filter(|c| !used.contains(c)).collect() };
+            self.out.push(Push(BANNABLE.into(), "Update", json!(all)));
+            self.res.insert(BANNABLE.into(), json!(all));
+        }
         if pick {
             let me = &mut d.members[local as usize];
             me.intent = champion;

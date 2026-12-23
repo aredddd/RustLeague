@@ -274,8 +274,13 @@ pub struct Model {
     /// 当前阶段截止时刻与总时长
     pub deadline: Option<Millis>,
     pub phase_total: Millis,
+    /// 后台给的可选、可禁用英雄。没给出过真英雄时为空，见 [`Model::offered`]
     pub pickable: Vec<i64>,
     pub bannable: Vec<i64>,
+    /// 轮到我了清单还没来，下次再读的时刻
+    pool_retry: Option<Millis>,
+    /// 后台说锁定成功了，到这时再看会话里是不是真的完成了
+    verify: Option<(i64, Millis)>,
     pub skins: Vec<CarouselSkin>,
     /// 这一局发到手的英雄卡片
     pub cards: Vec<i64>,
@@ -346,6 +351,10 @@ const ERROR_MS: Millis = 9_000;
 /// 进选人后这么久还缺关键数据，就告诉用户并给出退路。
 const PATIENCE: Millis = 4_000;
 const RECHECK_MS: Millis = 1_000;
+/// 锁定成功后，会话最多这么久就该显示已完成
+const VERIFY_MS: Millis = 1_500;
+/// 选人时探测官方界面的间隔，它冒出来要尽快收
+const SELECT_POLL: u64 = 500;
 /// 换过画面后多久才接受点击
 const CALM: Millis = 500;
 /// 官方界面里备战席换过之后的冷却，会话里没有这个字段，由界面自己计时
@@ -416,6 +425,10 @@ impl Model {
                     Err(_) if STATIC.contains(&uri.as_str()) => self.static_retry = Some(now + 2_000),
                     Err(e) => self.goods_failed(&uri, e.to_string()),
                 }
+                // 没有英雄资料，格子和禁用的兜底都是空的，不能读一次就算了
+                if uri == uri::CHAMPIONS && self.champions.is_empty() {
+                    self.static_retry = Some(now + 2_000);
+                }
                 self.deal_seen(&uri, ok, now, &mut fx);
             }
             EngineEvent::Sent { op, result } => self.sent(op, result, now, &mut fx),
@@ -440,6 +453,20 @@ impl Model {
             self.cards_retry = Some(now + 1_000);
             self.fetch(uri::CARDS, &mut fx);
         }
+        if self.connected && self.pool_retry.is_some_and(|t| now >= t) {
+            let missing = self.missing_pool();
+            self.pool_retry = missing.map(|_| now + 1_000);
+            if let Some(uri) = missing {
+                self.fetch(uri, &mut fx);
+            }
+        }
+        if let Some((id, _)) = self.verify.take_if(|(_, at)| now >= *at)
+            && self.board.as_ref().and_then(|b| b.my_action.as_ref()).is_some_and(|a| a.id == id)
+        {
+            // 重新读会话来判断，没生效就让用户能再点，不自动重发
+            self.ops.doubt(OpKey::CompleteAction(id), now);
+            self.recheck(now, &mut fx);
+        }
         if self.connected && self.static_retry.is_some_and(|t| now >= t) {
             self.static_retry = None;
             self.fetch_static(&mut fx);
@@ -458,6 +485,8 @@ impl Model {
             ux,
             self.static_retry,
             self.cards_retry,
+            self.pool_retry,
+            self.verify.map(|(_, at)| at),
             patience,
             self.bench_wake(now),
             self.deal_wake(now),
@@ -557,8 +586,8 @@ impl Model {
             }
             uri::READY => self.set_ready(data, now, fetched, fx),
             uri::SESSION => self.set_session(data, now, epoch_ms, fetched, fx),
-            uri::PICKABLE => self.pickable = ids(data),
-            uri::BANNABLE => self.bannable = ids(data),
+            uri::PICKABLE => keep_real(&mut self.pickable, data),
+            uri::BANNABLE => keep_real(&mut self.bannable, data),
             uri::CARDS => {
                 // 选定之后后台会清掉这份清单，但选人阶段换备战席还要用它判断，所以空的不覆盖
                 let list = ids(data);
@@ -727,6 +756,7 @@ impl Model {
             }
             Phase::ReadyCheck | Phase::Reconnect | Phase::Failed => self.show(fx),
             Phase::ChampSelect => {
+                fx.push(Effect::Poll(SELECT_POLL));
                 self.show(fx);
                 for u in [uri::SESSION, uri::CARDS, uri::PICKABLE, uri::BANNABLE, uri::SKINS, uri::CONVERSATIONS] {
                     self.fetch(u, fx);
@@ -745,8 +775,11 @@ impl Model {
             _ => {}
         }
         if old.in_game() && !phase.in_game() {
-            fx.push(Effect::Poll(1_500));
             self.show(fx);
+        }
+        let slowed = old.in_game() || old == Phase::ChampSelect;
+        if slowed && !phase.in_game() && phase != Phase::ChampSelect {
+            fx.push(Effect::Poll(1_500));
         }
         if phase != Phase::ChampSelect && old == Phase::ChampSelect {
             self.end_champ_select();
@@ -830,6 +863,9 @@ impl Model {
             self.fetch(uri::SKINS, fx);
         }
         self.fetch_room(fx);
+        if self.pool_retry.is_none() && self.missing_pool().is_some() {
+            self.pool_retry = Some(now);
+        }
         self.guard_ux(now, fx);
     }
 
@@ -845,13 +881,19 @@ impl Model {
         self.hover_op = None;
         self.hover_next = None;
         self.skins.clear();
+        self.pickable.clear();
+        self.bannable.clear();
+        self.pool_retry = None;
+        self.verify = None;
         self.cards.clear();
         self.cards_retry = None;
         self.calm_until = 0;
         self.bench_ready.clear();
         self.bench_rest = 0;
         // 上一局还在路上的读取结果不能带进下一局
-        self.bump(uri::CARDS);
+        for u in [uri::CARDS, uri::PICKABLE, uri::BANNABLE] {
+            self.bump(u);
+        }
         self.ops.forget(|k| matches!(k, OpKey::CompleteAction(_) | OpKey::Swap(_) | OpKey::Bench(_)));
     }
 
@@ -1153,9 +1195,34 @@ impl Model {
         if board.form == Form::Cards {
             return board.my_action.is_some() && self.cards.contains(&champion);
         }
-        let banning = board.my_action.as_ref().is_some_and(|a| a.kind == "ban");
-        let pool = if banning { &self.bannable } else { &self.pickable };
-        pool.contains(&champion) && !board.taken(champion)
+        self.offered(champion) && !board.taken(champion)
+    }
+
+    /// 这个英雄该不该出现在格子里：轮到禁用时看可禁用的，否则看可选的。
+    ///
+    /// 可禁用清单在点下第一个英雄之前往往只有一个 -1（空禁）。照着它画，格子就是空的，
+    /// 用户点不了第一下，清单也就永远不来。所以没有真清单时先列出全部英雄，能不能禁由后台判断。
+    pub fn offered(&self, champion: i64) -> bool {
+        if self.guessing_bans() {
+            return ORDINARY.contains(&champion) && self.champions.contains_key(&champion);
+        }
+        let banning = self.board.as_ref().is_some_and(Board::banning);
+        (if banning { &self.bannable } else { &self.pickable }).contains(&champion)
+    }
+
+    /// 正用全部英雄顶替可禁用清单。
+    pub fn guessing_bans(&self) -> bool {
+        self.bannable.is_empty() && self.board.as_ref().is_some_and(Board::banning)
+    }
+
+    /// 轮到我了，却还没有对应的英雄清单。
+    fn missing_pool(&self) -> Option<&'static str> {
+        let board = self.board.as_ref().filter(|b| b.form == Form::Grid)?;
+        match board.stage {
+            Stage::MyBan if self.bannable.is_empty() => Some(uri::BANNABLE),
+            Stage::MyPick if self.pickable.is_empty() => Some(uri::PICKABLE),
+            _ => None,
+        }
     }
 
     /// 备战席上的这个英雄现在能不能换。选卡片阶段只能换回自己那几张，之后全都可以；刚换过的要等冷却。
@@ -1238,6 +1305,7 @@ impl Model {
         let no_pick = !s.actions.iter().flatten().filter(mine).any(|a| a.kind == "pick");
         match board.form {
             Form::Cards if picking && self.cards.is_empty() => Some("没有读到英雄卡片"),
+            Form::Grid if self.guessing_bans() && self.champions.is_empty() => Some("没有读到英雄"),
             Form::Grid if picking && self.pickable.is_empty() => Some("没有读到可选英雄"),
             Form::Grid if no_pick && empty && board.stage != Stage::Planning => Some("暂不支持这个模式"),
             Form::Bench if empty => Some("没有读到你的英雄"),
@@ -1323,6 +1391,9 @@ impl Model {
             } else if let Err(e) = result {
                 self.hover = None;
                 self.error(format!("选择英雄失败：{e}"), now);
+            } else if self.missing_pool().is_some() {
+                // 点下第一个英雄后，后台才给出真清单
+                self.pool_retry = Some(now);
             }
             return;
         }
@@ -1352,6 +1423,7 @@ impl Model {
             }
             OpState::Done => match key {
                 OpKey::SavePage | OpKey::DeletePage | OpKey::SelectPage => self.fetch(uri::PAGES, fx),
+                OpKey::CompleteAction(id) => self.verify = Some((id, now + VERIFY_MS)),
                 OpKey::Invite(_) => self.toast(ToastKind::Info, "邀请已发出".into(), now),
                 _ => {}
             },
@@ -1424,6 +1496,8 @@ impl Model {
 }
 
 const HOVER_BIT: u64 = 1 << 63;
+/// 正式英雄的编号都在一千以内，更大的是特殊模式里的变体，不能禁。
+const ORDINARY: std::ops::Range<i64> = 1..1000;
 
 fn child<'a>(u: &'a str, parent: &str) -> Option<&'a str> {
     u.strip_prefix(parent)?.strip_prefix('/')
@@ -1431,6 +1505,14 @@ fn child<'a>(u: &'a str, parent: &str) -> Option<&'a str> {
 
 fn ids(data: Option<Value>) -> Vec<i64> {
     parse_list(data.unwrap_or_default())
+}
+
+/// 清单里的 -1 是“空禁”，不是英雄。只剩它的清单等于没给，留着这一局之前拿到的。
+fn keep_real(list: &mut Vec<i64>, data: Option<Value>) {
+    let real: Vec<i64> = ids(data).into_iter().filter(|&id| id > 0).collect();
+    if !real.is_empty() {
+        *list = real;
+    }
 }
 
 /// 形如 `{ "266": { "recommendedPositions": ["TOP"] } }`。只是锦上添花，格式不对就当没有。

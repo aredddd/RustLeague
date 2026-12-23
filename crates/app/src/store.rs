@@ -10,7 +10,7 @@ use std::{
 use flow::{Effect, Intent, Millis, Model, Phase, model::uri};
 use gpui::{App, AppContext, Context, EventEmitter, RenderImage, Task};
 use image::Frame;
-use lcu::{Command, Engine, EngineEvent, HttpError};
+use lcu::{Command, Engine, EngineEvent, HttpError, ws::EventKind};
 use smallvec::smallvec;
 
 use crate::{diag, frames, trace};
@@ -202,7 +202,13 @@ impl Store {
             match effect {
                 Effect::Fetch { uri, rev } => self.engine.send(Command::Fetch { uri, rev }),
                 Effect::Send { op, method, path, body } => {
-                    diag::line(format_args!("发送 #{} {method:?} {}", op & 0xffff, diag::mask(&path)));
+                    diag::line(format_args!(
+                        "发送 #{} {method:?} {}{}{}",
+                        op & 0xffff,
+                        diag::mask(&path),
+                        trace::choice(&path, body.as_ref()),
+                        self.why(&path)
+                    ));
                     self.said.insert(op, body.as_ref().map(trace::texts).unwrap_or_default());
                     self.engine.send(Command::Send { op, method, path, body });
                 }
@@ -213,7 +219,33 @@ impl Store {
         }
     }
 
+    /// 动官方界面的原因：当时在哪个阶段、这一段里收过几次。
+    fn why(&self, path: &str) -> String {
+        let m = &self.model;
+        match path {
+            "/riotclient/kill-ux" => format!("（关闭官方界面：在大厅里，阶段 {:?}）", m.phase),
+            "/riotclient/ux-minimize" => format!("（收起官方界面：它露面了，阶段 {:?}，这一段第 {} 次）", m.phase, m.ux.tucked()),
+            "/riotclient/ux-show" | "/riotclient/launch-ux" => "（用户要切回官方界面）".into(),
+            _ => String::new(),
+        }
+    }
+
     fn trace(&mut self, event: &EngineEvent) {
+        let list = match event {
+            EngineEvent::Pushed(e) => Some((&e.uri, "推送", (e.kind != EventKind::Delete).then_some(&e.data))),
+            EngineEvent::Fetched { uri, result: Ok(data), .. } => Some((uri, "读取", Some(data))),
+            EngineEvent::Fetched { uri, result: Err(HttpError::Status { status: 404, .. }), .. } => Some((uri, "读取", None)),
+            _ => None,
+        };
+        if let Some((uri, from, data)) = list
+            && let Some(what) = match uri.as_str() {
+                uri::BANNABLE => Some("可禁用英雄"),
+                uri::PICKABLE => Some("可选英雄"),
+                _ => None,
+            }
+        {
+            diag::line(format_args!("{what}（{from}）：{}", trace::roster(data)));
+        }
         if let EngineEvent::Pushed(lcu::ws::WsEvent { uri, data, .. }) | EngineEvent::Fetched { uri, result: Ok(data), .. } =
             event
         {
