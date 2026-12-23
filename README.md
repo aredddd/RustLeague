@@ -100,3 +100,7 @@ cargo run --release -p app --features shots --bin jank
 Windows 上在 %LOCALAPPDATA%\RustLeague\log.txt，上一次的是同目录 log.old.txt。旧目录 qingduan 里的设置第一次启动时会带过来，旧目录不删。记阶段变化、接口路径和结果、官方界面的出现与关闭、队列和模式、选人数据的字段名和类型、慢帧，以及后台拒绝操作时的原文（先抹掉请求里带的文字、名字和编号）。不记端口、密码、聊天内容、召唤师名和玩家编号。
 
 同目录还有三样只留在本机的东西：insights 是数据缓存，notes.json 是你写的玩家备注（含对方的编号和名字），auto.json 是两个开关的状态。发日志时不要把 notes.json 一起发。
+
+## 许可
+
+代码按 [MIT](LICENSE) 授权。Riot Games 的原画、图标等素材不在授权范围内。第三方代码和字体按 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 和它们各自的许可证。
