@@ -52,6 +52,17 @@ SOFTWARE.
 
 crates/app/assets/RustLeagueDisplay.otf 由它修改而来。按许可里保留字体名的要求，改名为 RustLeague Display。这个字体文件仍按 SIL OFL 1.1 授权，不适用本项目的 MIT。
 
+## 程序图标
+
+文件在 crates/app/assets/icon。
+
+- 右半的齿轮和字母 R 来自 Rust 官方标志，来源 https://github.com/rust-lang/rust-artwork ，归 Rust Foundation 所有，按 CC BY 4.0（https://creativecommons.org/licenses/by/4.0/ ）授权。有改动：只取右半，按原形状重画，改成橙色，加了深蓝底，小尺寸另外放大并加粗。
+- 左半的字母 L 和圆环仿照英雄联盟的标志重新画成，没有使用 Riot Games 的原文件。
+
+Rust 标志同时是 Rust Foundation 的商标，使用受其商标政策约束：https://rustfoundation.org/policy/rust-trademark-policy/ 。英雄联盟的名称和标志是 Riot Games 的商标。商标属各自所有者，本项目没有得到它们的授权或认可，与 Rust Foundation、Rust 项目、Riot Games、腾讯都没有关联。
+
+图标不在本项目的 MIT 授权范围内。
+
 ## Rust 依赖
 
 其余依赖由 Cargo 下载，不在仓库里，版本见 Cargo.lock，各按自己的许可证。

@@ -1,0 +1,11 @@
+[package]
+name = "icon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "从 SVG 生成 RustLeague 的 ico 和 PNG"
+
+[dependencies]
+anyhow.workspace = true
+resvg = { version = "0.49", default-features = false }

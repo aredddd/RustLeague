@@ -224,22 +224,19 @@ fn tray(cx: &mut App) -> anyhow::Result<TrayIcon> {
         .build()?)
 }
 
-/// 自绘图标：一枚纸色棋子，右下缺一角朱砂。
+/// 取 exe 里的 1 号图标，尺寸由系统按缩放比例挑。
+#[cfg(windows)]
 fn icon() -> anyhow::Result<Icon> {
-    const N: u32 = 32;
-    let mut pixels = Vec::with_capacity((N * N * 4) as usize);
-    for y in 0..N {
-        for x in 0..N {
-            let distance = |cx: f32, cy: f32, r: f32| {
-                (r - ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt() + 0.5).clamp(0., 1.)
-            };
-            let (disc, cut, dot) = (distance(14.5, 14.5, 13.5), distance(24., 24., 8.5), distance(24., 24., 6.));
-            let paper = disc * (1. - cut);
-            let mix = |a: f32, b: f32| if paper + dot > 0. { ((a * paper + b * dot) / (paper + dot)) as u8 } else { 0 };
-            pixels.extend([mix(236., 228.), mix(229., 91.), mix(213., 66.), ((paper + dot).min(1.) * 255.) as u8]);
-        }
-    }
-    Ok(Icon::from_rgba(pixels, N, N)?)
+    Ok(Icon::from_resource(1, None)?)
+}
+
+/// 其他系统的程序没有图标资源，用同一张图缩小。
+#[cfg(not(windows))]
+fn icon() -> anyhow::Result<Icon> {
+    const N: u32 = 64;
+    let picture = image::load_from_memory(include_bytes!("../assets/icon/icon-512.png"))?;
+    let picture = picture.resize(N, N, image::imageops::FilterType::Lanczos3).into_rgba8();
+    Ok(Icon::from_rgba(picture.into_raw(), N, N)?)
 }
 
 #[cfg(test)]
@@ -251,5 +248,10 @@ mod tests {
         let options = cx.update(|cx| window_options(None, cx));
         assert_eq!(options.inactive_frame_interval, None);
         assert!(options.low_power_frame_interval.is_some_and(|i| i.as_millis() <= 17));
+    }
+    #[cfg(not(windows))]
+    #[test]
+    fn the_tray_icon_loads() {
+        assert!(icon().is_ok());
     }
 }

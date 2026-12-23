@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
 exclude = ["vendor"]
-members = ["crates/lcu", "crates/flow", "crates/insights", "crates/mock-lcu", "crates/app", "tools/compare"]
+members = ["crates/lcu", "crates/flow", "crates/insights", "crates/mock-lcu", "crates/app", "tools/compare", "tools/icon"]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 license = "MIT"
 publish = false
