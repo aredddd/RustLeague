@@ -72,6 +72,7 @@ mkdir -p dist && cp target/x86_64-pc-windows-msvc/release/RustLeague.exe dist/Ru
 | crates/app | 界面、托盘、看门狗、诊断日志 |
 | crates/insights | 数据层：推荐选人、出装符文、战绩、组队、海斗数据、备注、自动接受。见 docs/insights.md |
 | crates/mock-lcu | 模拟后台，真实的 HTTPS 与 WebSocket，自签证书 |
+| tools/compare | 在 Windows 上对比官方客户端和 RustLeague 的占用与流畅度，见里面的 README |
 | vendor/gpui_renderer_d3d11 | 图形库补丁，改为启动时编译着色器，因为 Mac 上没有微软的编译器 |
 
 锁定、禁用、接受对局，以及开箱、合成、分解、重铸、购买、领取，都只发送一次。没收到回复时先查后台状态再告诉你结果，不会自动重发。
