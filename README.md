@@ -1,6 +1,8 @@
 # RustLeague
 
-自用项目，只在本地，未发布。用 Rust 写的英雄联盟国服客户端界面，替代官方界面进程。不含浏览器内核。不读写游戏内存、不注入、不改客户端文件、不做对局内功能，不自动选英雄、不自动点赞。
+> **非官方项目，与 Riot Games、腾讯没有任何关联，也没有得到它们的认可。** 国服真机上还没有验证过。使用第三方界面有封号风险，自己承担。
+
+用 Rust 写的英雄联盟国服客户端界面，替代官方界面进程。不含浏览器内核。不读写游戏内存、不注入、不改客户端文件、不做对局内功能，不自动选英雄、不自动点赞。
 
 自动接受对局和自动再来一局是两个开关，默认都关，在大厅里开；开了以后倒数时可以只取消这一次。
 
@@ -13,8 +15,6 @@
 - 能做什么、哪些必须实测：[docs/feasibility.md](docs/feasibility.md)
 - 视觉规范：[docs/design.md](docs/design.md)
 - 截图：[docs/screenshots](docs/screenshots)，其中 compare 是新旧并排，before 是 0.2.1 的原图，directions 是设计时的两个方向
-
-仓库文件夹仍叫 lol-client-rs。
 
 ## 在 Mac 上配模拟后台运行
 
@@ -43,7 +43,7 @@ cargo run -p app --features shots --bin shots -- /tmp/shots
 SHOT_SIZE=1240x760 cargo run -p app --features shots --bin shots -- /tmp/small ban history
 ```
 
-docs/screenshots 里的是压成 JPG 的同一套图，图中有 Riot 的美术素材，仅供本地预览，公开仓库前要去掉。
+docs/screenshots 里的是压成 JPG 的同一套图，图中的英雄原画、图标等美术素材归 Riot Games 所有。
 
 ## 检查
 
