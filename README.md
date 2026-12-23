@@ -60,8 +60,15 @@ cargo fmt --all --check
 ```sh
 export PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH"
 cargo xwin build --release -p app --bin RustLeague --target x86_64-pc-windows-msvc -j4
-mkdir -p dist && cp target/x86_64-pc-windows-msvc/release/RustLeague.exe dist/RustLeague-0.5.1.exe
 ```
+
+对外发布的包一律用脚本出，不要直接发上面编出来的文件，那里面带着本机路径和用户名：
+
+```sh
+tools/release/build.sh
+```
+
+它把路径换成中性的再编，编完检查一遍，生成 dist 里的 RustLeague-版本-release.exe 和附带许可文件的 RustLeague-版本.zip。
 
 ## 代码结构
 
@@ -73,6 +80,7 @@ mkdir -p dist && cp target/x86_64-pc-windows-msvc/release/RustLeague.exe dist/Ru
 | crates/insights | 数据层：推荐选人、出装符文、战绩、组队、海斗数据、备注、自动接受。见 docs/insights.md |
 | crates/mock-lcu | 模拟后台，真实的 HTTPS 与 WebSocket，自签证书 |
 | tools/compare | 在 Windows 上对比官方客户端和 RustLeague 的占用与流畅度，见里面的 README |
+| tools/release | 出对外发布的包 |
 | vendor/gpui_renderer_d3d11 | 图形库补丁，改为启动时编译着色器，因为 Mac 上没有微软的编译器 |
 
 锁定、禁用、接受对局，以及开箱、合成、分解、重铸、购买、领取，都只发送一次。没收到回复时先查后台状态再告诉你结果，不会自动重发。
