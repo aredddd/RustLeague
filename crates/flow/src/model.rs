@@ -370,7 +370,7 @@ const VERIFY_MS: Millis = 1_500;
 /// 就位确认时探测官方界面的间隔：匹配到人时后台常把原生客户端提到最前，要尽快收起
 const READY_POLL: u64 = 250;
 /// 排队和选人时探测官方界面的间隔，它冒出来要尽快收
-const SELECT_POLL: u64 = 500;
+const SELECT_POLL: u64 = 300;
 /// 换过画面后多久才接受点击
 const CALM: Millis = 500;
 /// 官方界面里备战席换过之后的冷却，会话里没有这个字段，由界面自己计时
@@ -771,6 +771,7 @@ impl Model {
             self.stretch += 1;
         }
         self.late = false;
+        let mut shown = false;
         match phase {
             Phase::GameStart | Phase::InGame if !old.in_game() => {
                 self.eog = None;
@@ -789,12 +790,19 @@ impl Model {
                 // 就位确认推送先到时已经提过一次前台，不重复发聚焦
                 if !self.ready.as_ref().is_some_and(|r| r.state == "InProgress") {
                     self.show(fx);
+                    shown = true;
                 }
             }
-            Phase::Reconnect | Phase::Failed => self.show(fx),
+            Phase::Reconnect | Phase::Failed => {
+                self.show(fx);
+                shown = true;
+            }
             Phase::ChampSelect => {
                 fx.push(Effect::Poll(SELECT_POLL));
+                fx.push(Effect::ProbeNow);
+                self.ux.nudge(now);
                 self.show(fx);
+                shown = true;
                 for u in [uri::SESSION, uri::CARDS, uri::PICKABLE, uri::BANNABLE, uri::SKINS, uri::CONVERSATIONS] {
                     self.fetch(u, fx);
                 }
@@ -811,7 +819,7 @@ impl Model {
             }
             _ => {}
         }
-        if old.in_game() && !phase.in_game() {
+        if old.in_game() && !phase.in_game() && !shown {
             self.show(fx);
         }
         let fast = |p| matches!(p, Phase::Matchmaking | Phase::ReadyCheck | Phase::ChampSelect);
@@ -885,6 +893,7 @@ impl Model {
 
         let my_champion = |b: &Option<Board>| b.as_ref().and_then(|b| b.me()).filter(|m| m.locked).map(|m| m.champion);
         let before = my_champion(&self.board);
+        let prev_stage = self.board.as_ref().map(|b| b.stage);
         // 本地高亮：后台已确认、或目标动作已结束时，就以后台为准。
         if let Some((action, champion)) = self.hover {
             let still = next.actions.iter().flatten().find(|a| a.id == action && !a.completed);
@@ -895,11 +904,21 @@ impl Model {
         // 仅在真正拉起游戏前的 GAME_STARTING 阶段彻底停手；FINALIZATION（约 25-30 秒）仍保持只收起不关闭，
         // 避免最后 10 秒原生客户端弹出并固定盖住画面，同时绝不调用 kill-ux，无秒退风险。
         self.late |= next.timer.phase == "GAME_STARTING";
+        let now_stage = board.stage;
         self.session = Some(next);
         self.board = Some(board);
         self.rest_bench(now);
         if my_champion(&self.board).is_some_and(|c| Some(c) != before) {
             self.fetch(uri::SKINS, fx);
+        }
+        // 轮到自己禁用、选人或进入最后调整时，原生客户端常主动跳到前台；立刻加速探测与收起
+        if Some(now_stage) != prev_stage
+            && matches!(now_stage, Stage::MyBan | Stage::MyPick | Stage::Finalizing)
+            && !self.late
+            && self.ux.mode == UxMode::Ours
+        {
+            self.ux.nudge(now);
+            fx.push(Effect::ProbeNow);
         }
         self.fetch_room(fx);
         if self.pool_retry.is_none() && self.missing_pool().is_some() {

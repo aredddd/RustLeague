@@ -1005,11 +1005,13 @@ impl World {
                 .map(|(p, i)| {
                     let s = &p["stats"];
                     let items: Vec<Value> = (0..7).map(|n| s[format!("item{n}")].clone()).collect();
+                    let pid = p["participantId"].as_i64().unwrap_or(1);
                     json!({
                         "championId": p["championId"], "riotIdGameName": i["player"]["gameName"], "riotIdTagLine": i["player"]["tagLine"],
-                        "isLocalPlayer": p["participantId"] == 1, "items": items, "spell1Id": p["spell1Id"], "spell2Id": p["spell2Id"], "level": s["champLevel"],
+                        "isLocalPlayer": pid == 1, "items": items, "spell1Id": p["spell1Id"], "spell2Id": p["spell2Id"], "level": 310 + pid * 17,
                         "leaver": false, "summonerId": i["player"]["summonerId"],
                         "stats": {
+                            "LEVEL": s["champLevel"],
                             "CHAMPIONS_KILLED": s["kills"], "NUM_DEATHS": s["deaths"], "ASSISTS": s["assists"], "GOLD_EARNED": s["goldEarned"],
                             "MINIONS_KILLED": s["totalMinionsKilled"], "NEUTRAL_MINIONS_KILLED": s["neutralMinionsKilled"],
                             "TOTAL_DAMAGE_DEALT_TO_CHAMPIONS": s["totalDamageDealtToChampions"], "TOTAL_DAMAGE_TAKEN": s["totalDamageTaken"], "VISION_SCORE": s["visionScore"]

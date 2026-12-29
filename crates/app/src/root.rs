@@ -71,6 +71,7 @@ pub struct Root {
     picking: bool,
     /// 探测到的本机免 WeGame 直接启动入口
     launcher: Option<crate::launcher::LaunchTarget>,
+    launcher_probed: bool,
     lost: Option<gpui::Subscription>,
 }
 
@@ -78,12 +79,18 @@ impl Root {
     pub fn new(store: Entity<Store>, insight: Entity<Insight>, cx: &mut Context<Self>) -> Self {
         cx.observe(&store, |this: &mut Self, store, cx| {
             // 断线重连后内容清空了，停在这一页时自动重新读
-            let model = &store.read(cx).model;
-            if let Some(section) = this.tab.section()
-                && model.connected
-                && model.me.is_some()
-                && *model.goods.load(section) == Load::Idle
-            {
+            let (client_running, reload) = {
+                let model = &store.read(cx).model;
+                let reload = this
+                    .tab
+                    .section()
+                    .filter(|&section| model.connected && model.me.is_some() && *model.goods.load(section) == Load::Idle);
+                (model.client_running, reload)
+            };
+            if !client_running && !this.launcher_probed {
+                this.probe_launcher(cx);
+            }
+            if let Some(section) = reload {
                 cx.defer(move |cx| store.update(cx, |s, cx| s.act(Intent::Load(section), cx)));
             }
             cx.notify();
@@ -100,7 +107,7 @@ impl Root {
             });
         })
         .detach();
-        Self {
+        let mut root = Self {
             champ,
             crew: cx.new(|cx| Crew::new(store.clone(), insight.clone(), cx)),
             side: cx.new(|cx| Side::new(store.clone(), insight.clone(), cx)),
@@ -117,10 +124,34 @@ impl Root {
             deal: cx.new(|cx| DealView::new(store.clone(), cx)),
             tab: Tab::Lobby,
             picking: false,
-            launcher: crate::launcher::detect(),
+            launcher: None,
+            launcher_probed: false,
             lost: None,
             store,
+        };
+        if !root.store.read(cx).model.client_running {
+            root.probe_launcher(cx);
         }
+        root
+    }
+
+    /// 免 WeGame 启动入口探测涉及注册表与磁盘检查，放后台线程执行，绝不阻塞建窗与弹窗首帧。
+    fn probe_launcher(&mut self, cx: &mut Context<Self>) {
+        if self.launcher_probed {
+            return;
+        }
+        self.launcher_probed = true;
+        let work = cx.background_spawn(async { crate::launcher::detect() });
+        cx.spawn(async move |this, cx| {
+            let found = work.await;
+            if found.is_some() {
+                let _ = this.update(cx, |this, cx| {
+                    this.launcher = found;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn show(&mut self, tab: Tab, cx: &mut Context<Self>) {
@@ -527,7 +558,7 @@ impl Render for Root {
             .text_color(snow())
             .font_family(BODY)
             .text_size(size::BODY)
-            .child(div().absolute().inset_0().child(self.stage.clone()))
+            .child(over(self.stage.clone()))
             .child(self.top_bar(home, window, cx))
             .child(div().flex_1().min_h_0().child(body))
             .when(live && self.store.read(cx).model.deal.is_some(), |d| d.child(self.deal.clone()))

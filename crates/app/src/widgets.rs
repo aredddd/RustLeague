@@ -498,7 +498,7 @@ pub fn lane(position: &str, side: Pixels, on: Rgba) -> impl IntoElement {
 pub fn enter(id: impl Into<ElementId>, element: Div) -> AnyElement {
     element
         .relative()
-        .with_animation(id, Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()), |e, t| {
+        .with_animation(id, Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()).with_max_fps(60.), |e, t| {
             e.opacity(t).top(px((1.0 - t) * 10.0))
         })
         .into_any_element()

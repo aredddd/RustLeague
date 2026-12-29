@@ -225,11 +225,19 @@ pub fn show(focus: bool, cx: &mut App) {
     }
     shell.opening = true;
     shell.pending_focus = focus;
-    let need_gpu = cx.graphical_environment().is_none();
     cx.spawn(async move |cx| {
         // 对局期间为了彻底停止 DWM/VSync 180Hz 锁帧释放了 GPU，回大厅前重新挂回窗口图形上下文
-        if need_gpu {
-            let task = cx.update(|cx| cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect())));
+        let attach = cx.update(|cx| {
+            let shell = cx.global_mut::<Shell>();
+            if shell.quitting || shell.want_hidden {
+                shell.opening = false;
+                return None;
+            }
+            cx.graphical_environment()
+                .is_none()
+                .then(|| cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect())))
+        });
+        if let Some(task) = attach {
             let _ = task.await;
         }
         let open = cx.update(|cx| {
@@ -238,8 +246,39 @@ pub fn show(focus: bool, cx: &mut App) {
                 shell.opening = false;
                 return None;
             }
-            let (store, insight, saved, want_focus) =
-                (shell.store.clone(), shell.insight.clone(), shell.bounds, shell.pending_focus);
+            // 重新挂回 GPU 的等待期间若已有窗口被创建，直接复用，绝不二次建窗
+            let want_focus = shell.pending_focus;
+            if let Some(existing) = shell.window {
+                if existing
+                    .update(cx, |_, w, _| {
+                        if want_focus && !w.is_window_active() {
+                            w.activate_window();
+                        }
+                    })
+                    .is_ok()
+                {
+                    cx.global_mut::<Shell>().opening = false;
+                    if want_focus {
+                        cx.activate(true);
+                    }
+                    return None;
+                }
+                cx.global_mut::<Shell>().window = None;
+            }
+            if let Some(any) = cx.windows().into_iter().next() {
+                cx.global_mut::<Shell>().opening = false;
+                let _ = any.update(cx, |_, w, _| {
+                    if want_focus && !w.is_window_active() {
+                        w.activate_window();
+                    }
+                });
+                if want_focus {
+                    cx.activate(true);
+                }
+                return None;
+            }
+            let shell = cx.global::<Shell>();
+            let (store, insight, saved) = (shell.store.clone(), shell.insight.clone(), shell.bounds);
             let options = WindowOptions { focus: want_focus, ..window_options(saved, cx) };
             Some(cx.open_window(options, move |window, cx| {
                 window.on_window_should_close(cx, |_, cx| {
@@ -256,8 +295,13 @@ pub fn show(focus: bool, cx: &mut App) {
                     let shell = cx.global_mut::<Shell>();
                     shell.opening = false;
                     let want_focus = shell.pending_focus;
-                    if shell.quitting || shell.want_hidden {
+                    let quitting = shell.quitting;
+                    let want_hidden = shell.want_hidden;
+                    if quitting || want_hidden {
                         let _ = window.update(cx, |_, w, _| w.remove_window());
+                        if !quitting {
+                            schedule_headless(cx);
+                        }
                         return;
                     }
                     shell.window = Some(window);
@@ -273,6 +317,34 @@ pub fn show(focus: bool, cx: &mut App) {
                     cx.global_mut::<Shell>().opening = false;
                     quit(QuitKind::RestoreOfficial, cx);
                 });
+            }
+        }
+    })
+    .detach();
+}
+
+/// 等待 `WindowsWindow::drop()` 在主线程执行完 `RevokeDragDrop` + `DestroyWindow` 后再释放 GPU 与 VSync 线程，
+/// 避免在旧 HWND 销毁前先撤掉 D3D11/DirectComposition 会话。
+fn schedule_headless(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(Duration::from_millis(60)).await;
+        let task = cx.update(|cx| {
+            if !cx.has_global::<Shell>() {
+                return None;
+            }
+            let shell = cx.global::<Shell>();
+            (shell.want_hidden
+                && !shell.quitting
+                && !shell.opening
+                && shell.window.is_none()
+                && cx.windows().is_empty()
+                && cx.graphical_environment().is_some())
+            .then(|| cx.request_windowing(WindowingRequest::Headless))
+        });
+        if let Some(task) = task {
+            match task.await {
+                Ok(()) => crate::diag::line(format_args!("对局中已释放 GPU 与 VSync 线程")),
+                Err(e) => crate::diag::line(format_args!("释放图形上下文跳过：{e:#}")),
             }
         }
     })
@@ -306,17 +378,8 @@ fn hide(cx: &mut App) {
         let _ = extra.update(cx, |_, window, _| window.remove_window());
     }
     let store = cx.global::<Shell>().store.clone();
-    cx.defer(move |cx| {
-        store.update(cx, |s, cx| s.release_pictures(cx));
-        if cx.global::<Shell>().want_hidden && cx.windows().is_empty() && cx.graphical_environment().is_some() {
-            let task = cx.request_windowing(WindowingRequest::Headless);
-            cx.spawn(async move |_| match task.await {
-                Ok(()) => crate::diag::line(format_args!("对局中已释放 GPU 与 VSync 线程")),
-                Err(e) => crate::diag::line(format_args!("释放图形上下文跳过：{e:#}")),
-            })
-            .detach();
-        }
-    });
+    cx.defer(move |cx| store.update(cx, |s, cx| s.release_pictures(cx)));
+    schedule_headless(cx);
 }
 
 /// 干净退出：立刻销毁托盘图标、恢复原生音频静音态、关闭全部窗口、停掉后台引擎并释放单实例锁。
@@ -478,12 +541,105 @@ fn icon() -> anyhow::Result<Icon> {
 mod tests {
     use super::*;
 
+    struct EmptySource;
+    impl ProcessSource for EmptySource {
+        fn client_pid(&self) -> Option<u32> {
+            None
+        }
+        fn ux_command_lines(&self) -> Vec<Option<String>> {
+            Vec::new()
+        }
+        fn lockfile(&self) -> Option<String> {
+            None
+        }
+    }
+
     #[gpui::test]
     fn an_unfocused_window_is_not_held_to_thirty_frames(cx: &mut gpui::TestAppContext) {
         let options = cx.update(|cx| window_options(None, cx));
         assert_eq!(options.inactive_frame_interval, None);
         assert!(options.low_power_frame_interval.is_some_and(|i| i.as_millis() <= 17));
     }
+
+    #[gpui::test]
+    fn multi_game_hide_show_cycle_never_leaks_windows(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::init(cx);
+            let source: Arc<dyn ProcessSource> = Arc::new(EmptySource);
+            let (engine, events) = Engine::spawn(EngineConfig {
+                source: source.clone(),
+                wanted: flow::model::wanted,
+                on_credentials: Box::new(|_| {}),
+            });
+            let (insights, updates) = insights::Insights::spawn(insights::Config {
+                cache: None,
+                notes: None,
+                endpoints: insights::Endpoints::mock("http://127.0.0.1:9"),
+            });
+            let store = cx.new(|cx| Store::new(engine, events, cx));
+            let insight = cx.new(|cx| Insight::new(store.clone(), insights, updates, None, cx));
+            cx.set_global(Shell {
+                store,
+                insight,
+                dog: Watchdog::default(),
+                window: None,
+                opening: false,
+                pending_focus: false,
+                want_hidden: false,
+                quitting: false,
+                ux_audio_state: (false, false),
+                bounds: None,
+                tray: None,
+                instance: None,
+                _watch: Vec::new(),
+            });
+            show(true, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(cx.windows().len(), 1, "首次启动只应打开 1 个窗口");
+            assert!(cx.global::<Shell>().window.is_some());
+        });
+
+        // 连续模拟 5 局对局：进对局隐藏 -> 回大厅/就位确认并发多次 Show -> 再进下一局
+        for game in 1..=5 {
+            cx.update(hide);
+            cx.run_until_parked();
+            cx.update(|cx| {
+                assert_eq!(cx.windows().len(), 0, "第 {game} 局对局中不应残留任何窗口");
+                assert!(cx.global::<Shell>().window.is_none());
+            });
+
+            // 模拟 set_phase + set_ready + 托盘唤醒同时触发多次 show
+            cx.update(|cx| {
+                show(true, cx);
+                show(false, cx);
+                show(true, cx);
+            });
+            cx.run_until_parked();
+            cx.update(|cx| {
+                assert_eq!(cx.windows().len(), 1, "第 {game} 局恢复显示后只能有 1 个窗口，绝不多开");
+                assert!(cx.global::<Shell>().window.is_some());
+                assert!(!cx.global::<Shell>().opening);
+            });
+        }
+
+        // 验证建窗尚未完成就立刻 hide 时不会残留窗口也不会卡死 opening
+        cx.update(hide);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            show(true, cx);
+            hide(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(cx.windows().len(), 0, "在途建窗被 hide 取消后绝不能残留窗口");
+            assert!(cx.global::<Shell>().window.is_none());
+            assert!(!cx.global::<Shell>().opening);
+            cx.global::<Shell>().store.read(cx).shutdown();
+        });
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn the_tray_icon_loads() {

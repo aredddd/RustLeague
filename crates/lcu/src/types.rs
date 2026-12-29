@@ -426,6 +426,7 @@ lcu_types! {
         items: Vec<i64>,
         spell1_id: i64,
         spell2_id: i64,
+        /// 召唤师账号等级（非局内英雄等级；局内英雄等级在 `stats["LEVEL"]`）
         level: i64,
         /// 大写下划线的键，例如 CHAMPIONS_KILLED
         stats: HashMap<String, Value>,
@@ -584,7 +585,12 @@ impl ParticipantStats {
 
 impl EogPlayer {
     pub fn stat(&self, key: &str) -> i64 {
-        self.stats.get(key).and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))).unwrap_or(0)
+        self.stats
+            .get(key)
+            .and_then(|v| {
+                v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)).or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+            })
+            .unwrap_or(0)
     }
 
     pub fn display_name(&self) -> &str {

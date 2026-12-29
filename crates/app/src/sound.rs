@@ -3,9 +3,9 @@
 
 #[cfg(any(target_os = "windows", test))]
 use std::f32::consts::TAU;
-#[cfg(target_os = "windows")]
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "windows")]
+use std::sync::{OnceLock, mpsc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sound {
@@ -23,7 +23,7 @@ pub enum Sound {
 
 static MUTED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "windows")]
-static CLIPS: OnceLock<Clips> = OnceLock::new();
+static AUDIO_TX: OnceLock<mpsc::SyncSender<Sound>> = OnceLock::new();
 
 #[cfg(any(target_os = "windows", test))]
 struct Clips {
@@ -83,14 +83,25 @@ pub fn play(sound: Sound) {
     }
     #[cfg(target_os = "windows")]
     {
-        use windows::{
-            Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT},
-            core::PCWSTR,
-        };
-        let clip = CLIPS.get_or_init(Clips::init).get(sound);
-        unsafe {
-            let _ = PlaySoundW(PCWSTR(clip.as_ptr()), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
-        }
+        // 放单条常驻音频线程调用 PlaySoundW，避免首次初始化 winmm/WASAPI 时在界面主线程卡顿
+        let tx = AUDIO_TX.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<Sound>(4);
+            let _ = std::thread::Builder::new().name("sound".into()).spawn(move || {
+                use windows::{
+                    Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT},
+                    core::PCWSTR,
+                };
+                let clips = Clips::init();
+                while let Ok(next) = rx.recv() {
+                    let clip = clips.get(next);
+                    unsafe {
+                        let _ = PlaySoundW(PCWSTR(clip.as_ptr()), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+                    }
+                }
+            });
+            tx
+        });
+        let _ = tx.try_send(sound);
     }
     #[cfg(not(target_os = "windows"))]
     {

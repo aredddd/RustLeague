@@ -1,6 +1,10 @@
 //! 大厅：选模式、组队、选位置、排队。
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::BTreeSet,
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 
 use flow::{Hall, Intent, OpKey, Phase};
 use gpui::{
@@ -875,16 +879,31 @@ fn hidden_file() -> std::path::PathBuf {
     crate::diag::path().with_file_name(crate::diag::HIDDEN_MODES)
 }
 
+static HIDDEN_CACHE: OnceLock<Mutex<BTreeSet<i64>>> = OnceLock::new();
+
 fn load_hidden() -> BTreeSet<i64> {
     if cfg!(test) || cfg!(feature = "shots") {
         return BTreeSet::new();
     }
-    std::fs::read(hidden_file()).ok().and_then(|bytes| serde_json::from_slice::<BTreeSet<i64>>(&bytes).ok()).unwrap_or_default()
+    HIDDEN_CACHE
+        .get_or_init(|| {
+            let set = std::fs::read(hidden_file())
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<BTreeSet<i64>>(&bytes).ok())
+                .unwrap_or_default();
+            Mutex::new(set)
+        })
+        .lock()
+        .unwrap()
+        .clone()
 }
 
 fn save_hidden(hidden: &BTreeSet<i64>) {
     if cfg!(test) || cfg!(feature = "shots") {
         return;
+    }
+    if let Some(cache) = HIDDEN_CACHE.get() {
+        *cache.lock().unwrap() = hidden.clone();
     }
     if let Ok(text) = serde_json::to_string(hidden) {
         let _ = std::fs::write(hidden_file(), text);

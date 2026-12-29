@@ -196,7 +196,8 @@ impl Store {
                             span.worst.as_millis(),
                             span.busy.as_millis()
                         ));
-                        if matches!(self.model.phase, Phase::Matchmaking | Phase::ReadyCheck) {
+                        // 仅在排队等待空闲时预热英雄头像，避免匹配成功弹窗那一刻突发 170+ 张图解码和重绘造成掉帧
+                        if self.model.phase == Phase::Matchmaking {
                             self.warm();
                         }
                     }

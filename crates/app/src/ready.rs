@@ -126,9 +126,11 @@ impl Render for ReadyCheck {
                                     .child(button("skip-accept", "这次不接受", Tone::Outline, Some(skip)).h(px(40.)))
                             }))),
                     )
-                    .with_animation("ready", Animation::new(Duration::from_millis(280)).with_easing(ease_out_quint()), |d, t| {
-                        d.h(px(480. * t))
-                    }),
+                    .with_animation(
+                        "ready",
+                        Animation::new(Duration::from_millis(280)).with_easing(ease_out_quint()).with_max_fps(60.),
+                        |d, t| d.h(px(480. * t)),
+                    ),
             )
             .into_any_element()
     }

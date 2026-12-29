@@ -69,8 +69,8 @@ const STUBBORN: Millis = 3_000;
 const TRIES: usize = 2;
 /// 收过一次又露面时不用再等它画完
 const AGAIN: Millis = 200;
-/// 一段里最多收这么多次
-const TUCKS: usize = 6;
+/// 一段里最多收这么多次（覆盖完整 BP 禁用/多轮选人/最后调整，防止提前让出）
+const TUCKS: usize = 10;
 /// 这么短的时间里已经收了三次，说明是在来回抢，停手
 const FLURRY: Millis = 10_000;
 
@@ -183,8 +183,12 @@ impl UxGuard {
     }
 
     fn busy(&mut self, now: Millis) -> Option<UxAct> {
-        let urgent = self.nudged_at.is_some_and(|at| now < at + STUBBORN);
-        if (!self.seen.on_screen() && !urgent) || self.yielded || now < self.busy_at() {
+        if self.nudged_at.is_some_and(|at| now >= at + STUBBORN) {
+            self.nudged_at = None;
+        }
+        // 仅在原生窗口确实已露面（或平台无法检测可见性时）才执行收起：
+        // 若 CEF 还没把窗口弹出来就抢先收起，既收不到窗口又白耗一次次数，还会把之后真正弹出的窗口误判为 stuck。
+        if !self.seen.on_screen() || self.yielded || now < self.busy_at() {
             return None;
         }
         self.stuck = if self.tucks.last().is_some_and(|&at| self.shown_since <= at && self.nudged_at.is_none_or(|n| n <= at)) {
@@ -209,13 +213,10 @@ impl UxGuard {
         self.nudged_at = None;
     }
 
-    /// 后台主动要求官方界面露面（例如匹配到人）：记下时刻，尽快收起。
+    /// 后台主动要求官方界面露面（例如匹配到人、轮到自己禁选）：记下时刻，窗口一旦露面立即用更短延迟收起。
     pub fn nudge(&mut self, now: Millis) {
         if self.mode == UxMode::Ours && self.zone != Zone::HandsOff && !self.yielded {
             self.nudged_at = Some(now);
-            if !self.seen.on_screen() {
-                self.shown_since = now;
-            }
         }
     }
 
@@ -302,7 +303,7 @@ impl UxGuard {
             Zone::Unknown | Zone::HandsOff => return None,
             Zone::Calm if self.keeping() && !self.seen.on_screen() => return None,
             Zone::Calm => self.calm_at(),
-            Zone::Busy(_) if self.yielded || (!self.seen.on_screen() && self.nudged_at.is_none()) => return None,
+            Zone::Busy(_) if self.yielded || !self.seen.on_screen() => return None,
             Zone::Busy(_) => self.busy_at(),
         };
         Some(at.max(now + 50))
@@ -474,8 +475,14 @@ mod tests {
         let mut g = ours();
         assert_eq!(g.observe(HIDDEN, Zone::Busy(1), 1_000), None);
         g.nudge(1_000);
-        assert_eq!(g.observe(HIDDEN, Zone::Busy(1), 1_100), None);
-        assert_eq!(g.observe(HIDDEN, Zone::Busy(1), 1_150), Some(UxAct::Minimize));
+        // 窗口尚未实际弹出前不空发收起
+        assert_eq!(g.observe(HIDDEN, Zone::Busy(1), 1_200), None);
+        // 窗口 300ms 后弹出，立刻按 FAST (150ms) 延迟收起，不白耗次数也不触发 stuck
+        assert_eq!(g.observe(SHOWN, Zone::Busy(1), 1_300), None);
+        assert_eq!(g.observe(SHOWN, Zone::Busy(1), 1_449), None);
+        assert_eq!(g.observe(SHOWN, Zone::Busy(1), 1_450), Some(UxAct::Minimize));
+        assert_eq!(g.tucked(), 1);
+        assert!(!g.yielded);
     }
 
     #[test]
