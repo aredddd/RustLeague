@@ -102,8 +102,8 @@ mod win {
                 Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
             },
             UI::WindowsAndMessaging::{
-                EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_SHOWMINNOACTIVE,
-                ShowWindowAsync,
+                EnumWindows, GetWindowRect, GetWindowThreadProcessId, HWND_NOTOPMOST, IsIconic, IsWindowVisible,
+                SW_SHOWMINNOACTIVE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindowAsync,
             },
         },
         core::{BOOL, PWSTR},
@@ -226,6 +226,16 @@ mod win {
         fn minimize_ux(&self) {
             for window in visible_ux_windows() {
                 unsafe {
+                    // 先解除原生客户端在就位确认/选人末期可能挂上的置顶标记，避免固定在屏幕上盖住其他窗口
+                    let _ = SetWindowPos(
+                        window,
+                        Some(HWND_NOTOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                    );
                     let _ = ShowWindowAsync(window, SW_SHOWMINNOACTIVE);
                 }
             }

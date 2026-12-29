@@ -171,7 +171,6 @@ async fn whole_game_never_fights_the_official_ui() {
     rig.act(Intent::Lock);
     rig.until("最后调整", |m| m.board.as_ref().is_some_and(|b| b.stage == Stage::Finalizing)).await;
     rig.until("进入游戏", |m| m.phase == Phase::InGame).await;
-    assert!(rig.mock.ux_visible(), "选人末尾它又出来，不再动它");
     rig.until("点赞步骤", |m| m.honor_step.is_some()).await;
     rig.act(Intent::SkipHonor);
     rig.until("结算", |m| m.phase == Phase::EndOfGame).await;
@@ -180,7 +179,7 @@ async fn whole_game_never_fights_the_official_ui() {
     assert!(rig.mock.kills().iter().all(|p| matches!(*p, "None" | "Lobby")), "{:?}", rig.mock.kills());
     assert_eq!(rig.mock.kills().len(), 2);
     let tucked = rig.sent("ux-minimize");
-    assert!((1..=4).contains(&tucked), "就位确认、选人、轮到我选、结算各最多一次：{tucked}");
+    assert!((1..=6).contains(&tucked), "就位确认、选人、轮到我选、最后调整、结算都只收起不关闭：{tucked}");
 }
 
 /// 主人真机反馈：轮到自己选英雄时官方界面又弹出来。每次都要收回去，选人里一次都不能关。
@@ -570,5 +569,22 @@ async fn ready_check_tucks_official_ux_promptly_and_keeps_focus() {
     rig.until("就位确认", |m| m.phase == Phase::ReadyCheck && m.ready.is_some()).await;
     rig.idle(1_200).await;
     assert!(!rig.mock.ux_visible(), "匹配确认期间弹出的官方界面应被快速收起");
-    assert!(rig.effects.contains(&Effect::Show { focus: true }), "收起后应把 RustLeague 提回最前");
+    let focus_shows = rig.effects.iter().filter(|e| matches!(e, Effect::Show { focus: true })).count();
+    assert_eq!(focus_shows, 1, "只应进入就位确认时聚焦一次，不能反复抢焦点：{focus_shows}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quit_client_only_works_outside_game() {
+    let mut rig = Rig::new("quit-client", fast(5.0)).await;
+    rig.reach_lobby().await;
+    rig.mock.jump("game", true);
+    rig.until("对局中", |m| m.phase == Phase::InGame).await;
+    rig.act(Intent::QuitClient);
+    rig.idle(300).await;
+    assert_eq!(rig.sent("process-control/v1/process/quit"), 0, "对局中绝不请求退出官方客户端");
+    rig.mock.jump("eog", true);
+    rig.until("结算", |m| m.phase == Phase::EndOfGame).await;
+    rig.act(Intent::QuitClient);
+    rig.until("已请求官方客户端退出", |m| m.ops.state(OpKey::QuitClient) == Some(&OpState::Done)).await;
+    assert_eq!(rig.sent("process-control/v1/process/quit"), 1);
 }

@@ -1159,6 +1159,11 @@ impl World {
                 self.ux_change = Some((now + self.secs(1.0), true));
                 NO_CONTENT
             }
+            ("POST", ["process-control", "v1", "process", "quit"]) => {
+                self.ux_alive = false;
+                self.ux_visible = false;
+                NO_CONTENT
+            }
             ("POST", ["lol-lobby", "v2", "lobby"]) => self.create_lobby(body),
             ("DELETE", ["lol-lobby", "v2", "lobby"]) => {
                 self.match_at = None;

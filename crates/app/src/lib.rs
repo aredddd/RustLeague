@@ -14,6 +14,7 @@ pub mod history;
 pub mod icons;
 pub mod input;
 pub mod insight;
+pub mod instance;
 pub mod launcher;
 pub mod lobby;
 pub mod loot;
@@ -35,6 +36,7 @@ pub mod text;
 pub mod theme;
 pub mod ticker;
 pub mod trace;
+pub mod ux_audio;
 pub mod watchdog;
 pub mod widgets;
 

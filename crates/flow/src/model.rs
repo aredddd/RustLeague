@@ -166,6 +166,8 @@ pub enum Intent {
     HandBack,
     /// 官方界面只收起、不关闭
     KeepUx(bool),
+    /// 正常请求官方客户端后台与界面一同退出（仅对局外可用，绝不碰游戏进程）
+    QuitClient,
     CreateQueue(i64),
     /// 训练模式快捷入口（召唤师峡谷单人/可加电脑）
     CreatePractice,
@@ -784,7 +786,10 @@ impl Model {
                 fx.push(Effect::Poll(READY_POLL));
                 fx.push(Effect::ProbeNow);
                 self.ux.nudge(now);
-                self.show(fx);
+                // 就位确认推送先到时已经提过一次前台，不重复发聚焦
+                if !self.ready.as_ref().is_some_and(|r| r.state == "InProgress") {
+                    self.show(fx);
+                }
             }
             Phase::Reconnect | Phase::Failed => self.show(fx),
             Phase::ChampSelect => {
@@ -887,7 +892,9 @@ impl Model {
                 self.hover = None;
             }
         }
-        self.late |= matches!(next.timer.phase.as_str(), "FINALIZATION" | "GAME_STARTING");
+        // 仅在真正拉起游戏前的 GAME_STARTING 阶段彻底停手；FINALIZATION（约 25-30 秒）仍保持只收起不关闭，
+        // 避免最后 10 秒原生客户端弹出并固定盖住画面，同时绝不调用 kill-ux，无秒退风险。
+        self.late |= next.timer.phase == "GAME_STARTING";
         self.session = Some(next);
         self.board = Some(board);
         self.rest_bench(now);
@@ -990,11 +997,8 @@ impl Model {
         match self.ux.observe(self.ux_seen, self.zone(), now) {
             Some(UxAct::Kill) => self.post(OpKey::KillUx, "/riotclient/kill-ux", None, now, fx),
             Some(UxAct::Minimize) => {
+                // 只收起官方界面，不再反复发 Show { focus: true }，避免与原生客户端来回互抢焦点
                 self.post(OpKey::MinimizeUx, "/riotclient/ux-minimize", None, now, fx);
-                // 匹配确认时原生客户端刚把焦点抢走，收起后立即把 RustLeague 提回最前
-                if self.phase == Phase::ReadyCheck {
-                    self.show(fx);
-                }
             }
             None => {}
         }
@@ -1029,6 +1033,12 @@ impl Model {
             Intent::KeepUx(keep) => {
                 self.ux.keep = keep;
                 self.guard_ux(now, f);
+            }
+            Intent::QuitClient => {
+                if !self.phase.in_game() {
+                    self.ux.hand_back();
+                    self.post(OpKey::QuitClient, "/process-control/v1/process/quit", None, now, f);
+                }
             }
             Intent::CreateQueue(_) | Intent::CreatePractice | Intent::CreateCustom { .. } | Intent::CreateCustomAram => {
                 self.enter_room(intent, now, f)

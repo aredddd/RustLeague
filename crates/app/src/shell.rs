@@ -1,11 +1,11 @@
-//! 应用层：窗口的打开与关闭、托盘、和看门狗的配合。
+//! 应用层：单实例唤醒、单窗口防重、进对局彻底释放 GPU/VSync、原生音频静音同步、托盘与干净退出。
 
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use flow::{Intent, UxMode};
 use gpui::{
-    App, AppContext, Bounds, Entity, Global, Subscription, TitlebarOptions, WindowBounds, WindowHandle, WindowOptions, point, px,
-    size,
+    App, AppContext, Bounds, Entity, Global, GraphicalEnvironment, Subscription, TitlebarOptions, WindowBounds, WindowHandle,
+    WindowOptions, WindowingRequest, point, px, size,
 };
 use lcu::{Engine, discover::ProcessSource, engine::EngineConfig};
 use tray_icon::{
@@ -15,6 +15,7 @@ use tray_icon::{
 
 use crate::{
     insight::{self, Feed, Insight},
+    instance::SingleInstance,
     root::Root,
     store::{Store, WindowRequest},
     watchdog::Watchdog,
@@ -23,14 +24,35 @@ use crate::{
 struct Shell {
     store: Entity<Store>,
     insight: Entity<Insight>,
+    dog: Watchdog,
     window: Option<WindowHandle<Root>>,
+    /// 异步建窗进行中：防止短时间内多次 `Show` 打开多个窗口导致任务栏残留无法关闭的窗口
+    opening: bool,
+    pending_focus: bool,
+    /// 当前是否要求处于隐藏态（例如对局中）：若建窗异步完成时已进入隐藏态，立刻关闭之
+    want_hidden: bool,
+    /// 是否正在退出
+    quitting: bool,
+    /// 上一次对原生客户端音频会话设定的静音状态，以及上一次看到的 ux_running
+    ux_audio_state: (bool, bool),
     /// 缩到托盘前的位置，回来时还在原处
     bounds: Option<WindowBounds>,
-    _tray: Option<TrayIcon>,
+    tray: Option<TrayIcon>,
+    instance: Option<SingleInstance>,
     _watch: Vec<Subscription>,
 }
 
 impl Global for Shell {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuitKind {
+    /// 默认退出：若在局外且由我们接管，由看门狗恢复官方界面
+    RestoreOfficial,
+    /// 仅退出 RustLeague，不拉起官方界面
+    OnlyRustLeague,
+    /// 正常请求官方客户端后台与界面一同退出（仅对局外生效，不碰游戏本体）
+    QuitAll,
+}
 
 enum TrayAction {
     Open,
@@ -39,7 +61,7 @@ enum TrayAction {
     Keep(bool),
     /// 提示音开关
     Sound(bool),
-    Quit,
+    Quit(QuitKind),
 }
 
 /// 这个文件在，就表示用户选了“只收起不关闭”。
@@ -48,7 +70,7 @@ fn keep_file() -> std::path::PathBuf {
 }
 
 /// `mock` 是模拟后台的目录，真客户端为空。
-pub fn launch(source: Arc<dyn ProcessSource>, mock: Option<PathBuf>, cx: &mut App) {
+pub fn launch(source: Arc<dyn ProcessSource>, mock: Option<PathBuf>, instance: Option<SingleInstance>, cx: &mut App) {
     crate::diag::start();
     crate::sound::load_muted();
     crate::init(cx);
@@ -76,18 +98,70 @@ pub fn launch(source: Arc<dyn ProcessSource>, mock: Option<PathBuf>, cx: &mut Ap
         crate::diag::line(format_args!("设置：官方界面只收起不关闭"));
         store.update(cx, |s, cx| s.act(Intent::KeepUx(true), cx));
     }
+    let watch_dog = dog.clone();
     let watch = vec![
         cx.subscribe(&store, |_, request, cx| match request {
             WindowRequest::Show(focus) => show(*focus, cx),
             WindowRequest::Hide => hide(cx),
         }),
         cx.observe(&store, move |store, cx| {
-            dog.set_ours(matches!(store.read(cx).model.ux.mode, UxMode::Ours | UxMode::GaveUp));
+            let model = &store.read(cx).model;
+            // 对局中绝不让看门狗把官方界面拉回前台盖住游戏
+            let ours = matches!(model.ux.mode, UxMode::Ours | UxMode::GaveUp) && !model.phase.in_game();
+            watch_dog.set_ours(ours);
+            sync_ux_audio(model.connected && model.ux.mode == UxMode::Ours && !model.phase.in_game(), model.ux_running, cx);
         }),
     ];
+    // 二次启动唤醒已有实例
+    if let Some(guard) = &instance {
+        let (wake_tx, wake_rx) = async_channel::bounded::<()>(4);
+        guard.on_wake(wake_tx);
+        cx.spawn(async move |cx| {
+            while wake_rx.recv().await.is_ok() {
+                cx.update(|cx| show(true, cx));
+            }
+        })
+        .detach();
+    }
     let tray = tray(cx).inspect_err(|e| eprintln!("托盘图标创建失败：{e}")).ok();
-    cx.set_global(Shell { store, insight, window: None, bounds: None, _tray: tray, _watch: watch });
+    cx.set_global(Shell {
+        store,
+        insight,
+        dog,
+        window: None,
+        opening: false,
+        pending_focus: false,
+        want_hidden: false,
+        quitting: false,
+        ux_audio_state: (false, false),
+        bounds: None,
+        tray,
+        instance,
+        _watch: watch,
+    });
     show(true, cx);
+}
+
+/// 同步原生客户端（`LeagueClientUx`）的 Windows 音量合成器静音态：
+/// 接管且原生界面进程在运行时静音（避免背景音重叠与 CEF 音调卡死循环），切回官方或退出时恢复。
+fn sync_ux_audio(want_mute: bool, ux_running: bool, cx: &mut App) {
+    if !cx.has_global::<Shell>() {
+        return;
+    }
+    let shell = cx.global_mut::<Shell>();
+    let target = (want_mute, ux_running);
+    if shell.ux_audio_state == target {
+        return;
+    }
+    let prev_mute = shell.ux_audio_state.0;
+    shell.ux_audio_state = target;
+    let should_apply = (want_mute && ux_running) || (!want_mute && prev_mute);
+    if should_apply {
+        cx.background_spawn(async move {
+            crate::ux_audio::set_ux_muted(want_mute);
+        })
+        .detach();
+    }
 }
 
 /// 主窗口的设置。
@@ -106,66 +180,118 @@ pub fn window_options(saved: Option<WindowBounds>, cx: &App) -> WindowOptions {
         // 我们静止时本来就不重画，用不着这个限制
         inactive_frame_interval: None,
         // 省电模式默认也是 30 帧，放宽到 60
-        low_power_frame_interval: Some(std::time::Duration::from_micros(16_667)),
+        low_power_frame_interval: Some(Duration::from_micros(16_667)),
         ..Default::default()
     }
 }
 
-/// 打开窗口；已经开着时，只有 `focus` 为真才提到前台。
+/// 打开窗口；已经开着时，只有 `focus` 为真且窗口不在前台才提到前台，避免与原生客户端互抢焦点。
 pub fn show(focus: bool, cx: &mut App) {
-    let shell = cx.global::<Shell>();
-    if let Some(window) = shell.window
-        && window
-            .update(cx, |_, window, _| {
-                if focus {
-                    window.activate_window();
-                }
-            })
-            .is_ok()
-    {
-        crate::diag::line(format_args!("{}", if focus { "窗口提到前台" } else { "窗口不抢前台" }));
+    if cx.global::<Shell>().quitting {
+        return;
+    }
+    cx.global_mut::<Shell>().want_hidden = false;
+    if let Some(window) = cx.global::<Shell>().window {
+        let ok = window.update(cx, |_, window, _| {
+            if focus && !window.is_window_active() {
+                window.activate_window();
+            }
+        });
+        if ok.is_ok() {
+            crate::diag::line(format_args!("{}", if focus { "窗口提到前台" } else { "窗口不抢前台" }));
+            if focus {
+                cx.activate(true);
+            }
+            return;
+        }
+        cx.global_mut::<Shell>().window = None;
+    }
+    // 防止已有窗口存在但句柄未同步时重复创建第二个任务栏图标
+    if let Some(any) = cx.windows().into_iter().next() {
+        let _ = any.update(cx, |_, window, _| {
+            if focus && !window.is_window_active() {
+                window.activate_window();
+            }
+        });
         if focus {
             cx.activate(true);
         }
         return;
     }
-    let shell = cx.global::<Shell>();
-    let (store, insight, saved) = (shell.store.clone(), shell.insight.clone(), shell.bounds);
-    let options = WindowOptions { focus, ..window_options(saved, cx) };
-    let opened = cx.open_window(options, move |window, cx| {
-        window.on_window_should_close(cx, |_, cx| {
-            // 用户点关闭就是退出；官方界面由看门狗恢复
-            cx.quit();
-            true
-        });
-        cx.new(|cx| Root::new(store, insight, cx))
-    });
-    cx.spawn(async move |cx| match opened.await {
-        Ok(window) => cx.update(|cx| {
-            cx.global_mut::<Shell>().window = Some(window);
-            crate::diag::line(format_args!("窗口已打开"));
-            if focus {
-                cx.activate(true);
+    let shell = cx.global_mut::<Shell>();
+    if shell.opening {
+        shell.pending_focus |= focus;
+        return;
+    }
+    shell.opening = true;
+    shell.pending_focus = focus;
+    let need_gpu = cx.graphical_environment().is_none();
+    cx.spawn(async move |cx| {
+        // 对局期间为了彻底停止 DWM/VSync 180Hz 锁帧释放了 GPU，回大厅前重新挂回窗口图形上下文
+        if need_gpu {
+            let task = cx.update(|cx| cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect())));
+            let _ = task.await;
+        }
+        let open = cx.update(|cx| {
+            let shell = cx.global_mut::<Shell>();
+            if shell.quitting || shell.want_hidden {
+                shell.opening = false;
+                return None;
             }
-        }),
-        Err(e) => {
-            crate::diag::line(format_args!("窗口打开失败：{e:#}"));
-            cx.update(|cx| cx.quit());
+            let (store, insight, saved, want_focus) =
+                (shell.store.clone(), shell.insight.clone(), shell.bounds, shell.pending_focus);
+            let options = WindowOptions { focus: want_focus, ..window_options(saved, cx) };
+            Some(cx.open_window(options, move |window, cx| {
+                window.on_window_should_close(cx, |_, cx| {
+                    quit(QuitKind::RestoreOfficial, cx);
+                    true
+                });
+                cx.new(|cx| Root::new(store, insight, cx))
+            }))
+        });
+        let Some(opened) = open else { return };
+        match opened.await {
+            Ok(window) => {
+                cx.update(|cx| {
+                    let shell = cx.global_mut::<Shell>();
+                    shell.opening = false;
+                    let want_focus = shell.pending_focus;
+                    if shell.quitting || shell.want_hidden {
+                        let _ = window.update(cx, |_, w, _| w.remove_window());
+                        return;
+                    }
+                    shell.window = Some(window);
+                    crate::diag::line(format_args!("窗口已打开"));
+                    if want_focus {
+                        cx.activate(true);
+                    }
+                });
+            }
+            Err(e) => {
+                crate::diag::line(format_args!("窗口打开失败：{e:#}"));
+                cx.update(|cx| {
+                    cx.global_mut::<Shell>().opening = false;
+                    quit(QuitKind::RestoreOfficial, cx);
+                });
+            }
         }
     })
     .detach();
 }
 
-/// 进入对局：窗口整个关掉，图片全部释放，只剩后台连接和托盘图标。
+/// 进入对局：关闭全部窗口、释放图片，并切换 GPUI 为无头模式彻底停掉 VSyncProvider（`DwmFlush`）与 D3D11/DXGI 会话，
+/// 防止 Windows DWM 合成器介入导致全屏/无边框游戏被锁在显示器刷新率（如 180 FPS）。
 fn hide(cx: &mut App) {
-    crate::diag::line(format_args!("进入对局，关闭窗口"));
+    crate::diag::line(format_args!("进入对局，关闭窗口并释放图形上下文"));
     #[cfg(target_os = "windows")]
     unsafe {
         // 游戏由后台拉起，提前允许它把自己放到最前面。
         use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
-    if let Some(window) = cx.global_mut::<Shell>().window.take() {
+    let shell = cx.global_mut::<Shell>();
+    shell.want_hidden = true;
+    if let Some(window) = shell.window.take() {
         let bounds = window
             .update(cx, |_, window, _| {
                 let bounds = window.window_bounds();
@@ -175,28 +301,117 @@ fn hide(cx: &mut App) {
             .ok();
         cx.global_mut::<Shell>().bounds = bounds;
     }
+    // 清理可能残留的其他窗口，保证绝不留可见表面干扰游戏帧率
+    for extra in cx.windows() {
+        let _ = extra.update(cx, |_, window, _| window.remove_window());
+    }
     let store = cx.global::<Shell>().store.clone();
-    cx.defer(move |cx| store.update(cx, |s, cx| s.release_pictures(cx)));
+    cx.defer(move |cx| {
+        store.update(cx, |s, cx| s.release_pictures(cx));
+        if cx.global::<Shell>().want_hidden && cx.windows().is_empty() && cx.graphical_environment().is_some() {
+            let task = cx.request_windowing(WindowingRequest::Headless);
+            cx.spawn(async move |_| match task.await {
+                Ok(()) => crate::diag::line(format_args!("对局中已释放 GPU 与 VSync 线程")),
+                Err(e) => crate::diag::line(format_args!("释放图形上下文跳过：{e:#}")),
+            })
+            .detach();
+        }
+    });
+}
+
+/// 干净退出：立刻销毁托盘图标、恢复原生音频静音态、关闭全部窗口、停掉后台引擎并释放单实例锁。
+fn quit(kind: QuitKind, cx: &mut App) {
+    if cx.global::<Shell>().quitting {
+        return;
+    }
+    let in_game = cx.global::<Shell>().store.read(cx).model.phase.in_game();
+    if kind == QuitKind::QuitAll && in_game {
+        let store = cx.global::<Shell>().store.clone();
+        store.update(cx, |s, cx| {
+            let now = s.now();
+            s.model.toast(flow::model::ToastKind::Error, "对局进行中，暂不退出官方客户端".into(), now);
+            cx.notify();
+        });
+        return;
+    }
+    let shell = cx.global_mut::<Shell>();
+    shell.quitting = true;
+    shell.want_hidden = true;
+    shell.tray = None;
+    shell.instance = None;
+    let dog = shell.dog.clone();
+    let store = shell.store.clone();
+    if matches!(kind, QuitKind::OnlyRustLeague | QuitKind::QuitAll) || in_game {
+        dog.disarm();
+    }
+    if kind == QuitKind::QuitAll {
+        store.update(cx, |s, cx| s.act(Intent::QuitClient, cx));
+    }
+    // 立刻恢复原生客户端音量
+    crate::ux_audio::set_ux_muted(false);
+    // 销毁全部窗口，防止任务栏残留僵尸图标
+    cx.global_mut::<Shell>().window = None;
+    for w in cx.windows() {
+        let _ = w.update(cx, |_, window, _| window.remove_window());
+    }
+    // 兜底：若平台消息循环卡住，1.5 秒后确保进程干净退出，不留僵尸任务栏图标
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(1_500));
+        std::process::exit(0);
+    });
+    if kind == QuitKind::QuitAll {
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(Duration::from_millis(350)).await;
+            cx.update(|cx| {
+                store.read(cx).shutdown();
+                cx.quit();
+            });
+        })
+        .detach();
+    } else {
+        store.read(cx).shutdown();
+        cx.quit();
+    }
 }
 
 fn tray(cx: &mut App) -> anyhow::Result<TrayIcon> {
     let menu = Menu::new();
     let open = MenuItem::new("打开 RustLeague", true, None);
     let official = MenuItem::new("切回官方界面", true, None);
-    let quit = MenuItem::new("退出并恢复官方界面", true, None);
     let keep = CheckMenuItem::new("官方界面只收起不关闭", true, keep_file().exists(), None);
     let sound = CheckMenuItem::new("提示音", true, !crate::sound::muted(), None);
-    menu.append_items(&[&open, &official, &keep, &sound, &PredefinedMenuItem::separator(), &quit])?;
+    let quit_restore = MenuItem::new("退出并恢复官方界面", true, None);
+    let quit_only = MenuItem::new("仅退出 RustLeague", true, None);
+    let quit_all = MenuItem::new("退出全部（含官方客户端）", true, None);
+    menu.append_items(&[
+        &open,
+        &official,
+        &keep,
+        &sound,
+        &PredefinedMenuItem::separator(),
+        &quit_restore,
+        &quit_only,
+        &quit_all,
+    ])?;
 
     let (tx, rx) = async_channel::unbounded();
     let from_menu = tx.clone();
-    let (open, official, quit, keep_id, sound_id) =
-        (open.id().clone(), official.id().clone(), quit.id().clone(), keep.id().clone(), sound.id().clone());
+    let (open, official, keep_id, sound_id, quit_restore, quit_only, quit_all) = (
+        open.id().clone(),
+        official.id().clone(),
+        keep.id().clone(),
+        sound.id().clone(),
+        quit_restore.id().clone(),
+        quit_only.id().clone(),
+        quit_all.id().clone(),
+    );
     MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
         let action = match e.id {
             id if id == open => TrayAction::Open,
             id if id == official => TrayAction::Official,
-            id if id == quit => TrayAction::Quit,
+            id if id == quit_restore => TrayAction::Quit(QuitKind::RestoreOfficial),
+            id if id == quit_only => TrayAction::Quit(QuitKind::OnlyRustLeague),
+            id if id == quit_all => TrayAction::Quit(QuitKind::QuitAll),
             // 点一下就反过来，以文件为准，不依赖菜单自己的勾选状态
             id if id == keep_id => TrayAction::Keep(!keep_file().exists()),
             id if id == sound_id => TrayAction::Sound(crate::sound::muted()),
@@ -231,7 +446,7 @@ fn tray(cx: &mut App) -> anyhow::Result<TrayIcon> {
                     let store = cx.global::<Shell>().store.clone();
                     store.update(cx, |s, cx| s.act(Intent::HandBack, cx));
                 }
-                TrayAction::Quit => cx.quit(),
+                TrayAction::Quit(kind) => quit(kind, cx),
             });
         }
     })

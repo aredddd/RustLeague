@@ -44,6 +44,7 @@ pub enum OpKey {
     AddBot,
     RemoveBot,
     SwitchTeams,
+    QuitClient,
 }
 
 impl OpKey {
@@ -83,6 +84,7 @@ impl OpKey {
             OpKey::AddBot => "添加电脑",
             OpKey::RemoveBot => "移除电脑",
             OpKey::SwitchTeams => "更换队伍",
+            OpKey::QuitClient => "退出官方客户端",
         }
     }
 }
