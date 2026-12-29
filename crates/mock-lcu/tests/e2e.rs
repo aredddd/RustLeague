@@ -501,3 +501,74 @@ async fn refused_message_is_reported_in_chinese_and_not_resent() {
     rig.idle(500).await;
     assert_eq!(rig.sent("/messages"), 1, "失败后不自动重发");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn practice_tool_bots_and_team_switch() {
+    let mut rig = Rig::new("practice", fast(5.0)).await;
+    rig.until("登录数据", |m| m.me.is_some() && !m.queues.is_empty()).await;
+    rig.act(Intent::CreatePractice);
+    rig.until("训练模式房间", |m| {
+        m.phase == Phase::Lobby
+            && m.lobby.as_ref().is_some_and(|l| l.game_config.is_custom && l.game_config.game_mode == "PRACTICETOOL")
+    })
+    .await;
+    rig.act(Intent::AddBot { team: 200, champion: 1 });
+    rig.until("红队已加电脑", |m| m.lobby.as_ref().is_some_and(|l| l.game_config.custom_team200.len() == 1)).await;
+    let bot_name = rig.model.lobby.as_ref().unwrap().game_config.custom_team200[0].summoner_internal_name.clone();
+    rig.act(Intent::SwitchTeams);
+    rig.until("已换到红队", |m| m.lobby.as_ref().is_some_and(|l| l.game_config.custom_team100.is_empty())).await;
+    rig.act(Intent::RemoveBot(bot_name));
+    rig.until("电脑已移除", |m| m.lobby.as_ref().is_some_and(|l| l.game_config.custom_team200.len() == 1)).await;
+    rig.act(Intent::StartCustom);
+    rig.until("训练模式选人", |m| m.session.is_some()).await;
+    assert!(rig.model.toasts.is_empty(), "{:?}", rig.model.toasts);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tft_queue_skips_champ_select_straight_to_game() {
+    let mut rig = Rig::new("tft", fast(6.0)).await;
+    rig.until("登录数据", |m| m.me.is_some() && !m.queues.is_empty()).await;
+    rig.act(Intent::CreateQueue(1100));
+    rig.until("云顶排位房间", |m| {
+        m.phase == Phase::Lobby && m.lobby.as_ref().is_some_and(|l| l.game_config.queue_id == 1100)
+    })
+    .await;
+    rig.act(Intent::StartSearch);
+    rig.until("就位确认", |m| m.phase == Phase::ReadyCheck && m.ready.is_some()).await;
+    rig.act(Intent::Accept);
+    rig.until("直接进云顶对局", |m| m.phase == Phase::InGame).await;
+    assert!(rig.model.board.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mythic_chroma_child_skin_can_be_selected() {
+    let mut rig = Rig::new("chroma", fast(4.0)).await;
+    rig.reach_lobby().await;
+    rig.mock.jump("final", true);
+    rig.until("皮肤清单到位", |m| !m.skins.is_empty()).await;
+    let child_id = rig
+        .model
+        .skins
+        .iter()
+        .flat_map(|s| &s.child_skins)
+        .find(|c| c.is_usable())
+        .map(|c| c.id)
+        .expect("模拟皮肤应含可用炫彩/臻彩");
+    rig.idle(600).await;
+    rig.act(Intent::Skin(child_id));
+    rig.until("已选上臻彩或炫彩", |m| m.board.as_ref().and_then(|b| b.me()).is_some_and(|s| s.skin == child_id)).await;
+    assert!(rig.model.toasts.is_empty(), "{:?}", rig.model.toasts);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ready_check_tucks_official_ux_promptly_and_keeps_focus() {
+    let mut rig = Rig::new("ready-ux", Script { native: true, ..fast(2.0) }).await;
+    rig.until("大厅关掉官方界面", |m| m.connected && m.ux.mode == UxMode::Ours && !m.ux_running).await;
+    rig.reach_lobby().await;
+    rig.effects.clear();
+    rig.mock.jump("ready", false);
+    rig.until("就位确认", |m| m.phase == Phase::ReadyCheck && m.ready.is_some()).await;
+    rig.idle(1_200).await;
+    assert!(!rig.mock.ux_visible(), "匹配确认期间弹出的官方界面应被快速收起");
+    assert!(rig.effects.contains(&Effect::Show { focus: true }), "收起后应把 RustLeague 提回最前");
+}

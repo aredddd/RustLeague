@@ -69,6 +69,8 @@ pub struct Root {
     tab: Tab,
     /// 格子上一帧在不在，刚出现时把光标放进搜索框
     picking: bool,
+    /// 探测到的本机免 WeGame 直接启动入口
+    launcher: Option<crate::launcher::LaunchTarget>,
     lost: Option<gpui::Subscription>,
 }
 
@@ -115,12 +117,16 @@ impl Root {
             deal: cx.new(|cx| DealView::new(store.clone(), cx)),
             tab: Tab::Lobby,
             picking: false,
+            launcher: crate::launcher::detect(),
             lost: None,
             store,
         }
     }
 
     pub fn show(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if self.tab != tab {
+            crate::sound::play(crate::sound::Sound::Click);
+        }
         if self.tab.section().is_some() && self.tab != tab {
             self.store.update(cx, |s, cx| s.release_thumbs(cx));
         }
@@ -164,6 +170,22 @@ impl Root {
         };
         let official = matches!(model.ux.mode, UxMode::Official | UxMode::GaveUp);
         let opening = model.ops.busy(OpKey::LaunchUx) || model.ops.busy(OpKey::ShowUx);
+        let muted = crate::sound::muted();
+        let sound_toggle = icon_button(
+            "sound-toggle",
+            if muted { Icon::SoundOff } else { Icon::SoundOn },
+            if muted { "已静音" } else { "提示音" },
+            Tone::Outline,
+            px(40.),
+            Some(Box::new(cx.listener(|_, _, _, cx| {
+                let next = !crate::sound::muted();
+                crate::sound::set_muted(next);
+                if !next {
+                    crate::sound::play(crate::sound::Sound::Click);
+                }
+                cx.notify();
+            }))),
+        );
         let hand_back = icon_button(
             "official",
             Icon::Official,
@@ -175,7 +197,9 @@ impl Root {
         row()
             .h(TOP_BAR)
             .flex_none()
-            .bg(alpha(ink0(), 0.55))
+            .bg(alpha(ink0(), 0.72))
+            .border_b_1()
+            .border_color(alpha(snow(), 0.08))
             .window_control_area(WindowControlArea::Drag)
             // 和下面各页的左边对齐；只有 Mac 预览时要给系统的三个圆点让位
             .pl(if cfg!(target_os = "macos") && !cfg!(feature = "shots") && !window.is_fullscreen() { px(84.) } else { EDGE })
@@ -191,14 +215,22 @@ impl Root {
             })
             .child(div().flex_1())
             .children(model.me.as_ref().filter(|_| model.connected).map(|m| {
+                let store = self.store.read(cx);
                 let rank = model.ranked.queues.iter().find(|r| r.queue_type == "RANKED_SOLO_5x5");
                 row()
-                    .gap(px(10.))
-                    .pr(px(16.))
+                    .h(px(34.))
+                    .px(px(10.))
+                    .mr(px(12.))
+                    .gap(px(9.))
+                    .rounded(RADIUS)
+                    .bg(alpha(ink1(), 0.75))
+                    .border_1()
+                    .border_color(alpha(snow(), 0.07))
                     .text_size(px(13.))
-                    .child(div().max_w(px(180.)).truncate().child(m.name().to_string()))
+                    .child(pic(store.profile_icon(m.profile_icon_id), m.name(), px(22.), px(11.)))
+                    .child(div().max_w(px(160.)).truncate().text_color(snow_hi()).child(m.name().to_string()))
                     .children(rank.map(|r| {
-                        row().gap(px(5.)).child(crest(self.store.read(cx), &r.tier, px(24.))).child(note(format!(
+                        row().gap(px(5.)).child(crest(store, &r.tier, px(20.))).child(note(format!(
                             "{} {}",
                             text::rank(&r.tier, &r.division),
                             r.league_points
@@ -218,6 +250,7 @@ impl Root {
                     .mr(px(8.)),
                 )
             })
+            .child(sound_toggle.mr(px(8.)))
             .child(hand_back)
             .child(div().w(px(12.)))
             .when(cfg!(target_os = "windows"), |d| d.children(window_buttons(window)))
@@ -243,6 +276,24 @@ impl Root {
                     .then(|| Box::new(|_: &_, _: &mut _, cx: &mut gpui::App| crate::elevate::relaunch(cx)) as Click),
             ))
         });
+        let launch_direct = (now == 0 && elevate.is_none()).then(|| self.launcher.clone()).flatten().map(|target| {
+            let store = self.store.clone();
+            let label = target.label;
+            row().pt(px(20.)).child(hero_button(
+                "launch-direct",
+                label,
+                Tone::Gold,
+                Some(Box::new(move |_: &_, _: &mut _, cx: &mut gpui::App| {
+                    if let Err(e) = crate::launcher::start(&target) {
+                        store.update(cx, |s, cx| {
+                            let now = s.now();
+                            s.model.toast(ToastKind::Error, format!("启动客户端失败：{e}"), now);
+                            cx.notify();
+                        });
+                    }
+                })),
+            ))
+        });
         col()
             .size_full()
             .relative()
@@ -262,6 +313,7 @@ impl Root {
             )
             .child(loud(title, px(84.)).text_color(snow_hi()))
             .children(elevate)
+            .children(launch_direct)
             .child(row().pt(px(36.)).gap(px(20.)).children(steps.iter().enumerate().map(|(i, (label, done))| {
                 let tint = if *done {
                     ally()

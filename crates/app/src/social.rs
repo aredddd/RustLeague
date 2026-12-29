@@ -1,7 +1,9 @@
 //! 右侧好友栏：邀请、好友列表、私聊。
 
+use std::time::Duration;
+
 use flow::{Intent, OpKey};
-use gpui::{AnyElement, Context, Entity, Focusable, IntoElement, Render, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Entity, Focusable, IntoElement, Render, Task, Window, div, prelude::*, px};
 use lcu::types::Friend;
 
 use crate::{
@@ -21,14 +23,54 @@ pub struct Social {
     filter: Entity<TextInput>,
     pub chat: Option<(String, Entity<ChatBox>)>,
     show_offline: bool,
+    /// 有好友在对局中时，每 30 秒轻刷一次时长；无人对局时不留定时器
+    _clock: Option<Task<()>>,
 }
 
 impl Social {
     pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| TextInput::new("找好友", cx));
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        cx.observe(&store, |this: &mut Self, _, cx| {
+            this.sync_clock(cx);
+            cx.notify();
+        })
+        .detach();
         cx.observe(&filter, |_, _, cx| cx.notify()).detach();
-        Self { store, filter, chat: None, show_offline: false }
+        Self { store, filter, chat: None, show_offline: false, _clock: None }
+    }
+
+    fn has_in_game_timer(&self, cx: &Context<Self>) -> bool {
+        self.store.read(cx).model.friends.iter().any(|f| {
+            !matches!(f.availability.as_str(), "offline" | "mobile")
+                && matches!(f.lol("gameStatus"), "inGame" | "inProgress")
+                && f.game_started_ms().is_some()
+        })
+    }
+
+    fn sync_clock(&mut self, cx: &mut Context<Self>) {
+        if !self.has_in_game_timer(cx) {
+            self._clock = None;
+        } else if self._clock.is_none() {
+            self._clock = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(30)).await;
+                    let keep = this
+                        .update(cx, |this, cx| {
+                            let active = this.has_in_game_timer(cx);
+                            if !active {
+                                this._clock = None;
+                            } else {
+                                cx.notify();
+                            }
+                            active
+                        })
+                        .unwrap_or(false);
+                    if !keep {
+                        break;
+                    }
+                }
+            }));
+        }
     }
 
     fn act(&self, intent: Intent) -> Click {
@@ -59,9 +101,22 @@ impl Social {
         let offline = f.availability == "offline" || f.availability == "mobile";
         let unread = model.unread.get(&f.id).copied().unwrap_or(0);
         let champion_id: i64 = f.lol("championId").parse().unwrap_or(0);
-        let state = match model.champion_name(champion_id) {
-            c if state == "游戏中" && !c.is_empty() => format!("{state}，{c}"),
-            _ => state.to_string(),
+        let elapsed = (state == "游戏中")
+            .then(|| f.game_started_ms().and_then(|ts| text::elapsed_minutes(ts, Store::epoch_ms() as i64)))
+            .flatten();
+        let tft = f.lol("gameQueueType").contains("TFT");
+        let state = if state == "游戏中" {
+            let mut parts: Vec<String> = vec![if tft { "云顶之弈".into() } else { state.to_string() }];
+            let champ = model.champion_name(champion_id);
+            if !tft && !champ.is_empty() {
+                parts.push(champ.to_string());
+            }
+            if let Some(dur) = elapsed {
+                parts.push(dur);
+            }
+            parts.join(" · ")
+        } else {
+            state.to_string()
         };
         let invited = model.lobby.as_ref().is_some_and(|l| {
             l.members.iter().any(|m| m.summoner_id == f.summoner_id)
@@ -249,6 +304,8 @@ impl Render for Social {
             .h_full()
             .flex_none()
             .bg(glass())
+            .border_l_1()
+            .border_color(alpha(snow(), 0.08))
             .p(px(12.))
             .gap(px(10.))
             .children(self.invites(cx))

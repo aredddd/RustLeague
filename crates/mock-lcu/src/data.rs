@@ -63,6 +63,8 @@ fn queues() -> Value {
         q(480, "快速模式", "快速", 11, "SWIFTPLAY", false, true, 5, true),
         q(450, "极地大乱斗", "大乱斗", 12, "ARAM", false, false, 5, true),
         q(2400, "海克斯大乱斗", "海克斯", 12, "KIWI", false, false, 5, true),
+        q(1100, "云顶之弈 排位赛", "云顶排位", 22, "TFT", true, false, 3, true),
+        q(1090, "云顶之弈 匹配模式", "云顶之弈", 22, "TFT", false, false, 8, true),
         q(1700, "斗魂竞技场", "斗魂", 30, "CHERRY", false, false, 8, false),
     ])
 }
@@ -97,9 +99,16 @@ const FRIENDS: [(i64, &str, &str, &str, &str, &str, &str); 14] = [
 ];
 
 pub fn friends() -> Vec<Value> {
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
     FRIENDS
         .iter()
         .map(|(id, name, tag, availability, status, game, group)| {
+            let started = if *game == "inGame" {
+                let mins = 12 + (*id % 19);
+                (now_ms - mins * 60_000).to_string()
+            } else {
+                String::new()
+            };
             json!({
                 "id": format!("{id}@hn10.pvp.net"), "pid": format!("{id}@hn10.pvp.net"), "summonerId": id,
                 "puuid": format!("00000000-0000-4000-8000-{id:012}"),
@@ -109,6 +118,7 @@ pub fn friends() -> Vec<Value> {
                 "lastSeenOnlineTimestamp": null,
                 "lol": {
                     "gameStatus": game, "championId": (id % 150).to_string(), "level": (30 + id % 400).to_string(),
+                    "timeStamp": started,
                     "rankedLeagueTier": (["GOLD", "PLATINUM", "EMERALD", "DIAMOND"][*id as usize % 4]),
                     "rankedLeagueDivision": (["I", "II", "III", "IV"][*id as usize % 4])
                 }
@@ -143,7 +153,9 @@ pub fn ranked(lp: i64) -> Value {
         { "queueType": "RANKED_SOLO_5x5", "tier": "EMERALD", "division": "II", "leaguePoints": lp, "wins": 87, "losses": 79,
           "isProvisional": false, "previousSeasonEndTier": "PLATINUM", "previousSeasonEndDivision": "I" },
         { "queueType": "RANKED_FLEX_SR", "tier": "PLATINUM", "division": "I", "leaguePoints": 41, "wins": 23, "losses": 18,
-          "isProvisional": false, "previousSeasonEndTier": "GOLD", "previousSeasonEndDivision": "III" }
+          "isProvisional": false, "previousSeasonEndTier": "GOLD", "previousSeasonEndDivision": "III" },
+        { "queueType": "RANKED_TFT", "tier": "DIAMOND", "division": "IV", "leaguePoints": 34, "wins": 19, "losses": 15,
+          "isProvisional": false, "previousSeasonEndTier": "EMERALD", "previousSeasonEndDivision": "II" }
     ]})
 }
 

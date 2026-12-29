@@ -62,6 +62,8 @@ const SETTLE: Millis = 3_000;
 const BACKOFF: Millis = 30_000;
 /// 窗口露面后等这么久再收，避开它还没画完的那一下。
 const SHOWN: Millis = 600;
+/// 收到后台主动推送“显示官方界面”（例如匹配到人）时，尽快收起减少抢占。
+const FAST: Millis = 150;
 /// 收起后这么久还在，就算它不肯走。
 const STUBBORN: Millis = 3_000;
 const TRIES: usize = 2;
@@ -77,6 +79,8 @@ pub struct UxGuard {
     pub mode: UxMode,
     /// 只收起、不关闭：多占内存，换来进选人时后台不用重新启动它。
     pub keep: bool,
+    /// 后台拒绝关闭官方界面（常见于部分外服环境）时，自动降级为只收起。
+    auto_keep: bool,
     /// 这一段里收不住它，不再动它。界面据此说明。
     pub yielded: bool,
     zone: Zone,
@@ -84,6 +88,8 @@ pub struct UxGuard {
     seen: Seen,
     running_since: Millis,
     shown_since: Millis,
+    /// 收到后台要求官方界面露面的时刻，用于更快收起
+    nudged_at: Option<Millis>,
     /// 这次回到大厅以来已经动手的时刻
     tries: Vec<Millis>,
     /// 当前忙碌段里每次收起的时刻
@@ -97,12 +103,14 @@ impl Default for UxGuard {
         Self {
             mode: UxMode::Pending,
             keep: false,
+            auto_keep: false,
             yielded: false,
             zone: Zone::Unknown,
             zone_since: 0,
             seen: Seen::default(),
             running_since: 0,
             shown_since: 0,
+            nudged_at: None,
             tries: vec![],
             tucks: vec![],
             stuck: 0,
@@ -121,12 +129,15 @@ impl UxGuard {
         }
         self.seen = seen;
         if zone != self.zone {
+            let was_calm = self.zone == Zone::Calm;
             if zone != Zone::Calm && zone != Zone::Unknown {
                 // 后台每局都会重新拉起它，所以每经过一局重新计数
                 self.tries.clear();
             }
             if zone != Zone::HandsOff {
+                let recent_nudge = self.nudged_at.filter(|&at| was_calm && now < at + STUBBORN);
                 self.forget_tucks();
+                self.nudged_at = recent_nudge;
             }
             self.zone = zone;
             self.zone_since = now;
@@ -141,8 +152,13 @@ impl UxGuard {
         }
     }
 
+    fn keeping(&self) -> bool {
+        self.keep || self.auto_keep
+    }
+
     fn calm(&mut self, now: Millis) -> Option<UxAct> {
-        if self.keep && !self.seen.on_screen() {
+        let keep = self.keeping();
+        if keep && !self.seen.on_screen() {
             return None;
         }
         if now < self.calm_at() {
@@ -153,11 +169,11 @@ impl UxGuard {
             return None;
         }
         self.tries.push(now);
-        Some(if self.keep { UxAct::Minimize } else { UxAct::Kill })
+        Some(if keep { UxAct::Minimize } else { UxAct::Kill })
     }
 
     fn calm_at(&self) -> Millis {
-        let since = if self.keep { self.shown_since } else { self.running_since };
+        let since = if self.keeping() { self.shown_since } else { self.running_since };
         let settled = since.max(self.zone_since) + SETTLE;
         match self.tries.last() {
             // 两次之间拉开距离；最后一次之后也用同样的时间判断它是不是真的不肯走
@@ -167,15 +183,21 @@ impl UxGuard {
     }
 
     fn busy(&mut self, now: Millis) -> Option<UxAct> {
-        if !self.seen.on_screen() || self.yielded || now < self.busy_at() {
+        let urgent = self.nudged_at.is_some_and(|at| now < at + STUBBORN);
+        if (!self.seen.on_screen() && !urgent) || self.yielded || now < self.busy_at() {
             return None;
         }
-        self.stuck = if self.tucks.last().is_some_and(|&at| self.shown_since <= at) { self.stuck + 1 } else { 0 };
+        self.stuck = if self.tucks.last().is_some_and(|&at| self.shown_since <= at && self.nudged_at.is_none_or(|n| n <= at)) {
+            self.stuck + 1
+        } else {
+            0
+        };
         let flurry = self.tucks.iter().rev().nth(2).is_some_and(|&at| now < at + FLURRY);
         if self.stuck >= 2 || flurry || self.tucks.len() >= TUCKS {
             self.yielded = true;
             return None;
         }
+        self.nudged_at = None;
         self.tucks.push(now);
         Some(UxAct::Minimize)
     }
@@ -184,6 +206,26 @@ impl UxGuard {
         self.tucks.clear();
         self.stuck = 0;
         self.yielded = false;
+        self.nudged_at = None;
+    }
+
+    /// 后台主动要求官方界面露面（例如匹配到人）：记下时刻，尽快收起。
+    pub fn nudge(&mut self, now: Millis) {
+        if self.mode == UxMode::Ours && self.zone != Zone::HandsOff && !self.yielded {
+            self.nudged_at = Some(now);
+            if !self.seen.on_screen() {
+                self.shown_since = now;
+            }
+        }
+    }
+
+    /// 关闭官方界面被后台拒绝（常见于外服）：自动改用只收起，避免窗口一直留在最前。
+    pub fn kill_failed(&mut self, now: Millis) {
+        if self.mode == UxMode::Ours && !self.keeping() {
+            self.auto_keep = true;
+            self.tries.clear();
+            self.shown_since = now.saturating_sub(SETTLE);
+        }
     }
 
     /// 这一段里收起过几次，写日志用。
@@ -192,6 +234,9 @@ impl UxGuard {
     }
 
     fn busy_at(&self) -> Millis {
+        if let Some(at) = self.nudged_at {
+            return self.shown_since.max(at) + FAST;
+        }
         match self.tucks.last() {
             // 收起后又重新露面；一直没收下去则多等一会儿
             Some(&at) if self.shown_since > at => self.shown_since + AGAIN,
@@ -210,6 +255,7 @@ impl UxGuard {
     /// 用户明确要求接管：清掉历史，在大厅里立刻动手。
     pub fn take_over(&mut self) {
         self.mode = UxMode::Ours;
+        self.auto_keep = false;
         self.tries.clear();
         self.forget_tucks();
         self.zone_since = 0;
@@ -254,9 +300,9 @@ impl UxGuard {
         }
         let at = match self.zone {
             Zone::Unknown | Zone::HandsOff => return None,
-            Zone::Calm if self.keep && !self.seen.on_screen() => return None,
+            Zone::Calm if self.keeping() && !self.seen.on_screen() => return None,
             Zone::Calm => self.calm_at(),
-            Zone::Busy(_) if self.yielded || !self.seen.on_screen() => return None,
+            Zone::Busy(_) if self.yielded || (!self.seen.on_screen() && self.nudged_at.is_none()) => return None,
             Zone::Busy(_) => self.busy_at(),
         };
         Some(at.max(now + 50))
@@ -421,5 +467,23 @@ mod tests {
         g.observe(SHOWN, Zone::Busy(4), 50_000);
         g.take_over();
         assert_eq!(g.observe(SHOWN, Zone::Busy(4), 50_100), Some(UxAct::Minimize));
+    }
+
+    #[test]
+    fn ux_request_nudge_minimizes_promptly() {
+        let mut g = ours();
+        assert_eq!(g.observe(HIDDEN, Zone::Busy(1), 1_000), None);
+        g.nudge(1_000);
+        assert_eq!(g.observe(HIDDEN, Zone::Busy(1), 1_100), None);
+        assert_eq!(g.observe(HIDDEN, Zone::Busy(1), 1_150), Some(UxAct::Minimize));
+    }
+
+    #[test]
+    fn failed_kill_falls_back_to_minimize() {
+        let mut g = ours();
+        assert_eq!(watch(&mut g, SHOWN, Zone::Calm, 1_000, 5_000), [(4_000, UxAct::Kill)]);
+        g.kill_failed(4_100);
+        assert_eq!(g.observe(SHOWN, Zone::Calm, 4_100), Some(UxAct::Minimize));
+        assert_eq!(g.mode, UxMode::Ours);
     }
 }

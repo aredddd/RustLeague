@@ -162,7 +162,9 @@ impl History {
                 .overflow_hidden()
                 .relative()
                 .bg(if on { ink2().into() } else { alpha(ink1(), 0.8) })
-                .when(!on, |d| d.hover(|s| s.bg(ink2())))
+                .border_1()
+                .border_color(if on { alpha(snow(), 0.14) } else { alpha(snow(), 0.05) })
+                .when(!on, |d| d.hover(|s| s.bg(ink2()).border_color(alpha(snow(), 0.1))))
                 .child(div().w(px(4.)).h_full().bg(tint))
                 .child(champion(store, p.champion, px(46.)))
                 .child(
@@ -318,7 +320,11 @@ impl History {
             let (rank, detail) = match found {
                 Some((tier, division, points, wins, losses)) => {
                     let games = wins + losses;
-                    let record = if games > 0 { format!("，{} 场 {}%", games, wins * 100 / games) } else { String::new() };
+                    let record = if games > 0 {
+                        format!(" · {} 胜 {} 负 ({}%)", wins, losses, wins * 100 / games)
+                    } else {
+                        String::new()
+                    };
                     (text::rank(&tier, &division), format!("{points} 胜点{record}"))
                 }
                 None => ("未定级".into(), String::new()),
@@ -339,10 +345,11 @@ impl History {
         let wins = counted.iter().filter(|p| p.outcome == insights::Outcome::Win).count();
         let sum = counted.iter().fold([0; 3], |t, p| [t[0] + p.kills, t[1] + p.deaths, t[2] + p.assists]);
         let recent = (!counted.is_empty()).then(|| {
+            let rate = wins * 100 / counted.len();
             col()
                 .gap(px(2.))
                 .items_end()
-                .child(note(format!("本页 {} 局", counted.len())))
+                .child(note(format!("本页 {} 局 · {rate}%", counted.len())))
                 .child(bold(format!("{wins} 胜 {} 负", counted.len() - wins), px(22.)))
                 .child(note(format!("KDA {}", score::kda_ratio(sum))))
         });

@@ -7,13 +7,17 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use flow::{Effect, Intent, Millis, Model, Phase, model::uri};
+use flow::{Effect, Intent, Millis, Model, Phase, Stage, model::uri};
 use gpui::{App, AppContext, Context, EventEmitter, RenderImage, Task};
 use image::Frame;
 use lcu::{Command, Engine, EngineEvent, HttpError, ws::EventKind};
 use smallvec::smallvec;
 
-use crate::{diag, frames, trace};
+use crate::{
+    diag, frames,
+    sound::{self, Sound},
+    trace,
+};
 
 /// 状态机要求窗口做的事，由 `app` 层落实。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,6 +148,13 @@ impl Store {
     }
 
     pub fn act(&mut self, intent: Intent, cx: &mut Context<Self>) {
+        match intent {
+            Intent::Lock | Intent::Take(_) | Intent::Accept => sound::play(Sound::Lock),
+            Intent::Hover(_) | Intent::Skin(_) | Intent::Bench(_) | Intent::Spell { .. } | Intent::SelectPage(_) => {
+                sound::play(Sound::Click)
+            }
+            _ => {}
+        }
         let effects = self.model.act(intent, self.now());
         self.run(effects, cx);
         self.reschedule(cx);
@@ -162,7 +173,19 @@ impl Store {
                         self.thumbs.borrow_mut().retain(|_, p| !matches!(p.picture, Picture::Retry));
                     }
                     let (phase, ux, yielded) = (self.model.phase, self.model.ux.mode, self.model.ux.yielded);
+                    let was_ready = self.model.ready.as_ref().is_some_and(|r| r.state == "InProgress");
+                    let was_stage = self.model.board.as_ref().map(|b| b.stage);
+                    let was_invites = self.model.invites.len();
                     let effects = self.model.on_event(event, self.now(), Self::epoch_ms());
+                    let now_ready = self.model.ready.as_ref().is_some_and(|r| r.state == "InProgress");
+                    let now_stage = self.model.board.as_ref().map(|b| b.stage);
+                    if now_ready && !was_ready {
+                        sound::play(Sound::Ready);
+                    } else if now_stage != was_stage && matches!(now_stage, Some(Stage::MyBan | Stage::MyPick)) {
+                        sound::play(Sound::Turn);
+                    } else if self.model.invites.len() > was_invites {
+                        sound::play(Sound::Invite);
+                    }
                     if self.model.phase != phase {
                         let span = frames::take_span();
                         diag::line(format_args!(
@@ -213,6 +236,7 @@ impl Store {
                     self.engine.send(Command::Send { op, method, path, body });
                 }
                 Effect::Poll(ms) => self.engine.send(Command::PollEvery(Duration::from_millis(ms))),
+                Effect::ProbeNow => self.engine.send(Command::ProbeNow),
                 Effect::Show { focus } => cx.emit(WindowRequest::Show(focus)),
                 Effect::Hide => cx.emit(WindowRequest::Hide),
             }

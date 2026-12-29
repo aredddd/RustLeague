@@ -23,6 +23,12 @@ fn home() -> PathBuf {
 
 /// 用户选过“官方界面只收起不关闭”的标记文件。
 pub const KEEP: &str = "keep-official-ui";
+/// 用户关闭提示音的标记文件。
+pub const MUTE: &str = "mute-sound";
+/// 大厅隐藏模式清单。
+pub const HIDDEN_MODES: &str = "hidden-modes.json";
+/// 上次检测到的客户端目录，用于免 WeGame 直接启动。
+pub const CLIENT_DIR: &str = "client-dir.txt";
 
 /// 0.2 及以前目录叫 qingduan。第一次用新名字启动时把设置带过来，旧目录原样留着。
 /// 只在新目录还不存在时做，否则用户后来关掉的设置会被旧文件改回去。

@@ -47,8 +47,8 @@ pub const TOP_BAR: Pixels = px(48.);
 pub const EDGE: Pixels = px(32.);
 pub const GAP: Pixels = px(12.);
 pub const PAD: Pixels = px(20.);
-pub const RADIUS: Pixels = px(4.);
-pub const RADIUS_S: Pixels = px(3.);
+pub const RADIUS: Pixels = px(6.);
+pub const RADIUS_S: Pixels = px(4.);
 
 pub mod size {
     use gpui::{Pixels, px};

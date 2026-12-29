@@ -28,6 +28,13 @@ pub trait ProcessSource: Send + Sync + 'static {
     fn ux_visible(&self) -> Option<bool> {
         None
     }
+    /// 直接请求窗口管理器把官方界面窗口最小化（不打开进程、不碰内存）。
+    /// 外服和匹配确认时后台的 `ux-minimize` 有时不生效，由这一步兜底。
+    fn minimize_ux(&self) {}
+    /// 正在运行的 `LeagueClient.exe` 所在目录，用于记住客户端安装位置。
+    fn client_dir(&self) -> Option<PathBuf> {
+        None
+    }
     fn lockfile(&self) -> Option<String>;
 }
 
@@ -94,7 +101,10 @@ mod win {
                 },
                 Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
             },
-            UI::WindowsAndMessaging::{EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible},
+            UI::WindowsAndMessaging::{
+                EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_SHOWMINNOACTIVE,
+                ShowWindowAsync,
+            },
         },
         core::{BOOL, PWSTR},
     };
@@ -177,7 +187,7 @@ mod win {
 
     struct Search {
         pids: Vec<u32>,
-        shown: bool,
+        windows: Vec<HWND>,
     }
 
     /// 只看窗口属于谁、是否可见、是否最小化和大小；太小的是它的辅助窗口，不算。
@@ -193,18 +203,36 @@ mod win {
                 && area.right - area.left >= 400
                 && area.bottom - area.top >= 300
             {
-                search.shown = true;
+                search.windows.push(window);
             }
-            (!search.shown).into()
+            true.into()
         }
+    }
+
+    fn visible_ux_windows() -> Vec<HWND> {
+        let mut search = Search { pids: pids("LeagueClientUx.exe"), windows: Vec::new() };
+        if search.pids.is_empty() {
+            return Vec::new();
+        }
+        let _ = unsafe { EnumWindows(Some(look), LPARAM(&raw mut search as isize)) };
+        search.windows
     }
 
     impl ProcessSource for SystemSource {
         fn ux_visible(&self) -> Option<bool> {
-            let mut search = Search { pids: pids("LeagueClientUx.exe"), shown: false };
-            // 提前停止枚举时会返回错误，不代表失败
-            let _ = unsafe { EnumWindows(Some(look), LPARAM(&raw mut search as isize)) };
-            Some(search.shown)
+            Some(!visible_ux_windows().is_empty())
+        }
+
+        fn minimize_ux(&self) {
+            for window in visible_ux_windows() {
+                unsafe {
+                    let _ = ShowWindowAsync(window, SW_SHOWMINNOACTIVE);
+                }
+            }
+        }
+
+        fn client_dir(&self) -> Option<PathBuf> {
+            image_path(self.client_pid()?)?.parent().map(PathBuf::from)
         }
 
         fn client_pid(&self) -> Option<u32> {
@@ -216,8 +244,8 @@ mod win {
         }
 
         fn lockfile(&self) -> Option<String> {
-            let dir = image_path(self.client_pid()?)?;
-            std::fs::read_to_string(dir.parent()?.join("lockfile")).ok()
+            let dir = self.client_dir()?;
+            std::fs::read_to_string(dir.join("lockfile")).ok()
         }
     }
 }

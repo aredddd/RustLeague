@@ -40,6 +40,7 @@ impl Rig {
                 Effect::Fetch { uri, rev } => self.engine.send(Command::Fetch { uri, rev }),
                 Effect::Send { op, method, path, body } => self.engine.send(Command::Send { op, method, path, body }),
                 Effect::Poll(ms) => self.engine.send(Command::PollEvery(Duration::from_millis(ms.min(200)))),
+                Effect::ProbeNow => self.engine.send(Command::ProbeNow),
                 Effect::Hide | Effect::Show { .. } => {}
             }
             self.effects.push(effect);

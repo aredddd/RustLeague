@@ -149,6 +149,8 @@ pub enum Effect {
     },
     /// 检测官方界面的间隔（毫秒）
     Poll(u64),
+    /// 立刻探测一次官方界面状态
+    ProbeNow,
     /// 游戏已拉起：关掉窗口，缩到托盘
     Hide,
     /// 需要用户看到：窗口关着就重新打开；`focus` 为真才提到前台
@@ -165,10 +167,20 @@ pub enum Intent {
     /// 官方界面只收起、不关闭
     KeepUx(bool),
     CreateQueue(i64),
+    /// 训练模式快捷入口（召唤师峡谷单人/可加电脑）
+    CreatePractice,
     /// 自定义房间，参数为是否征召（有禁用环节）
     CreateCustom {
         draft: bool,
     },
+    /// 自定义极地大乱斗
+    CreateCustomAram,
+    AddBot {
+        team: u16,
+        champion: i64,
+    },
+    RemoveBot(String),
+    SwitchTeams,
     StartCustom,
     LeaveLobby,
     Positions(String, String),
@@ -353,7 +365,9 @@ const PATIENCE: Millis = 4_000;
 const RECHECK_MS: Millis = 1_000;
 /// 锁定成功后，会话最多这么久就该显示已完成
 const VERIFY_MS: Millis = 1_500;
-/// 选人时探测官方界面的间隔，它冒出来要尽快收
+/// 就位确认时探测官方界面的间隔：匹配到人时后台常把原生客户端提到最前，要尽快收起
+const READY_POLL: u64 = 250;
+/// 排队和选人时探测官方界面的间隔，它冒出来要尽快收
 const SELECT_POLL: u64 = 500;
 /// 换过画面后多久才接受点击
 const CALM: Millis = 500;
@@ -600,6 +614,15 @@ impl Model {
                     self.rest_bench(now);
                 }
             }
+            uri::UX_REQUEST => {
+                // 后台请求官方界面露面（匹配成功、进选人、轮到自己选等）：往往早于阶段推送一步到达
+                let state = data.as_ref().and_then(|d| d["state"].as_str().or_else(|| d.as_str())).unwrap_or_default();
+                if state.starts_with("Show") && self.zone() != Zone::HandsOff && self.ux.mode == UxMode::Ours {
+                    self.ux.nudge(now);
+                    fx.push(Effect::ProbeNow);
+                    self.guard_ux(now, fx);
+                }
+            }
             uri::SKINS => self.skins = parse_list(data.unwrap_or_default()),
             uri::FRIENDS => self.friends = parse_list(data.unwrap_or_default()),
             uri::CONVERSATIONS => {
@@ -754,7 +777,16 @@ impl Model {
                 fx.push(Effect::Poll(5_000));
                 fx.push(Effect::Hide);
             }
-            Phase::ReadyCheck | Phase::Reconnect | Phase::Failed => self.show(fx),
+            Phase::Matchmaking => {
+                fx.push(Effect::Poll(SELECT_POLL));
+            }
+            Phase::ReadyCheck => {
+                fx.push(Effect::Poll(READY_POLL));
+                fx.push(Effect::ProbeNow);
+                self.ux.nudge(now);
+                self.show(fx);
+            }
+            Phase::Reconnect | Phase::Failed => self.show(fx),
             Phase::ChampSelect => {
                 fx.push(Effect::Poll(SELECT_POLL));
                 self.show(fx);
@@ -777,8 +809,8 @@ impl Model {
         if old.in_game() && !phase.in_game() {
             self.show(fx);
         }
-        let slowed = old.in_game() || old == Phase::ChampSelect;
-        if slowed && !phase.in_game() && phase != Phase::ChampSelect {
+        let fast = |p| matches!(p, Phase::Matchmaking | Phase::ReadyCheck | Phase::ChampSelect);
+        if (old.in_game() || fast(old)) && !phase.in_game() && !fast(phase) {
             fx.push(Effect::Poll(1_500));
         }
         if phase != Phase::ChampSelect && old == Phase::ChampSelect {
@@ -957,7 +989,13 @@ impl Model {
         }
         match self.ux.observe(self.ux_seen, self.zone(), now) {
             Some(UxAct::Kill) => self.post(OpKey::KillUx, "/riotclient/kill-ux", None, now, fx),
-            Some(UxAct::Minimize) => self.post(OpKey::MinimizeUx, "/riotclient/ux-minimize", None, now, fx),
+            Some(UxAct::Minimize) => {
+                self.post(OpKey::MinimizeUx, "/riotclient/ux-minimize", None, now, fx);
+                // 匹配确认时原生客户端刚把焦点抢走，收起后立即把 RustLeague 提回最前
+                if self.phase == Phase::ReadyCheck {
+                    self.show(fx);
+                }
+            }
             None => {}
         }
         if was != UxMode::GaveUp && self.ux.mode == UxMode::GaveUp {
@@ -992,7 +1030,26 @@ impl Model {
                 self.ux.keep = keep;
                 self.guard_ux(now, f);
             }
-            Intent::CreateQueue(_) | Intent::CreateCustom { .. } => self.enter_room(intent, now, f),
+            Intent::CreateQueue(_) | Intent::CreatePractice | Intent::CreateCustom { .. } | Intent::CreateCustomAram => {
+                self.enter_room(intent, now, f)
+            }
+            Intent::AddBot { team, champion } => {
+                let body = json!({ "botDifficulty": "MEDIUM", "championId": champion, "teamId": team.to_string() });
+                self.post(OpKey::AddBot, "/lol-lobby/v1/lobby/custom/bots", Some(body), now, f);
+            }
+            Intent::RemoveBot(internal) => {
+                if !internal.is_empty() {
+                    self.request(
+                        OpKey::RemoveBot,
+                        Method::Delete,
+                        &format!("/lol-lobby/v1/lobby/custom/bots/{internal}"),
+                        None,
+                        now,
+                        f,
+                    );
+                }
+            }
+            Intent::SwitchTeams => self.post(OpKey::SwitchTeams, "/lol-lobby/v1/lobby/custom/switch-teams", None, now, f),
             Intent::StartCustom => self.post(OpKey::StartSearch, "/lol-lobby/v1/lobby/custom/start-champ-select", None, now, f),
             Intent::LeaveLobby => {
                 self.request(OpKey::LeaveLobby, Method::Delete, uri::LOBBY, None, now, f);
@@ -1274,7 +1331,7 @@ impl Model {
         }
     }
 
-    /// 当前对局模式，例如 CLASSIC、ARAM、KIWI。
+    /// 当前对局模式，例如 CLASSIC、ARAM、KIWI、PRACTICETOOL、TFT。
     pub fn game_mode(&self) -> &str {
         let config = self.lobby.as_ref().map(|l| &l.game_config);
         let queue = self.session.as_ref().map(|s| s.queue_id).filter(|&q| q > 0).or(config.map(|c| c.queue_id)).unwrap_or(0);
@@ -1283,6 +1340,18 @@ impl Model {
             .filter(|m| !m.is_empty())
             .or_else(|| self.queues.iter().find(|q| q.id == queue).map(|q| q.game_mode.as_str()))
             .unwrap_or("CLASSIC")
+    }
+
+    /// 当前选人是否使用局外符文页。海克斯大乱斗（KIWI / 2400）使用局内强化符文，不显示符文页选择。
+    pub fn has_runes(&self) -> bool {
+        let queue = self
+            .session
+            .as_ref()
+            .map(|s| s.queue_id)
+            .filter(|&q| q > 0)
+            .or_else(|| self.lobby.as_ref().map(|l| l.game_config.queue_id))
+            .unwrap_or(0);
+        self.game_mode() != "KIWI" && queue != 2400
     }
 
     /// 选人界面缺了关键的东西，用户在这里选不了英雄。界面据此说明，并给出切回官方界面的按钮。
@@ -1345,8 +1414,24 @@ impl Model {
     }
 
     pub(crate) fn create_room(&mut self, intent: &Intent, now: Millis, fx: &mut Effects) {
+        let owner = self.me.as_ref().map_or("练习".into(), |m| format!("{}的房间", m.name()));
         match *intent {
             Intent::CreateQueue(id) => self.post(OpKey::CreateLobby, uri::LOBBY, Some(json!({ "queueId": id })), now, fx),
+            Intent::CreatePractice => {
+                let body = json!({
+                    "customGameLobby": {
+                        "configuration": {
+                            "gameMode": "PRACTICETOOL", "gameMutator": "", "gameServerRegion": "", "mapId": 11,
+                            "mutators": { "id": 1 },
+                            "spectatorPolicy": "NotAllowed", "teamSize": 5
+                        },
+                        "lobbyName": "训练模式",
+                        "lobbyPassword": ""
+                    },
+                    "isCustom": true
+                });
+                self.post(OpKey::CreateLobby, uri::LOBBY, Some(body), now, fx);
+            }
             Intent::CreateCustom { draft } => {
                 let body = json!({
                     "customGameLobby": {
@@ -1355,7 +1440,22 @@ impl Model {
                             "mutators": { "id": if draft { 2 } else { 1 } },
                             "spectatorPolicy": "AllAllowed", "teamSize": 5
                         },
-                        "lobbyName": self.me.as_ref().map_or("练习".into(), |m| format!("{}的练习", m.name())),
+                        "lobbyName": owner,
+                        "lobbyPassword": format!("{:04}", now % 10_000)
+                    },
+                    "isCustom": true
+                });
+                self.post(OpKey::CreateLobby, uri::LOBBY, Some(body), now, fx);
+            }
+            Intent::CreateCustomAram => {
+                let body = json!({
+                    "customGameLobby": {
+                        "configuration": {
+                            "gameMode": "ARAM", "gameMutator": "", "gameServerRegion": "", "mapId": 12,
+                            "mutators": { "id": 4 },
+                            "spectatorPolicy": "AllAllowed", "teamSize": 5
+                        },
+                        "lobbyName": owner,
                         "lobbyPassword": format!("{:04}", now % 10_000)
                     },
                     "isCustom": true
@@ -1412,6 +1512,11 @@ impl Model {
             }
             // 收不起来就让它留着，不值得打断用户；结果已经写进日志
             OpState::Failed(_) if key == OpKey::MinimizeUx => {}
+            // 部分外服环境拒绝 kill-ux，自动改用收起兜底
+            OpState::Failed(_) if key == OpKey::KillUx => {
+                self.ux.kill_failed(now);
+                self.guard_ux(now, fx);
+            }
             OpState::Failed(why) => {
                 self.error(format!("{}失败：{why}", key.label()), now);
                 if matches!(key, OpKey::CompleteAction(_)) {
@@ -1564,5 +1669,21 @@ mod tests {
         }
         let good = super::lanes(Some(json!({ "266": { "recommendedPositions": ["top"] } })));
         assert_eq!(good[&266], ["TOP"]);
+    }
+
+    #[test]
+    fn kiwi_hides_runes_while_other_modes_keep_them() {
+        let mut m = super::Model::default();
+        assert!(m.has_runes());
+        m.session = Some(lcu::types::ChampSelectSession { queue_id: 2400, ..Default::default() });
+        assert!(!m.has_runes());
+        m.session = Some(lcu::types::ChampSelectSession { queue_id: 450, ..Default::default() });
+        assert!(m.has_runes());
+        m.session = None;
+        m.lobby = Some(lcu::types::Lobby {
+            game_config: lcu::types::GameConfig { game_mode: "KIWI".into(), ..Default::default() },
+            ..Default::default()
+        });
+        assert!(!m.has_runes());
     }
 }

@@ -37,6 +37,8 @@ enum TrayAction {
     Official,
     /// 官方界面只收起、不关闭
     Keep(bool),
+    /// 提示音开关
+    Sound(bool),
     Quit,
 }
 
@@ -48,15 +50,22 @@ fn keep_file() -> std::path::PathBuf {
 /// `mock` 是模拟后台的目录，真客户端为空。
 pub fn launch(source: Arc<dyn ProcessSource>, mock: Option<PathBuf>, cx: &mut App) {
     crate::diag::start();
+    crate::sound::load_muted();
     crate::init(cx);
     let dog = Watchdog::spawn();
     let teller = dog.clone();
     let data = crate::diag::path().parent().map(|p| p.to_path_buf());
     let Feed { insights, updates, hook } = insight::feed(source.clone(), data.clone(), mock.as_deref());
+    let path_source = source.clone();
     let (engine, events) = Engine::spawn(EngineConfig {
         source,
         wanted: flow::model::wanted,
         on_credentials: Box::new(move |c| {
+            if c.is_some()
+                && let Some(dir) = path_source.client_dir()
+            {
+                crate::launcher::remember_client_dir(&dir);
+            }
             teller.credentials(c);
             hook(c);
         }),
@@ -176,11 +185,13 @@ fn tray(cx: &mut App) -> anyhow::Result<TrayIcon> {
     let official = MenuItem::new("切回官方界面", true, None);
     let quit = MenuItem::new("退出并恢复官方界面", true, None);
     let keep = CheckMenuItem::new("官方界面只收起不关闭", true, keep_file().exists(), None);
-    menu.append_items(&[&open, &official, &keep, &PredefinedMenuItem::separator(), &quit])?;
+    let sound = CheckMenuItem::new("提示音", true, !crate::sound::muted(), None);
+    menu.append_items(&[&open, &official, &keep, &sound, &PredefinedMenuItem::separator(), &quit])?;
 
     let (tx, rx) = async_channel::unbounded();
     let from_menu = tx.clone();
-    let (open, official, quit, keep_id) = (open.id().clone(), official.id().clone(), quit.id().clone(), keep.id().clone());
+    let (open, official, quit, keep_id, sound_id) =
+        (open.id().clone(), official.id().clone(), quit.id().clone(), keep.id().clone(), sound.id().clone());
     MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
         let action = match e.id {
             id if id == open => TrayAction::Open,
@@ -188,6 +199,7 @@ fn tray(cx: &mut App) -> anyhow::Result<TrayIcon> {
             id if id == quit => TrayAction::Quit,
             // 点一下就反过来，以文件为准，不依赖菜单自己的勾选状态
             id if id == keep_id => TrayAction::Keep(!keep_file().exists()),
+            id if id == sound_id => TrayAction::Sound(crate::sound::muted()),
             _ => return,
         };
         let _ = from_menu.try_send(action);
@@ -206,6 +218,14 @@ fn tray(cx: &mut App) -> anyhow::Result<TrayIcon> {
                     crate::diag::line(format_args!("设置：官方界面{}", if on { "只收起不关闭" } else { "在大厅里关闭" }));
                     let store = cx.global::<Shell>().store.clone();
                     store.update(cx, |s, cx| s.act(Intent::KeepUx(on), cx));
+                }
+                TrayAction::Sound(enable) => {
+                    crate::sound::set_muted(!enable);
+                    if enable {
+                        crate::sound::play(crate::sound::Sound::Click);
+                    }
+                    let store = cx.global::<Shell>().store.clone();
+                    store.update(cx, |_, cx| cx.notify());
                 }
                 TrayAction::Official => {
                     let store = cx.global::<Shell>().store.clone();

@@ -164,8 +164,15 @@ pub fn reduce(uri: &str, bytes: &[u8]) -> Option<Value> {
 
 fn skin(s: Skin) -> Vec<ArtEntry> {
     let entry = |id: i64, name, image, splash| ArtEntry { key: format!("skin:{id}"), name, image, splash };
-    let mut all: Vec<ArtEntry> =
-        s.chromas.into_iter().map(|c| entry(c.id, c.name, c.chroma_path, s.splash_path.clone())).collect();
+    let mut all: Vec<ArtEntry> = s
+        .chromas
+        .into_iter()
+        .map(|c| {
+            let splash = if c.splash_path.is_empty() { s.splash_path.clone() } else { c.splash_path };
+            let image = if c.chroma_path.is_empty() { c.tile_path } else { c.chroma_path };
+            entry(c.id, c.name, image, splash)
+        })
+        .collect();
     all.push(entry(s.id, s.name, s.tile_path, s.splash_path));
     all
 }

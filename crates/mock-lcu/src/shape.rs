@@ -103,12 +103,14 @@ const PURCHASE: Shape = Object(&[(
 )]);
 const GROUPS: Shape = Object(&[("rewardGroups", List(&Text))]);
 const GRANT: Shape = Object(&[("grantId", Text), ("rewardGroupId", Text), ("selections", List(&Text))]);
+const BOT: Shape = Object(&[("botDifficulty", Text), ("championId", I32), ("teamId", Text)]);
 
 fn expected(method: &str, path: &str) -> Option<Shape> {
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     Some(match (method, &parts[..]) {
         ("POST", ["lol-chat", "v1", "conversations", _, "messages"]) => CHAT,
         ("POST", ["lol-lobby", "v2", "lobby"]) => LOBBY,
+        ("POST", ["lol-lobby", "v1", "lobby", "custom", "bots"]) => BOT,
         ("PUT", ["lol-lobby", "v2", "lobby", "members", "localMember", "position-preferences"]) => POSITIONS,
         ("POST", ["lol-lobby", "v2", "lobby", "invitations"]) => INVITES,
         ("PATCH", ["lol-champ-select", "v1", "session", "actions", _]) => ACTION,

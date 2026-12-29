@@ -129,8 +129,22 @@ impl Model {
                     config.show_position_selector = q.show_position_selector;
                 }
             }
+            Intent::CreatePractice => {
+                config.is_custom = true;
+                config.game_mode = "PRACTICETOOL".into();
+                config.map_id = 11;
+                config.custom_team100 = vec![member];
+            }
+            Intent::CreateCustomAram => {
+                config.is_custom = true;
+                config.game_mode = "ARAM".into();
+                config.map_id = 12;
+                config.custom_team100 = vec![member];
+            }
             _ => {
                 config.is_custom = true;
+                config.game_mode = "CLASSIC".into();
+                config.map_id = 11;
                 config.custom_team100 = vec![member];
             }
         }

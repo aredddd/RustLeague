@@ -60,9 +60,15 @@ impl Stage {
             return list;
         }
         if let Some(board) = &model.board {
-            // 只跟着选中的走，鼠标扫过不换画
+            // 只跟着选中的走，鼠标扫过不换画；优先采用选人皮肤列表自带的原画（支持臻彩独立原画）
             match crate::champ::locked(board) {
-                Some(m) => list.push(art::splash(model, m.skin.max(m.champion * 1000))),
+                Some(m) => {
+                    let chosen = m.skin.max(m.champion * 1000);
+                    if let Some(path) = carousel_splash(&model.skins, chosen) {
+                        list.push(path);
+                    }
+                    list.push(art::splash(model, chosen));
+                }
                 None if board.form == Form::Grid => list.extend(model.selected().map(|c| art::splash(model, c * 1000))),
                 None => {}
             }
@@ -98,6 +104,24 @@ impl Stage {
             }
         }
     }
+}
+
+/// 从选人皮肤列表里找原画路径：优先匹配炫彩/臻彩自带的独立原画，没有再退回母皮肤。
+fn carousel_splash(skins: &[lcu::types::CarouselSkin], selected: i64) -> Option<String> {
+    for skin in skins {
+        if skin.id == selected {
+            return (!skin.splash_path.is_empty()).then(|| skin.splash_path.clone());
+        }
+        if let Some(child) = skin.child_skins.iter().find(|c| c.id == selected) {
+            if !child.splash_path.is_empty() {
+                return Some(child.splash_path.clone());
+            }
+            if !skin.splash_path.is_empty() {
+                return Some(skin.splash_path.clone());
+            }
+        }
+    }
+    None
 }
 
 /// 自下而上（0 度）等方向的一层暗部。
