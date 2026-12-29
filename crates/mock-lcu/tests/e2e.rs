@@ -588,3 +588,49 @@ async fn quit_client_only_works_outside_game() {
     rig.until("已请求官方客户端退出", |m| m.ops.state(OpKey::QuitClient) == Some(&OpState::Done)).await;
     assert_eq!(rig.sent("process-control/v1/process/quit"), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tft_cosmetics_load_and_switch_via_loadouts() {
+    let mut rig = Rig::new("tft-cosmetics", fast(5.0)).await;
+    rig.until("登录数据", |m| m.me.is_some() && !m.queues.is_empty()).await;
+    rig.act(Intent::CreateQueue(1100));
+    rig.until("云顶装扮就绪", |m| {
+        m.tft.has_account_loadout()
+            && m.tft.selected(flow::TftSlot::Companion) == Some(30002)
+            && m.tft.owned_items(flow::TftSlot::Companion).len() == 6
+            && m.tft.owned_items(flow::TftSlot::MapSkin).len() == 4
+            && m.tft.owned_items(flow::TftSlot::DamageSkin).len() == 4
+    })
+    .await;
+    // 未拥有的装扮绝不混入列表
+    assert!(!rig.model.tft.owned_items(flow::TftSlot::Companion).iter().any(|c| c.item_id == 30099));
+
+    rig.act(Intent::EquipTft { slot: flow::TftSlot::Companion, item_id: 30004 });
+    rig.act(Intent::EquipTft { slot: flow::TftSlot::MapSkin, item_id: 1003 });
+    rig.act(Intent::EquipTft { slot: flow::TftSlot::DamageSkin, item_id: 2003 });
+    rig.until("三项装扮全部切换完成", |m| {
+        m.tft.selected(flow::TftSlot::Companion) == Some(30004)
+            && m.tft.selected(flow::TftSlot::MapSkin) == Some(1003)
+            && m.tft.selected(flow::TftSlot::DamageSkin) == Some(2003)
+    })
+    .await;
+    assert_eq!(rig.sent("/lol-loadouts/v4/loadouts/tft-account-loadout-1"), 3);
+    let last_body = rig.mock.bodies("/lol-loadouts/v4/loadouts/tft-account-loadout-1").pop().expect("应有 loadout 请求体");
+    assert_eq!(last_body["loadout"]["EMOTE_WHEEL_TOP"]["itemId"], 888, "切换云顶装扮不得误清其他槽位");
+    assert!(rig.model.toasts.is_empty(), "{:?}", rig.model.toasts);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tft_cosmetics_falls_back_to_selection_endpoint_when_loadouts_rejected() {
+    let mut rig = Rig::new("tft-fallback", fast(5.0)).await;
+    rig.until("登录数据", |m| m.me.is_some() && !m.queues.is_empty()).await;
+    rig.act(Intent::CreateQueue(1100));
+    rig.until("云顶装扮就绪", |m| m.tft.has_account_loadout() && m.tft.selected(flow::TftSlot::Companion) == Some(30002)).await;
+
+    rig.mock.fault("/lol-loadouts/v4/loadouts/", FaultKind::Reject);
+    rig.act(Intent::EquipTft { slot: flow::TftSlot::Companion, item_id: 30005 });
+    rig.until("降级到 selection 接口切换成功", |m| m.tft.selected(flow::TftSlot::Companion) == Some(30005)).await;
+    assert_eq!(rig.sent("/lol-loadouts/v4/loadouts/tft-account-loadout-1"), 1);
+    assert_eq!(rig.sent("/lol-cosmetics/v1/selection/companion"), 1);
+    assert!(rig.model.toasts.is_empty(), "自动降级成功时不应弹失败提示：{:?}", rig.model.toasts);
+}

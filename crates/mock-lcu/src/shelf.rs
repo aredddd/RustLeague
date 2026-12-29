@@ -123,6 +123,9 @@ impl Shelf {
         owned.insert("SUMMONER_ICON".into(), (501..507).collect());
         owned.insert("WARD_SKIN".into(), [1, 5].into());
         owned.insert("EMOTE".into(), HashSet::new());
+        owned.insert("COMPANION".into(), [30001, 30002, 30003, 30004, 30005, 30006].into());
+        owned.insert("TFT_MAP_SKIN".into(), [1001, 1002, 1003, 1004].into());
+        owned.insert("TFT_DAMAGE_SKIN".into(), [2001, 2002, 2003, 2004].into());
         let reward = |name: &str, header: &str, state: &str, icon: &str| {
             json!({ "rewardName": name, "rewardDescription": "", "rewardGroupId": format!("{name}-{header}"), "thumbIconPath": icon, "splashImagePath": "",
                     "headerType": header, "state": state, "selected": state == "Selected", "cardSize": "", "celebrationType": "" })

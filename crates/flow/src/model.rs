@@ -16,6 +16,7 @@ use crate::{
     goods::{self, Goods, Section},
     ops::{OpKey, OpState, Ops},
     runes::RuneDraft,
+    tft::{self, TftLoadout, TftSlot},
     ux::{Seen, UxAct, UxGuard, UxMode, Zone},
 };
 
@@ -60,7 +61,7 @@ pub mod uri {
 
 /// 事件流里只解析这些前缀，其余直接丢弃。
 pub fn wanted(u: &str) -> bool {
-    const PREFIXES: [&str; 13] = [
+    const PREFIXES: [&str; 15] = [
         uri::PHASE,
         uri::ME,
         uri::LOBBY,
@@ -74,6 +75,8 @@ pub fn wanted(u: &str) -> bool {
         uri::LP_CHANGE,
         uri::EOG,
         uri::HONOR_STEP,
+        tft::uri::LOADOUTS_PREFIX,
+        tft::uri::SELECTION_PREFIX,
     ];
     const EXACT: [&str; 13] = [
         uri::SESSION,
@@ -236,6 +239,11 @@ pub enum Intent {
     /// 在确认单上点了确认
     Commit,
     CloseDeal,
+    /// 切换云顶之弈装扮（小小英雄 / 棋盘 / 进攻特效）
+    EquipTft {
+        slot: TftSlot,
+        item_id: i64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -339,6 +347,7 @@ pub struct Model {
     pub lanes: HashMap<i64, Vec<String>>,
 
     pub goods: Goods,
+    pub tft: TftLoadout,
     pub deal: Option<Deal>,
     pub(crate) deal_seq: u64,
     /// 做完一笔后再刷新一次的时刻
@@ -546,6 +555,9 @@ impl Model {
     }
 
     fn resource(&mut self, u: &str, mut data: Option<Value>, now: Millis, epoch_ms: f64, fetched: bool, fx: &mut Effects) {
+        if self.tft_resource(u, data.as_ref()) {
+            return;
+        }
         if self.goods_resource(u, &mut data, fetched, now, fx) {
             return;
         }
@@ -584,6 +596,7 @@ impl Model {
                     .flat_map(|l| l.members.iter().chain(&l.game_config.custom_team100).chain(&l.game_config.custom_team200));
                 let ids: Vec<i64> = ids.filter(|m| !m.is_bot).map(|m| m.summoner_id).collect();
                 self.need_summoners(&ids, fx);
+                self.ensure_tft(fx);
             }
             uri::INVITES => {
                 let had = self.invites.len();
@@ -962,6 +975,7 @@ impl Model {
         // 换账号也走这里，上一个账号的东西不能留
         let art = std::mem::take(&mut self.goods.art);
         self.goods = Goods { art, ..Default::default() };
+        self.tft.clear_live();
         self.end_champ_select();
         self.phase = Phase::None;
         self.phase_known = false;
@@ -1255,6 +1269,7 @@ impl Model {
             Intent::Prepare(kind) => self.deal_open(kind, now, f),
             Intent::Commit => self.deal_commit(now, f),
             Intent::CloseDeal => self.deal_close(f),
+            Intent::EquipTft { slot, item_id } => self.equip_tft(slot, item_id, now, f),
         }
         fx
     }
@@ -1546,6 +1561,7 @@ impl Model {
                 self.ux.kill_failed(now);
                 self.guard_ux(now, fx);
             }
+            OpState::Failed(_) if matches!(key, OpKey::TftCosmetic(_)) && self.tft_sent(op, false, now, fx) => {}
             OpState::Failed(why) => {
                 self.error(format!("{}失败：{why}", key.label()), now);
                 if matches!(key, OpKey::CompleteAction(_)) {
@@ -1559,6 +1575,9 @@ impl Model {
                 OpKey::SavePage | OpKey::DeletePage | OpKey::SelectPage => self.fetch(uri::PAGES, fx),
                 OpKey::CompleteAction(id) => self.verify = Some((id, now + VERIFY_MS)),
                 OpKey::Invite(_) => self.toast(ToastKind::Info, "邀请已发出".into(), now),
+                OpKey::TftCosmetic(_) => {
+                    self.tft_sent(op, true, now, fx);
+                }
                 _ => {}
             },
             OpState::InFlight { .. } => {}
@@ -1577,7 +1596,7 @@ impl Model {
         }
     }
 
-    fn error(&mut self, text: String, now: Millis) {
+    pub(crate) fn error(&mut self, text: String, now: Millis) {
         self.toast(ToastKind::Error, text, now);
     }
 

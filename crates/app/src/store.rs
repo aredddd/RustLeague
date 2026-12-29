@@ -150,9 +150,12 @@ impl Store {
     pub fn act(&mut self, intent: Intent, cx: &mut Context<Self>) {
         match intent {
             Intent::Lock | Intent::Take(_) | Intent::Accept => sound::play(Sound::Lock),
-            Intent::Hover(_) | Intent::Skin(_) | Intent::Bench(_) | Intent::Spell { .. } | Intent::SelectPage(_) => {
-                sound::play(Sound::Click)
-            }
+            Intent::Hover(_)
+            | Intent::Skin(_)
+            | Intent::Bench(_)
+            | Intent::Spell { .. }
+            | Intent::SelectPage(_)
+            | Intent::EquipTft { .. } => sound::play(Sound::Click),
             _ => {}
         }
         let effects = self.model.act(intent, self.now());

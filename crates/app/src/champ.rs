@@ -368,6 +368,30 @@ impl ChampSelect {
         let plain = asked.is_none() && sent.is_none() && (seat.ban_hover <= 0 || !banning);
         let state = if crowded && plain { Some((player.clone(), fog())) } else { state };
         let player = if crowded { String::new() } else { player };
+        let border = match () {
+            _ if asked.is_some() => alpha(warn(), 0.34),
+            _ if picking => alpha(gold(), if seat.me { 0.36 } else { 0.24 }),
+            _ if banning => alpha(foe(), if seat.me { 0.36 } else { 0.24 }),
+            _ if seat.me => alpha(gold(), 0.22),
+            _ => alpha(snow(), 0.07),
+        };
+        let glass_card = div()
+            .absolute()
+            .inset_0()
+            .rounded_r(fit.p(10.))
+            .bg(linear_gradient(90., linear_color_stop(alpha(ink1(), 0.54), 0.), linear_color_stop(alpha(ink1(), 0.22), 1.)))
+            .border_t_1()
+            .border_b_1()
+            .border_r_1()
+            .border_color(border)
+            // 轮到谁，谁那一行泛色，扫一眼就知道
+            .when_some(tint, |d, (c, a)| {
+                d.child(div().absolute().inset_0().rounded_r(fit.p(10.)).bg(linear_gradient(
+                    90.,
+                    linear_color_stop(alpha(c, a), 0.),
+                    linear_color_stop(alpha(c, a * 0.1), 1.),
+                )))
+            });
         row()
             .absolute()
             .left_0()
@@ -376,10 +400,7 @@ impl ChampSelect {
             .h(fit.p(SEAT_STEP - 6.))
             .pl(fit.p(20.))
             .pr(fit.p(14.))
-            // 轮到谁，谁那一行泛色，扫一眼就知道
-            .when_some(tint, |d, (c, a)| {
-                d.bg(linear_gradient(90., linear_color_stop(alpha(c, a), 0.), linear_color_stop(alpha(c, a * 0.1), 1.)))
-            })
+            .child(glass_card)
             .when(seat.me, |d| d.child(div().absolute().left_0().top_0().bottom_0().w(fit.p(5.)).bg(gold())))
             .child(
                 col()
@@ -441,13 +462,33 @@ impl ChampSelect {
             None => ("", fog()),
         };
         let ring = (seat.acting == Some(Acting::Pick)).then(foe);
+        let acting = seat.acting.is_some();
+        let glass_card = div()
+            .absolute()
+            .inset_0()
+            .rounded_l(fit.p(10.))
+            .bg(linear_gradient(270., linear_color_stop(alpha(ink1(), 0.54), 0.), linear_color_stop(alpha(ink1(), 0.22), 1.)))
+            .border_t_1()
+            .border_b_1()
+            .border_l_1()
+            .border_color(if acting { alpha(foe(), 0.28) } else { alpha(snow(), 0.07) })
+            .when(acting, |d| {
+                d.child(div().absolute().inset_0().rounded_l(fit.p(10.)).bg(linear_gradient(
+                    270.,
+                    linear_color_stop(alpha(foe(), 0.20), 0.),
+                    linear_color_stop(alpha(foe(), 0.03), 1.),
+                )))
+            });
         row()
             .absolute()
             .right_0()
             .top(fit.p(SEAT_TOP + 3. + SEAT_STEP * nth as f32))
+            .w(fit.p(fit.side()))
             .h(fit.p(SEAT_STEP - 6.))
+            .justify_end()
             .pr(fit.p(17.))
             .gap(fit.p(15.))
+            .child(glass_card)
             .child(bold(label.to_string(), fit.p(if known.is_empty() { 15. } else { 18. })).text_color(tint))
             .child(portrait(store, seat.champion, ring, seat.intent, fit).when(known.is_empty(), |d| {
                 d.child(centred(note(seat.floor.to_string()).text_size(fit.p(18.)).text_color(mist())))
@@ -512,75 +553,87 @@ impl ChampSelect {
             .gap(fit.p(10.))
             .child(bold(title, fit.p(32.)).truncate().text_color(snow_hi()))
             .children(variants)
-            .child(row().w(fit.p(line * (width + 8.))).flex_wrap().justify_center().gap(fit.p(4.)).children(skins.iter().map(
-                |s| {
-                    let on = current.is_some_and(|c| c.id == s.id);
-                    let usable = s.is_usable();
-                    let has_children = s.child_skins.iter().any(ChildSkin::is_usable);
-                    // 若当前选的是这款皮肤的炫彩/臻彩，再点母皮肤可切回原版
-                    let can_click = usable && me.skin != s.id;
-                    // 小图底下只写皮肤名，后面跟着的英雄名去掉
-                    let owner = model.champions.get(&me.champion).map_or("", |c| c.description.as_str());
-                    let short = s.name.strip_suffix(owner).map(str::trim_end).filter(|n| !n.is_empty());
-                    let image = match store.thumb(&s.tile_path) {
-                        crate::store::Look::Ready(i) => Some(i),
-                        _ => None,
-                    };
-                    col()
-                        .id(("skin", s.id as u64))
-                        .flex_none()
-                        .w(fit.p(width + 4.))
-                        .items_center()
-                        .gap(fit.p(2.))
-                        .child(
-                            div()
-                                .rounded(fit.p(9.))
-                                .border(px(3.))
-                                .border_color(alpha(gold(), if on { 1. } else { 0. }))
-                                .when(can_click && !on, |d| d.hover(|s| s.border_color(snow())))
-                                .child(
-                                    div()
-                                        .relative()
-                                        .w(fit.p(width) - px(4.))
-                                        .h(fit.p(height) - px(4.))
-                                        .rounded(fit.p(7.))
-                                        .bg(ink2())
-                                        .overflow_hidden()
-                                        .children(image.map(|i| cover(i).rounded(fit.p(7.))))
-                                        .when(!usable, |d| d.opacity(0.35))
-                                        .when(has_children, |d| {
-                                            d.child(
+            .when(!skins.is_empty(), |d| {
+                d.child(
+                    div()
+                        .px(fit.p(10.))
+                        .py(fit.p(8.))
+                        .rounded(fit.p(12.))
+                        .bg(alpha(ink0(), 0.68))
+                        .border_1()
+                        .border_color(alpha(snow(), 0.09))
+                        .shadow_md()
+                        .child(row().w(fit.p(line * (width + 8.))).flex_wrap().justify_center().gap(fit.p(4.)).children(
+                            skins.iter().map(|s| {
+                                let on = current.is_some_and(|c| c.id == s.id);
+                                let usable = s.is_usable();
+                                let has_children = s.child_skins.iter().any(ChildSkin::is_usable);
+                                // 若当前选的是这款皮肤的炫彩/臻彩，再点母皮肤可切回原版
+                                let can_click = usable && me.skin != s.id;
+                                // 小图底下只写皮肤名，后面跟着的英雄名去掉
+                                let owner = model.champions.get(&me.champion).map_or("", |c| c.description.as_str());
+                                let short = s.name.strip_suffix(owner).map(str::trim_end).filter(|n| !n.is_empty());
+                                let image = match store.thumb(&s.tile_path) {
+                                    crate::store::Look::Ready(i) => Some(i),
+                                    _ => None,
+                                };
+                                col()
+                                    .id(("skin", s.id as u64))
+                                    .flex_none()
+                                    .w(fit.p(width + 4.))
+                                    .items_center()
+                                    .gap(fit.p(2.))
+                                    .child(
+                                        div()
+                                            .rounded(fit.p(9.))
+                                            .border(px(3.))
+                                            .border_color(alpha(gold(), if on { 1. } else { 0. }))
+                                            .when(can_click && !on, |d| d.hover(|s| s.border_color(snow())))
+                                            .child(
                                                 div()
-                                                    .absolute()
-                                                    .right(fit.p(5.))
-                                                    .bottom(fit.p(5.))
-                                                    .size(fit.p(8.))
-                                                    .rounded_full()
-                                                    .bg(gold())
-                                                    .border_1()
-                                                    .border_color(ink0()),
-                                            )
-                                        }),
-                                ),
-                        )
-                        .when(!single, |d| {
-                            d.child(
-                                div()
-                                    .max_w_full()
-                                    .truncate()
-                                    .text_size(fit.p(14.))
-                                    .line_height(fit.p(19.))
-                                    .text_color(match () {
-                                        _ if on => snow_hi(),
-                                        _ if usable => snow(),
-                                        _ => fog(),
+                                                    .relative()
+                                                    .w(fit.p(width) - px(4.))
+                                                    .h(fit.p(height) - px(4.))
+                                                    .rounded(fit.p(7.))
+                                                    .bg(ink2())
+                                                    .overflow_hidden()
+                                                    .children(image.map(|i| cover(i).rounded(fit.p(7.))))
+                                                    .when(!usable, |d| d.opacity(0.35))
+                                                    .when(has_children, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .absolute()
+                                                                .right(fit.p(5.))
+                                                                .bottom(fit.p(5.))
+                                                                .size(fit.p(8.))
+                                                                .rounded_full()
+                                                                .bg(gold())
+                                                                .border_1()
+                                                                .border_color(ink0()),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .when(!single, |d| {
+                                        d.child(
+                                            div()
+                                                .max_w_full()
+                                                .truncate()
+                                                .text_size(fit.p(14.))
+                                                .line_height(fit.p(19.))
+                                                .text_color(match () {
+                                                    _ if on => snow_hi(),
+                                                    _ if usable => snow(),
+                                                    _ => fog(),
+                                                })
+                                                .child(short.unwrap_or(&s.name).to_string()),
+                                        )
                                     })
-                                    .child(short.unwrap_or(&s.name).to_string()),
-                            )
-                        })
-                        .when(can_click, |d| d.cursor_pointer().on_click(self.act(Intent::Skin(s.id))))
-                },
-            )))
+                                    .when(can_click, |d| d.cursor_pointer().on_click(self.act(Intent::Skin(s.id))))
+                            }),
+                        )),
+                )
+            })
     }
 
     /// 当前皮肤的炫彩与臻彩选择条：原版 + 全部子皮肤。

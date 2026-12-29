@@ -17,10 +17,11 @@ use gpui::{AppContext, HeadlessAppContext, px, size};
 use lcu::{Engine, discover::DirSource, engine::EngineConfig};
 use mock_lcu::{Mock, Script};
 
-const SCENES: [&str; 58] = [
+const SCENES: [&str; 59] = [
     "connect",
     "modes",
     "lobby",
+    "tft",
     "queue",
     "penalty",
     "history",
@@ -151,6 +152,7 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
             | "modes"
             | "history"
             | "lobby"
+            | "tft"
             | "loot"
             | "reroll"
             | "confirm"
@@ -281,6 +283,19 @@ fn shoot(runtime: &tokio::runtime::Runtime, scene: &str, out: &std::path::Path) 
             root.update(cx, |r, cx| r.show(app::root::Tab::History, cx));
             anyhow::Ok(())
         })?,
+        "tft" => {
+            cx.update(|cx| store.update(cx, |s, cx| s.act(Intent::CreateQueue(1100), cx)));
+            settle(&mut cx, &store, |s| {
+                s.model.lobby.is_some()
+                    && s.model.tft.selected(flow::TftSlot::Companion).is_some()
+                    && !s.model.tft.owned_items(flow::TftSlot::Companion).is_empty()
+            });
+            cx.update(|cx| {
+                let root = window.entity(cx)?;
+                root.read(cx).lobby.clone().update(cx, |l, cx| l.open_tft_picker(flow::TftSlot::Companion, cx));
+                anyhow::Ok(())
+            })?;
+        }
         "lobby" | "chat-sent" | "chat-refused" => {
             cx.update(|cx| store.update(cx, |s, cx| s.act(Intent::CreateQueue(420), cx)));
             settle(&mut cx, &store, |s| s.model.lobby.is_some());

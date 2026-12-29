@@ -210,6 +210,25 @@ impl World {
             "/lol-perks/v1/inventory".into(),
             json!({ "canAddCustomPage": true, "ownedPageCount": 5, "customPageCount": 3 }),
         );
+        world.res.insert(
+            "/lol-loadouts/v4/loadouts/scope/account".into(),
+            json!([{
+                "id": "tft-account-loadout-1",
+                "name": "TFT_ACCOUNT_LOADOUT",
+                "scope": "ACCOUNT",
+                "loadout": {
+                    "COMPANION_SLOT": { "itemId": 30002, "inventoryType": "COMPANION", "contentId": "tft-comp-2" },
+                    "TFT_MAP_SKIN_SLOT": { "itemId": 1001, "inventoryType": "TFT_MAP_SKIN", "contentId": "tft-map-1" },
+                    "TFT_DAMAGE_SKIN_SLOT": { "itemId": 2001, "inventoryType": "TFT_DAMAGE_SKIN", "contentId": "tft-boom-1" },
+                    "EMOTE_WHEEL_TOP": { "itemId": 888, "inventoryType": "EMOTE" }
+                }
+            }]),
+        );
+        world.res.insert("/lol-cosmetics/v1/selection/companion".into(), json!({ "itemId": 30002, "contentId": "tft-comp-2" }));
+        world.res.insert("/lol-cosmetics/v1/selection/tft-map-skin".into(), json!({ "itemId": 1001, "contentId": "tft-map-1" }));
+        world
+            .res
+            .insert("/lol-cosmetics/v1/selection/tft-damage-skin".into(), json!({ "itemId": 2001, "contentId": "tft-boom-1" }));
         world.sync_pages();
         world.sync_history();
         world.out.clear();
@@ -1189,6 +1208,52 @@ impl World {
                 }
                 self.set("/lol-lobby/v2/lobby", lobby);
                 (201, Value::Null)
+            }
+            ("PUT", ["lol-loadouts", "v4", "loadouts", id]) => {
+                let mut list = self
+                    .res
+                    .get("/lol-loadouts/v4/loadouts/scope/account")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut updated = body.clone();
+                updated["id"] = json!(id);
+                if let Some(slot) = list.iter_mut().find(|entry| entry["id"].as_str() == Some(*id)) {
+                    *slot = updated.clone();
+                } else {
+                    list.push(updated.clone());
+                }
+                self.set("/lol-loadouts/v4/loadouts/scope/account", Value::Array(list));
+                for (slot_key, uri) in [
+                    ("COMPANION_SLOT", "/lol-cosmetics/v1/selection/companion"),
+                    ("TFT_MAP_SKIN_SLOT", "/lol-cosmetics/v1/selection/tft-map-skin"),
+                    ("TFT_DAMAGE_SKIN_SLOT", "/lol-cosmetics/v1/selection/tft-damage-skin"),
+                ] {
+                    if let Some(item_id) = updated["loadout"][slot_key]["itemId"].as_i64() {
+                        self.set(uri, json!({ "itemId": item_id }));
+                    }
+                }
+                (200, updated)
+            }
+            ("PUT", ["lol-cosmetics", "v1", "selection", kind @ ("companion" | "tft-map-skin" | "tft-damage-skin")]) => {
+                let item_id = body.as_i64().or_else(|| body["itemId"].as_i64()).unwrap_or(0);
+                if item_id <= 0 {
+                    return fail(400, "INVALID_ITEM_ID");
+                }
+                let uri = format!("/lol-cosmetics/v1/selection/{kind}");
+                self.set(&uri, json!({ "itemId": item_id }));
+                let (slot_key, inv_type) = match *kind {
+                    "companion" => ("COMPANION_SLOT", "COMPANION"),
+                    "tft-map-skin" => ("TFT_MAP_SKIN_SLOT", "TFT_MAP_SKIN"),
+                    _ => ("TFT_DAMAGE_SKIN_SLOT", "TFT_DAMAGE_SKIN"),
+                };
+                if let Some(mut list) = self.res.get("/lol-loadouts/v4/loadouts/scope/account").and_then(Value::as_array).cloned()
+                    && let Some(first) = list.first_mut()
+                {
+                    first["loadout"][slot_key] = json!({ "itemId": item_id, "inventoryType": inv_type });
+                    self.set("/lol-loadouts/v4/loadouts/scope/account", Value::Array(list));
+                }
+                NO_CONTENT
             }
             ("POST", ["lol-lobby", "v2", "lobby", "invitations"]) => {
                 let Some(mut lobby) = self.res.get("/lol-lobby/v2/lobby").cloned() else { return fail(404, "LOBBY_NOT_FOUND") };

@@ -45,6 +45,7 @@ pub enum OpKey {
     RemoveBot,
     SwitchTeams,
     QuitClient,
+    TftCosmetic(crate::TftSlot),
 }
 
 impl OpKey {
@@ -85,6 +86,7 @@ impl OpKey {
             OpKey::RemoveBot => "移除电脑",
             OpKey::SwitchTeams => "更换队伍",
             OpKey::QuitClient => "退出官方客户端",
+            OpKey::TftCosmetic(slot) => slot.op_label(),
         }
     }
 }

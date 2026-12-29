@@ -58,7 +58,7 @@ pub struct Root {
     pub clock: Entity<Countdown>,
     stage: Entity<Stage>,
     pub social: Entity<Social>,
-    lobby: Entity<LobbyView>,
+    pub lobby: Entity<LobbyView>,
     pub history: Entity<History>,
     after: Entity<After>,
     ready: Entity<ReadyCheck>,

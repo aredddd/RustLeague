@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use flow::{Hall, Intent, OpKey, Phase};
+use flow::{Hall, Intent, OpKey, Phase, TftSlot};
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Div, Entity, IntoElement, Render, Stateful, Styled, Window, div,
     ease_out_quint, linear_color_stop, linear_gradient, prelude::*, px, relative,
@@ -39,13 +39,23 @@ pub struct LobbyView {
     hidden: BTreeSet<i64>,
     /// 是否展开已隐藏模式列表
     show_hidden: bool,
+    /// 云顶之弈房间正在切换的装扮分类
+    tft_picker: Option<TftSlot>,
     timer: Entity<Ticker>,
     penalty: Entity<Ticker>,
 }
 
 impl LobbyView {
     pub fn new(store: Entity<Store>, insight: Entity<Insight>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        cx.observe(&store, |this: &mut Self, store, cx| {
+            let model = &store.read(cx).model;
+            let in_tft = model.lobby.as_ref().is_some_and(|l| l.game_config.game_mode == "TFT");
+            if !in_tft || model.phase == Phase::Matchmaking {
+                this.tft_picker = None;
+            }
+            cx.notify();
+        })
+        .detach();
         cx.observe(&insight, |this: &mut Self, insight, cx| {
             let now = switches(insight.read(cx));
             if now != this.switches {
@@ -70,7 +80,13 @@ impl LobbyView {
             })
         });
         let hidden = load_hidden();
-        Self { store, insight, switches: known, hidden, show_hidden: false, timer, penalty }
+        Self { store, insight, switches: known, hidden, show_hidden: false, tft_picker: None, timer, penalty }
+    }
+
+    /// 展开云顶之弈装扮选择抽屉（截图与测试共用）。
+    pub fn open_tft_picker(&mut self, slot: TftSlot, cx: &mut Context<Self>) {
+        self.tft_picker = Some(slot);
+        cx.notify();
     }
 
     fn hide_mode(&mut self, queue_id: i64, cx: &mut Context<Self>) {
@@ -517,6 +533,162 @@ impl LobbyView {
             .child(line("次选", 1).when(first == "FILL", |d| d.opacity(0.35)))
     }
 
+    fn tft_slots(&self, store: &Store, cx: &Context<Self>) -> impl IntoElement {
+        let tft = &store.model.tft;
+        row().flex_none().gap(px(10.)).children(TftSlot::ALL.map(|slot| {
+            let open = self.tft_picker == Some(slot);
+            let item = tft.equipped(slot);
+            let name = item.map(|c| c.name.as_str()).filter(|n| !n.is_empty()).unwrap_or("默认");
+            let stars = item.map(|c| c.level).filter(|&l| l > 0);
+            let icon_look = item.map_or(Look::Missing, |c| store.thumb(&c.loadouts_icon));
+            row()
+                .id(("tft-slot", slot.index()))
+                .w(px(186.))
+                .h(px(64.))
+                .px(px(10.))
+                .gap(px(10.))
+                .rounded(RADIUS)
+                .cursor_pointer()
+                .bg(if open { ink2().into() } else { alpha(ink1(), 0.86) })
+                .border_1()
+                .border_color(if open { gold().into() } else { alpha(snow(), 0.10) })
+                .hover(|s| s.bg(ink2()).border_color(if open { gold().into() } else { alpha(snow(), 0.22) }))
+                .child(pic(icon_look, name, px(44.), RADIUS_S))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            row()
+                                .gap(px(6.))
+                                .child(note(slot.label()).text_size(px(11.)))
+                                .children(stars.map(|l| div().text_size(px(11.)).text_color(gold()).child(format!("★{l}")))),
+                        )
+                        .child(bold(name.to_string(), px(14.)).truncate().text_color(snow_hi())),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    crate::sound::play(crate::sound::Sound::Click);
+                    this.tft_picker = if this.tft_picker == Some(slot) { None } else { Some(slot) };
+                    cx.notify();
+                }))
+        }))
+    }
+
+    fn tft_drawer(&self, store: &Store, slot: TftSlot, cx: &Context<Self>) -> impl IntoElement {
+        let tft = &store.model.tft;
+        let items = tft.owned_items(slot);
+        let selected = tft.selected(slot);
+        let busy = store.model.ops.busy(OpKey::TftCosmetic(slot));
+        let loading = tft.loading(slot);
+        col()
+            .id("tft-drawer")
+            .occlude()
+            .absolute()
+            .left(EDGE)
+            .right(EDGE)
+            .bottom(px(126.))
+            .max_h(px(340.))
+            .p(px(16.))
+            .gap(px(12.))
+            .rounded(RADIUS)
+            .bg(alpha(ink0(), 0.94))
+            .border_1()
+            .border_color(alpha(snow(), 0.12))
+            .shadow_lg()
+            .child(
+                row()
+                    .flex_none()
+                    .gap(px(8.))
+                    .children(TftSlot::ALL.map(|which| {
+                        let click = cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, _, cx| {
+                            crate::sound::play(crate::sound::Sound::Click);
+                            this.tft_picker = Some(which);
+                            cx.notify();
+                        });
+                        chip(("tft-tab", which.index()), which.label(), which == slot, Box::new(click)).h(px(34.))
+                    }))
+                    .child(note(format!("{}", items.len())).pl(px(4.)))
+                    .child(div().flex_1())
+                    .child(
+                        button(
+                            "tft-close",
+                            "×",
+                            Tone::Quiet,
+                            Some(Box::new(cx.listener(|this, _, _, cx| {
+                                this.tft_picker = None;
+                                cx.notify();
+                            }))),
+                        )
+                        .h(px(32.))
+                        .px(px(12.)),
+                    ),
+            )
+            .child(div().id("tft-grid").flex_1().min_h(px(110.)).overflow_y_scroll().child(if items.is_empty() {
+                row().h(px(110.)).justify_center().child(note(if loading { "正在读取…" } else { "暂无装扮" }))
+            } else {
+                row().flex_wrap().items_start().gap(px(10.)).children(items.into_iter().map(|item| {
+                    let id = item.item_id;
+                    let on = selected == Some(id);
+                    let clickable = !on && !busy;
+                    let image = match store.thumb(&item.loadouts_icon) {
+                        Look::Ready(i) => Some(i),
+                        _ => None,
+                    };
+                    col()
+                        .id(("tft-item", id as u64))
+                        .w(px(132.))
+                        .p(px(6.))
+                        .gap(px(6.))
+                        .rounded(RADIUS_S)
+                        .bg(if on { ink2() } else { ink1() })
+                        .border(px(if on { 2. } else { 1. }))
+                        .border_color(if on { gold().into() } else { alpha(snow(), 0.08) })
+                        .when(clickable, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.bg(ink2()).border_color(snow()))
+                                .on_click(self.act(Intent::EquipTft { slot, item_id: id }))
+                        })
+                        .child(
+                            div()
+                                .relative()
+                                .w_full()
+                                .h(px(74.))
+                                .rounded(px(6.))
+                                .bg(ink2())
+                                .overflow_hidden()
+                                .when(image.is_none(), |d| {
+                                    d.flex().items_center().justify_center().child(stone(&item.name, px(36.), fog()))
+                                })
+                                .children(image.map(|i| cover(i).rounded(px(6.))))
+                                .when(item.level > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .absolute()
+                                            .right(px(5.))
+                                            .bottom(px(5.))
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(alpha(ink0(), 0.82))
+                                            .text_size(px(11.))
+                                            .text_color(gold())
+                                            .child(format!("★{}", item.level)),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(if on { snow_hi() } else { snow() })
+                                .child(item.name.clone()),
+                        )
+                }))
+            }))
+    }
+
     fn party(&self, lobby: &Lobby, entering: bool, cx: &Context<Self>) -> AnyElement {
         let store = self.store.read(cx);
         let model = &store.model;
@@ -569,6 +741,8 @@ impl LobbyView {
             };
             hero_button("start", label, Tone::Gold, ready.then(|| self.act(intent))).w(px(300.)).h(px(84.)).text_size(px(38.))
         };
+        let tft = config.game_mode == "TFT";
+        let drawer = self.tft_picker.filter(|_| tft && !searching && !entering);
         let deck = row()
             .relative()
             .flex_none()
@@ -603,6 +777,7 @@ impl LobbyView {
                         )
                 } else {
                     d.when(config.show_position_selector, |d| d.child(self.positions(lobby, searching || entering)))
+                        .when(tft && !entering, |d| d.child(self.tft_slots(store, cx)))
                         .when(config.is_custom && !entering, |d| {
                             let used: Vec<i64> = members.iter().map(|m| m.bot_champion_id).collect();
                             let next_bot = BOT_CHAMPIONS.iter().copied().find(|c| !used.contains(c)).unwrap_or(1);
@@ -776,6 +951,7 @@ impl LobbyView {
                 .into_any_element()
         };
         col()
+            .relative()
             .size_full()
             .child(rise(
                 "title",
@@ -815,6 +991,7 @@ impl LobbyView {
             })
             .child(roster)
             .child(rise("deck", 0, deck))
+            .children(drawer.map(|slot| self.tft_drawer(store, slot, cx)))
             .into_any_element()
     }
 }

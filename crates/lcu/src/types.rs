@@ -571,6 +571,16 @@ lcu_types! {
 
     /// 图标与名称索引的一条，见 [`crate::slim`]
     ArtEntry { key: String, name: String, image: String, splash: String }
+
+    /// 云顶之弈装扮（小小英雄 / 棋盘 / 进攻特效），由 [`crate::slim`] 从静态清单精简得到
+    TftCosmetic {
+        item_id: i64,
+        content_id: String,
+        name: String,
+        loadouts_icon: String,
+        level: i64,
+        group_name: String,
+    }
 }
 
 impl ParticipantStats {

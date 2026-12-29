@@ -104,6 +104,15 @@ const PURCHASE: Shape = Object(&[(
 const GROUPS: Shape = Object(&[("rewardGroups", List(&Text))]);
 const GRANT: Shape = Object(&[("grantId", Text), ("rewardGroupId", Text), ("selections", List(&Text))]);
 const BOT: Shape = Object(&[("botDifficulty", Text), ("championId", I32), ("teamId", Text)]);
+const LOADOUT_SLOT: Shape = Object(&[("itemId", I32), ("inventoryType", Text), ("contentId", Text)]);
+const TFT_LOADOUT: Shape = Object(&[
+    ("id", Text),
+    ("name", Text),
+    (
+        "loadout",
+        Object(&[("COMPANION_SLOT", LOADOUT_SLOT), ("TFT_MAP_SKIN_SLOT", LOADOUT_SLOT), ("TFT_DAMAGE_SKIN_SLOT", LOADOUT_SLOT)]),
+    ),
+]);
 
 fn expected(method: &str, path: &str) -> Option<Shape> {
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
@@ -121,6 +130,8 @@ fn expected(method: &str, path: &str) -> Option<Shape> {
         ("POST", ["lol-purchase-widget", "v2", "purchaseItems"]) => PURCHASE,
         ("PUT", ["lol-missions", "v1", "player", _]) => GROUPS,
         ("POST", ["lol-rewards", "v1", "grants", _, "select"]) => GRANT,
+        ("PUT", ["lol-loadouts", "v4", "loadouts", _]) => TFT_LOADOUT,
+        ("PUT", ["lol-cosmetics", "v1", "selection", "companion" | "tft-map-skin" | "tft-damage-skin"]) => I32,
         ("POST", ["lol-login", "v1", "session", "invoke"]) => Any,
         _ => return None,
     })
