@@ -18,6 +18,7 @@ use crate::{
     instance::SingleInstance,
     root::Root,
     store::{Store, WindowRequest},
+    ux_suppress::{RestoreMode, UxSuppressor},
     watchdog::Watchdog,
 };
 
@@ -35,6 +36,8 @@ struct Shell {
     quitting: bool,
     /// 上一次对原生客户端音频会话设定的静音状态，以及上一次看到的 ux_running
     ux_audio_state: (bool, bool),
+    /// Windows 事件驱动原生窗口毫秒级压制器（零 DLL 注入，100% 可逆还原）
+    suppressor: UxSuppressor,
     /// 缩到托盘前的位置，回来时还在原处
     bounds: Option<WindowBounds>,
     tray: Option<TrayIcon>,
@@ -105,11 +108,26 @@ pub fn launch(source: Arc<dyn ProcessSource>, mock: Option<PathBuf>, instance: O
             WindowRequest::Hide => hide(cx),
         }),
         cx.observe(&store, move |store, cx| {
-            let model = &store.read(cx).model;
-            // 对局中绝不让看门狗把官方界面拉回前台盖住游戏
-            let ours = matches!(model.ux.mode, UxMode::Ours | UxMode::GaveUp) && !model.phase.in_game();
+            let (ours, want_mute, ux_running, want_suppress, restore_mode) = {
+                let model = &store.read(cx).model;
+                // 对局中绝不让看门狗把官方界面拉回前台盖住游戏
+                let ours = matches!(model.ux.mode, UxMode::Ours | UxMode::GaveUp) && !model.phase.in_game();
+                let want_mute = model.connected && model.ux.mode == UxMode::Ours && !model.phase.in_game();
+                let want_suppress = model.should_suppress_ux();
+                let restore_mode = if model.ux.mode == UxMode::Official
+                    || (model.connected && !model.phase.in_game() && (model.ux.mode == UxMode::GaveUp || model.ux.yielded))
+                {
+                    RestoreMode::Foreground
+                } else {
+                    RestoreMode::None
+                };
+                (ours, want_mute, model.ux_running, want_suppress, restore_mode)
+            };
             watch_dog.set_ours(ours);
-            sync_ux_audio(model.connected && model.ux.mode == UxMode::Ours && !model.phase.in_game(), model.ux_running, cx);
+            sync_ux_audio(want_mute, ux_running, cx);
+            if cx.has_global::<Shell>() {
+                cx.global_mut::<Shell>().suppressor.sync(want_suppress, ux_running, restore_mode);
+            }
         }),
     ];
     // 二次启动唤醒已有实例
@@ -134,6 +152,7 @@ pub fn launch(source: Arc<dyn ProcessSource>, mock: Option<PathBuf>, instance: O
         want_hidden: false,
         quitting: false,
         ux_audio_state: (false, false),
+        suppressor: UxSuppressor::spawn(),
         bounds: None,
         tray,
         instance,
@@ -161,6 +180,20 @@ fn sync_ux_audio(want_mute: bool, ux_running: bool, cx: &mut App) {
             crate::ux_audio::set_ux_muted(want_mute);
         })
         .detach();
+        // 冷重启时 LeagueClientUxRender.exe 的音频会话常晚于主进程 0.5~1.5 秒创建，补一次静音确保不漏音
+        if want_mute && ux_running {
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(Duration::from_millis(1_500)).await;
+                let still_muted = cx.update(|cx| cx.has_global::<Shell>() && cx.global::<Shell>().ux_audio_state == (true, true));
+                if still_muted {
+                    cx.background_spawn(async {
+                        crate::ux_audio::set_ux_muted(true);
+                    })
+                    .detach();
+                }
+            })
+            .detach();
+        }
     }
 }
 
@@ -402,6 +435,12 @@ fn quit(kind: QuitKind, cx: &mut App) {
     shell.want_hidden = true;
     shell.tray = None;
     shell.instance = None;
+    let restore = match kind {
+        QuitKind::RestoreOfficial if !in_game => RestoreMode::Foreground,
+        QuitKind::OnlyRustLeague if !in_game => RestoreMode::Minimized,
+        _ => RestoreMode::None,
+    };
+    shell.suppressor.shutdown(restore);
     let dog = shell.dog.clone();
     let store = shell.store.clone();
     if matches!(kind, QuitKind::OnlyRustLeague | QuitKind::QuitAll) || in_game {
@@ -589,6 +628,7 @@ mod tests {
                 want_hidden: false,
                 quitting: false,
                 ux_audio_state: (false, false),
+                suppressor: UxSuppressor::noop(),
                 bounds: None,
                 tray: None,
                 instance: None,

@@ -91,9 +91,10 @@ pub fn run() {
         last = parse(&line);
     }
     if let Some(creds) = last {
-        // 无论主程序正常退出还是崩溃，先把原生界面音量恢复，再唤回官方界面
+        // 无论主程序正常退出还是崩溃，先恢复原生音频、唤回官方界面并确保隐藏窗口 100% 还原可见
         crate::ux_audio::set_ux_muted(false);
         let _ = lcu::engine::restore_official_ux(&creds);
+        crate::ux_suppress::restore_all_ux_windows();
     }
 }
 

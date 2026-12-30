@@ -634,3 +634,35 @@ async fn tft_cosmetics_falls_back_to_selection_endpoint_when_loadouts_rejected()
     assert_eq!(rig.sent("/lol-cosmetics/v1/selection/companion"), 1);
     assert!(rig.model.toasts.is_empty(), "自动降级成功时不应弹失败提示：{:?}", rig.model.toasts);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bp_rapid_popups_never_falsely_yield_and_keep_ux_hidden() {
+    let mut rig = Rig::new("bp-suppress", Script { native: true, ..fast(2.0) }).await;
+    rig.until("大厅接管完成", |m| m.connected && m.ux.mode == UxMode::Ours && !m.ux_running).await;
+    rig.reach_lobby().await;
+
+    rig.mock.jump("ready", false);
+    rig.until("就位确认激活压制", |m| m.phase == Phase::ReadyCheck && m.should_suppress_ux()).await;
+    rig.idle(900).await;
+    assert!(!rig.mock.ux_visible(), "匹配确认弹出应被收起");
+
+    // 连续模拟 BP 多个节点（ban / pick / final）反复弹出原生窗口
+    for scene in ["ban", "pick", "final"] {
+        rig.mock.jump(scene, true);
+        rig.until("BP 阶段持续压制且不误判 yielded", |m| {
+            m.phase == Phase::ChampSelect && m.should_suppress_ux() && !m.ux.yielded
+        })
+        .await;
+        rig.idle(900).await;
+        assert!(!rig.mock.ux_visible(), "BP 阶段 {scene} 原生窗口应已收起");
+        assert!(!rig.model.ux.yielded, "BP 阶段 {scene} 不应误触发 yielded");
+    }
+
+    // 切回官方界面立即停止压制，进对局也停止压制
+    rig.act(Intent::HandBack);
+    rig.until("切回官方后停止压制", |m| m.ux.mode == UxMode::Official && !m.should_suppress_ux()).await;
+    rig.act(Intent::TakeOver);
+    rig.until("重新接管恢复压制", |m| m.ux.mode == UxMode::Ours && m.should_suppress_ux()).await;
+    rig.mock.jump("game", true);
+    rig.until("进入对局自动关闭压制不碰游戏", |m| m.phase == Phase::InGame && !m.should_suppress_ux()).await;
+}

@@ -905,8 +905,14 @@ impl Model {
         }
 
         let my_champion = |b: &Option<Board>| b.as_ref().and_then(|b| b.me()).filter(|m| m.locked).map(|m| m.champion);
+        let received_swaps = |b: &Option<Board>| {
+            b.as_ref().map_or(0, |b| {
+                b.allies.iter().flat_map(|s| &s.swaps).filter(|s| s.state == crate::champ::SwapState::Received).count()
+            })
+        };
         let before = my_champion(&self.board);
         let prev_stage = self.board.as_ref().map(|b| b.stage);
+        let prev_swaps = received_swaps(&self.board);
         // 本地高亮：后台已确认、或目标动作已结束时，就以后台为准。
         if let Some((action, champion)) = self.hover {
             let still = next.actions.iter().flatten().find(|a| a.id == action && !a.completed);
@@ -924,9 +930,9 @@ impl Model {
         if my_champion(&self.board).is_some_and(|c| Some(c) != before) {
             self.fetch(uri::SKINS, fx);
         }
-        // 轮到自己禁用、选人或进入最后调整时，原生客户端常主动跳到前台；立刻加速探测与收起
-        if Some(now_stage) != prev_stage
-            && matches!(now_stage, Stage::MyBan | Stage::MyPick | Stage::Finalizing)
+        // 轮到自己禁用、选人、收到交换请求或进入最后调整时，原生客户端常主动跳到前台；立刻加速探测与收起
+        let new_swap = received_swaps(&self.board) > prev_swaps;
+        if (new_swap || (Some(now_stage) != prev_stage && matches!(now_stage, Stage::MyBan | Stage::MyPick | Stage::Finalizing)))
             && !self.late
             && self.ux.mode == UxMode::Ours
         {
@@ -1015,6 +1021,16 @@ impl Model {
             Phase::GameStart | Phase::InGame | Phase::Reconnect => Zone::HandsOff,
             _ => Zone::Unknown,
         }
+    }
+
+    /// 当前是否应启用 Windows 事件驱动毫秒级压制原生客户端窗口：
+    /// 仅在已连接、由我们接管、未让出且不在对局/游戏启动瞬间生效，绝不碰对局过程。
+    pub fn should_suppress_ux(&self) -> bool {
+        self.connected
+            && self.ux.mode == UxMode::Ours
+            && !self.ux.yielded
+            && !self.phase.in_game()
+            && self.zone() != Zone::HandsOff
     }
 
     /// 人在大厅、没有排队也没有对局，可以趁空做点不急的事。

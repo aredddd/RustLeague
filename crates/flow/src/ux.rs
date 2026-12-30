@@ -61,18 +61,18 @@ const SETTLE: Millis = 3_000;
 /// 同一次回到大厅，第二次关之前至少隔这么久。
 const BACKOFF: Millis = 30_000;
 /// 窗口露面后等这么久再收，避开它还没画完的那一下。
-const SHOWN: Millis = 600;
-/// 收到后台主动推送“显示官方界面”（例如匹配到人）时，尽快收起减少抢占。
-const FAST: Millis = 150;
+const SHOWN: Millis = 300;
+/// 收到后台主动推送“显示官方界面”（例如匹配到人、轮到禁选）时，尽快收起减少抢占。
+const FAST: Millis = 80;
 /// 收起后这么久还在，就算它不肯走。
 const STUBBORN: Millis = 3_000;
 const TRIES: usize = 2;
 /// 收过一次又露面时不用再等它画完
-const AGAIN: Millis = 200;
-/// 一段里最多收这么多次（覆盖完整 BP 禁用/多轮选人/最后调整，防止提前让出）
-const TUCKS: usize = 10;
-/// 这么短的时间里已经收了三次，说明是在来回抢，停手
-const FLURRY: Millis = 10_000;
+const AGAIN: Millis = 120;
+/// 一段里最多收这么多次（覆盖完整 BP 禁用/多轮选人/交换/最后调整，防止提前让出）
+const TUCKS: usize = 24;
+/// 这么短的时间里连续三次“无明确 BP 节点触发的自发反弹”，说明是在来回抢，停手
+const FLURRY: Millis = 6_000;
 
 #[derive(Debug)]
 pub struct UxGuard {
@@ -92,8 +92,8 @@ pub struct UxGuard {
     nudged_at: Option<Millis>,
     /// 这次回到大厅以来已经动手的时刻
     tries: Vec<Millis>,
-    /// 当前忙碌段里每次收起的时刻
-    tucks: Vec<Millis>,
+    /// 当前忙碌段里每次收起的时刻与是否由明确 BP/后台通知触发（后者不计入自发反弹 flurry）
+    tucks: Vec<(Millis, bool)>,
     /// 连续几次收了没反应
     stuck: usize,
 }
@@ -191,18 +191,22 @@ impl UxGuard {
         if !self.seen.on_screen() || self.yielded || now < self.busy_at() {
             return None;
         }
-        self.stuck = if self.tucks.last().is_some_and(|&at| self.shown_since <= at && self.nudged_at.is_none_or(|n| n <= at)) {
+        let nudged = self.nudged_at.is_some();
+        self.stuck = if self.tucks.last().is_some_and(|&(at, _)| self.shown_since <= at && self.nudged_at.is_none_or(|n| n <= at))
+        {
             self.stuck + 1
         } else {
             0
         };
-        let flurry = self.tucks.iter().rev().nth(2).is_some_and(|&at| now < at + FLURRY);
+        // 只有无 BP 节点触发的“自发反复弹回”才计入 flurry；正常 BP 连续轮转（禁人/选人/交换/最后调整）绝不误判为互抢
+        let flurry = !nudged
+            && self.tucks.iter().rev().filter(|&&(_, by_nudge)| !by_nudge).nth(2).is_some_and(|&(at, _)| now < at + FLURRY);
         if self.stuck >= 2 || flurry || self.tucks.len() >= TUCKS {
             self.yielded = true;
             return None;
         }
         self.nudged_at = None;
-        self.tucks.push(now);
+        self.tucks.push((now, nudged));
         Some(UxAct::Minimize)
     }
 
@@ -240,8 +244,8 @@ impl UxGuard {
         }
         match self.tucks.last() {
             // 收起后又重新露面；一直没收下去则多等一会儿
-            Some(&at) if self.shown_since > at => self.shown_since + AGAIN,
-            Some(&at) => at + STUBBORN,
+            Some(&(at, _)) if self.shown_since > at => self.shown_since + AGAIN,
+            Some(&(at, _)) => at + STUBBORN,
             None => self.shown_since.max(self.zone_since) + SHOWN,
         }
     }
@@ -372,10 +376,10 @@ mod tests {
             acts += watch(&mut g, SHOWN, Zone::Busy(1), t, t + 1_000).len();
             watch(&mut g, HIDDEN, Zone::Busy(1), t + 1_000, t + 1_500);
         }
-        assert_eq!(acts, 3, "十秒里收了三次还弹，就不抢了");
+        assert_eq!(acts, 3, "短时间里无故自发弹回三次就不抢了");
         assert!(g.yielded && !g.may_steal_focus());
         // 下一段（例如就位确认之后的选人）重新开始
-        assert_eq!(watch(&mut g, SHOWN, Zone::Busy(2), 100_000, 101_000), [(100_600, UxAct::Minimize)]);
+        assert_eq!(watch(&mut g, SHOWN, Zone::Busy(2), 100_000, 101_000), [(100_300, UxAct::Minimize)]);
         // 隔得再久，一段里也有上限
         let mut acts = 1;
         for t in (120_000..900_000).step_by(20_000) {
@@ -383,6 +387,21 @@ mod tests {
             acts += watch(&mut g, SHOWN, Zone::Busy(2), t + 1_000, t + 2_000).len();
         }
         assert_eq!(acts, TUCKS);
+    }
+
+    #[test]
+    fn fast_bp_turns_with_nudges_do_not_falsely_yield() {
+        let mut g = ours();
+        // 模拟快节奏 BP：进选人、禁用、轮到我禁、轮到我选、交换请求、最后调整，每 2 秒弹一次共 8 次
+        for i in 0..8 {
+            let base = 1_000 + i * 2_000;
+            assert_eq!(g.observe(HIDDEN, Zone::Busy(1), base), None);
+            g.nudge(base);
+            assert_eq!(g.observe(SHOWN, Zone::Busy(1), base + 50), None);
+            assert_eq!(g.observe(SHOWN, Zone::Busy(1), base + 130), Some(UxAct::Minimize), "第 {i} 轮应及时收起");
+        }
+        assert!(!g.yielded, "正常 BP 轮次频繁触发绝不能误判 yielded 放弃压制");
+        assert_eq!(g.tucked(), 8);
     }
 
     #[test]
@@ -477,10 +496,10 @@ mod tests {
         g.nudge(1_000);
         // 窗口尚未实际弹出前不空发收起
         assert_eq!(g.observe(HIDDEN, Zone::Busy(1), 1_200), None);
-        // 窗口 300ms 后弹出，立刻按 FAST (150ms) 延迟收起，不白耗次数也不触发 stuck
+        // 窗口 300ms 后弹出，立刻按 FAST (80ms) 延迟收起，不白耗次数也不触发 stuck
         assert_eq!(g.observe(SHOWN, Zone::Busy(1), 1_300), None);
-        assert_eq!(g.observe(SHOWN, Zone::Busy(1), 1_449), None);
-        assert_eq!(g.observe(SHOWN, Zone::Busy(1), 1_450), Some(UxAct::Minimize));
+        assert_eq!(g.observe(SHOWN, Zone::Busy(1), 1_379), None);
+        assert_eq!(g.observe(SHOWN, Zone::Busy(1), 1_380), Some(UxAct::Minimize));
         assert_eq!(g.tucked(), 1);
         assert!(!g.yielded);
     }
