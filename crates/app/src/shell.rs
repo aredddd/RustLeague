@@ -563,6 +563,7 @@ mod tests {
 
     #[gpui::test]
     fn multi_game_hide_show_cycle_never_leaks_windows(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
         cx.update(|cx| {
             crate::init(cx);
             let source: Arc<dyn ProcessSource> = Arc::new(EmptySource);
