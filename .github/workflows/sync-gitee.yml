@@ -2,8 +2,8 @@ name: Sync to Gitee
 
 # 在 GitHub 仓库 Settings -> Secrets and variables -> Actions 中配置：
 # - 必填 Secret: GITEE_TOKEN（Gitee 私人令牌，需勾选 projects 权限）
-# - 可选 Variable: GITEE_REPO（默认与 GitHub 同名，例如 aredddd/RustLeague）
-# - 可选 Variable: GITEE_USER（默认取 GITEE_REPO 的 owner，例如 aredddd）
+# - 可选 Variable: GITEE_REPO（默认 loneliness-leads-to-illusion/RustLeague）
+# - 可选 Variable: GITEE_USER（默认 loneliness-leads-to-illusion）
 
 on:
   push:
@@ -56,8 +56,8 @@ jobs:
         if: steps.check.outputs.configured == 'true'
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
-          GITEE_REPO: ${{ vars.GITEE_REPO || github.repository }}
-          GITEE_USER: ${{ vars.GITEE_USER || github.repository_owner }}
+          GITEE_REPO: ${{ vars.GITEE_REPO || 'loneliness-leads-to-illusion/RustLeague' }}
+          GITEE_USER: ${{ vars.GITEE_USER || 'loneliness-leads-to-illusion' }}
         run: |
           set -euo pipefail
           git remote add gitee "https://gitee.com/${GITEE_REPO}.git" || git remote set-url gitee "https://gitee.com/${GITEE_REPO}.git"
@@ -112,7 +112,7 @@ jobs:
         if: steps.check.outputs.configured == 'true'
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
-          GITEE_REPO: ${{ vars.GITEE_REPO || github.repository }}
+          GITEE_REPO: ${{ vars.GITEE_REPO || 'loneliness-leads-to-illusion/RustLeague' }}
         run: |
           python3 - <<'PY'
           import json, os, pathlib, subprocess, sys, urllib.error, urllib.parse, urllib.request

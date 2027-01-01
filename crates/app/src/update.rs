@@ -2,7 +2,7 @@
 //! 发现新版本只提示，用户确认后才下载、校验、替换 exe 并自动重启。
 //!
 //! 配置在 `%LOCALAPPDATA%\RustLeague\update.json`：`repo`（默认 `aredddd/RustLeague`）、
-//! `gitee_repo`（默认 `aredddd/RustLeague`，留空则不走 Gitee 回退）、`source`（`auto` / `github` / `gitee`）、
+//! `gitee_repo`（默认 `loneliness-leads-to-illusion/RustLeague`，留空则不走 Gitee 回退）、`source`（`auto` / `github` / `gitee`）、
 //! `enabled`、`check_hours`、`include_prerelease`、`token`（GitHub 可选）、`gitee_token`（Gitee 可选）。
 //! 仅允许 https 访问官方源与官方下载跳转。
 
@@ -20,7 +20,7 @@ use serde_json::Value;
 use crate::{diag, store::Store};
 
 pub const REPO: &str = "aredddd/RustLeague";
-pub const GITEE_REPO: &str = "aredddd/RustLeague";
+pub const GITEE_REPO: &str = "loneliness-leads-to-illusion/RustLeague";
 pub const RELAUNCH_FLAG: &str = "--relaunch";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -963,8 +963,8 @@ mod tests {
                 "name": "RustLeague v0.5.5",
                 "prerelease": false,
                 "assets": [
-                    { "browser_download_url": "https://gitee.com/aredddd/RustLeague/repository/archive/v0.5.5.zip" },
-                    { "browser_download_url": "https://gitee.com/aredddd/RustLeague/releases/download/v0.5.5/RustLeague-0.5.5.zip" }
+                    { "browser_download_url": "https://gitee.com/loneliness-leads-to-illusion/RustLeague/repository/archive/v0.5.5.zip" },
+                    { "browser_download_url": "https://gitee.com/loneliness-leads-to-illusion/RustLeague/releases/download/v0.5.5/RustLeague-0.5.5.zip" }
                 ]
             }
         ]);
@@ -981,6 +981,7 @@ mod tests {
     #[test]
     fn source_preference_orders_github_and_gitee_fallback() {
         let cfg = Config::default();
+        assert_eq!(cfg.gitee_repo, "loneliness-leads-to-illusion/RustLeague");
         assert_eq!(SourcePref::Auto.order(&cfg), vec![Source::GitHub, Source::Gitee]);
         assert_eq!(SourcePref::Gitee.order(&cfg), vec![Source::Gitee, Source::GitHub]);
         assert_eq!(SourcePref::GitHubOnly.order(&cfg), vec![Source::GitHub]);
