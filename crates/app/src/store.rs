@@ -148,17 +148,12 @@ impl Store {
     }
 
     pub fn act(&mut self, intent: Intent, cx: &mut Context<Self>) {
-        match intent {
-            Intent::Lock | Intent::Take(_) | Intent::Accept => sound::play(Sound::Lock),
-            Intent::Hover(_)
-            | Intent::Skin(_)
-            | Intent::Bench(_)
-            | Intent::Spell { .. }
-            | Intent::SelectPage(_)
-            | Intent::EquipTft { .. } => sound::play(Sound::Click),
-            _ => {}
-        }
+        let cue = action_sound(&intent);
+        let prev_hover = self.model.hover;
         let effects = self.model.act(intent, self.now());
+        if let Some(cue) = should_play_action_sound(cue, &effects, self.model.hover != prev_hover) {
+            sound::play(cue);
+        }
         self.run(effects, cx);
         self.reschedule(cx);
         cx.notify();
@@ -628,7 +623,45 @@ fn brief(e: &HttpError) -> String {
     }
 }
 
+fn action_sound(intent: &Intent) -> Option<Sound> {
+    match intent {
+        Intent::Lock | Intent::Take(_) | Intent::Accept => Some(Sound::Lock),
+        Intent::Hover(_)
+        | Intent::Skin(_)
+        | Intent::Bench(_)
+        | Intent::Spell { .. }
+        | Intent::SelectPage(_)
+        | Intent::EquipTft { .. } => Some(Sound::Click),
+        _ => None,
+    }
+}
+
+/// 只有在状态机实际发出请求（或排入了新的悬停选择）时才播提示音，避免防误触/阶段拦截时误响。
+fn should_play_action_sound(cue: Option<Sound>, effects: &[Effect], hover_changed: bool) -> Option<Sound> {
+    let cue = cue?;
+    let sent = effects.iter().any(|e| matches!(e, Effect::Send { .. }));
+    (sent || (cue == Sound::Click && hover_changed)).then_some(cue)
+}
+
 fn drop_image(image: Arc<RenderImage>, cx: &mut Context<Store>) {
     // 等当前更新结束再释放，避免正在绘制的窗口还引用它。
     cx.defer(move |cx: &mut App| cx.drop_image(image, None));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_sound_only_plays_when_request_is_sent_or_hover_changes() {
+        let send = [Effect::Send { op: 1, method: lcu::Method::Patch, path: "/a".into(), body: None }];
+        assert_eq!(should_play_action_sound(action_sound(&Intent::Take(1)), &[], false), None);
+        assert_eq!(should_play_action_sound(action_sound(&Intent::Take(1)), &[], true), None);
+        assert_eq!(should_play_action_sound(action_sound(&Intent::Take(1)), &send, false), Some(Sound::Lock));
+        assert_eq!(should_play_action_sound(action_sound(&Intent::Lock), &[], false), None);
+        assert_eq!(should_play_action_sound(action_sound(&Intent::Bench(2)), &[], false), None);
+        assert_eq!(should_play_action_sound(action_sound(&Intent::Bench(2)), &send, false), Some(Sound::Click));
+        assert_eq!(should_play_action_sound(action_sound(&Intent::Hover(3)), &[], true), Some(Sound::Click));
+        assert_eq!(should_play_action_sound(action_sound(&Intent::Hover(3)), &[], false), None);
+    }
 }

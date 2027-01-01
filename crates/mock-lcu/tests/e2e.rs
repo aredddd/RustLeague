@@ -318,26 +318,21 @@ async fn hextech_aram_cards_bench_and_start() {
 
     let owned = |m: &flow::Model, c: i64| m.pickable.contains(&c);
     rig.until("其余卡片进备战席", |m| m.session.as_ref().is_some_and(|s| s.bench_champions.len() >= 2)).await;
-    let now = rig.now();
     for c in [cards[0], cards[2]] {
-        assert!(!rig.model.bench_open(c, now), "刚放上备战席，要冷却");
-        assert_eq!(rig.model.bench_open(c, now + 3_000), owned(&rig.model, c));
+        assert_eq!(rig.model.bench_open(c), owned(&rig.model, c), "放上备战席后立即可换，无 3 秒冷却");
     }
     rig.until("最后调整", |m| m.board.as_ref().is_some_and(|b| b.stage == Stage::Finalizing)).await;
-    let now = rig.now();
     let bench: Vec<i64> = rig.model.session.as_ref().unwrap().bench_champions.iter().map(|b| b.champion_id).collect();
-    let other =
-        bench.into_iter().find(|&c| !cards.contains(&c) && rig.model.bench_open(c, now + 3_000)).expect("队友留下的也能换");
-    rig.act(Intent::Bench(other));
-    assert_eq!(rig.sent("bench/swap"), 0, "刚解锁，还在冷却");
-    rig.idle(3_050).await;
+    let other = bench.into_iter().find(|&c| !cards.contains(&c) && rig.model.bench_open(c)).expect("队友留下的立即也能换");
     rig.act(Intent::Bench(other));
     rig.act(Intent::Bench(other));
     rig.until("换到备战席英雄", |m| mine(m) == other).await;
     assert_eq!(rig.sent("bench/swap"), 1);
-    let (now, back) = (rig.now(), cards[1]);
-    assert!(!rig.model.bench_open(back, now), "换完要冷却");
-    assert!(rig.model.next_wake(now).is_some(), "冷却结束要自己醒来重画");
+    let back = cards[1];
+    assert!(rig.model.bench_open(back), "换完后可立即连续秒换，不需等待冷却");
+    rig.act(Intent::Bench(back));
+    rig.until("连续秒换回原英雄", |m| mine(m) == back).await;
+    assert_eq!(rig.sent("bench/swap"), 2);
     rig.until("进入游戏", |m| m.phase == Phase::InGame).await;
     assert!(rig.model.cards.is_empty(), "不能带到下一局");
 }

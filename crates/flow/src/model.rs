@@ -307,12 +307,8 @@ pub struct Model {
     /// 这一局发到手的英雄卡片
     pub cards: Vec<i64>,
     cards_retry: Option<Millis>,
-    /// 在这之前不理会卡片、备战席和皮肤上的点击：画面刚换过，手里多出来的那一下不是冲着它们来的
+    /// 在这之前不理会卡片和皮肤上的点击：画面刚换过，手里多出来的那一下不是冲着它们来的
     calm_until: Millis,
-    /// 备战席上的英雄各自什么时候起能换
-    bench_ready: HashMap<i64, Millis>,
-    /// 自己刚换过，整排要等到这时
-    bench_rest: Millis,
     /// 进入选人的时刻
     select_at: Millis,
     /// 用户点了但后台还没确认的英雄：(动作编号, 英雄)
@@ -382,8 +378,6 @@ const READY_POLL: u64 = 250;
 const SELECT_POLL: u64 = 300;
 /// 换过画面后多久才接受点击
 const CALM: Millis = 500;
-/// 官方界面里备战席换过之后的冷却，会话里没有这个字段，由界面自己计时
-const BENCH_REST: Millis = 3_000;
 const STATIC: [&str; 7] = [uri::CHAMPIONS, uri::SPELLS, uri::PERKS, uri::STYLES, uri::ITEMS, uri::QUEUES, lcu::slim::SKINS];
 
 impl Model {
@@ -513,7 +507,6 @@ impl Model {
             self.pool_retry,
             self.verify.map(|(_, at)| at),
             patience,
-            self.bench_wake(now),
             self.deal_wake(now),
             self.warm_wake(),
             self.room_wake(now),
@@ -626,7 +619,6 @@ impl Model {
                     }
                     self.cards = list;
                     self.cards_retry = None;
-                    self.rest_bench(now);
                 }
             }
             uri::UX_REQUEST => {
@@ -926,7 +918,6 @@ impl Model {
         let now_stage = board.stage;
         self.session = Some(next);
         self.board = Some(board);
-        self.rest_bench(now);
         if my_champion(&self.board).is_some_and(|c| Some(c) != before) {
             self.fetch(uri::SKINS, fx);
         }
@@ -965,8 +956,6 @@ impl Model {
         self.cards.clear();
         self.cards_retry = None;
         self.calm_until = 0;
-        self.bench_ready.clear();
-        self.bench_rest = 0;
         // 上一局还在路上的读取结果不能带进下一局
         for u in [uri::CARDS, uri::PICKABLE, uri::BANNABLE] {
             self.bump(u);
@@ -1159,7 +1148,7 @@ impl Model {
                 self.post(OpKey::Swap(id), &format!("{CS}/{}/{id}/{verb}", kind.path()), None, now, f)
             }
             Intent::Bench(champion) => {
-                if self.bench_open(champion, now) && now >= self.calm_until {
+                if self.bench_open(champion) {
                     self.post(OpKey::Bench(champion), &format!("{CS}/bench/swap/{champion}"), None, now, f);
                 }
             }
@@ -1339,12 +1328,9 @@ impl Model {
         }
     }
 
-    /// 备战席上的这个英雄现在能不能换。选卡片阶段只能换回自己那几张，之后全都可以；刚换过的要等冷却。
-    pub fn bench_open(&self, champion: i64, now: Millis) -> bool {
-        self.bench_allowed(champion)
-            && now >= self.bench_rest
-            && self.bench_ready.get(&champion).is_none_or(|&t| now >= t)
-            && !self.bench_busy()
+    /// 备战席上的这个英雄现在能不能换。选卡片阶段只能换回自己那几张，之后全都可以；不做前端冷却限制，直接交由后台响应。
+    pub fn bench_open(&self, champion: i64) -> bool {
+        self.bench_allowed(champion) && !self.bench_busy()
     }
 
     fn bench_allowed(&self, champion: i64) -> bool {
@@ -1365,20 +1351,6 @@ impl Model {
     fn bench_unsealed(&self, champion: i64) -> bool {
         let Some(board) = &self.board else { return false };
         board.stage == Stage::Finalizing || board.form == Form::Bench || self.cards.contains(&champion)
-    }
-
-    /// 和官方界面同一条规则：一个英雄刚放上备战席，或刚从“还不能换”变成“能换”，都要再等 3 秒。
-    fn rest_bench(&mut self, now: Millis) {
-        let bench: Vec<i64> = self.session.iter().flat_map(|s| &s.bench_champions).map(|b| b.champion_id).collect();
-        let open: Vec<i64> = bench.into_iter().filter(|&c| self.bench_unsealed(c)).collect();
-        self.bench_ready.retain(|c, _| open.contains(c));
-        for c in open {
-            self.bench_ready.entry(c).or_insert(now + BENCH_REST);
-        }
-    }
-
-    fn bench_wake(&self, now: Millis) -> Option<Millis> {
-        self.bench_ready.values().copied().chain([self.bench_rest]).filter(|&t| t > now).min()
     }
 
     /// 卡片没选成：取消高亮，几张都恢复可点。
@@ -1558,10 +1530,6 @@ impl Model {
             return self.deal_sent(op, result, now, fx);
         }
         let Some((key, state)) = self.ops.finish(op, result.as_ref().map(drop), now) else { return };
-        // 官方界面不论成败都从收到答复那一刻起算
-        if matches!(key, OpKey::Bench(_)) {
-            self.bench_rest = now + BENCH_REST;
-        }
         match state {
             OpState::Checking { .. } => {
                 self.error(format!("{}：没有收到结果，正在核对…", key.label()), now);
@@ -1773,5 +1741,45 @@ mod tests {
         m.ux.mode = super::UxMode::Ours;
         m.connected = false;
         assert!(!m.should_suppress_ux());
+    }
+
+    #[test]
+    fn bench_swap_is_immediate_without_cooldown_or_calm_block() {
+        use lcu::{
+            EngineEvent,
+            types::{BenchChampion, ChampSelectSession, TeamMember, Timer},
+        };
+        let mut m = super::Model { connected: true, ..Default::default() };
+        m.calm_until = 5_000;
+        let session = ChampSelectSession {
+            local_player_cell_id: 0,
+            bench_enabled: true,
+            allow_subset_champion_picks: true,
+            my_team: vec![TeamMember { cell_id: 0, champion_id: 1, ..Default::default() }],
+            bench_champions: vec![
+                BenchChampion { champion_id: 2, is_priority: false },
+                BenchChampion { champion_id: 3, is_priority: false },
+            ],
+            timer: Timer { phase: "FINALIZATION".into(), ..Default::default() },
+            ..Default::default()
+        };
+        m.board = Some(crate::champ::Board::build(&session));
+        m.session = Some(session);
+
+        // 刚进最后调整且仍处于 CALM 窗口内，备战席立即可换
+        assert!(m.bench_open(2));
+        let fx = m.act(super::Intent::Bench(2), 1_000);
+        let Some(super::Effect::Send { op, .. }) = fx.first() else {
+            panic!("备战席点击应立即发出换人请求");
+        };
+        // 在途期间去重，不重复发第二笔
+        assert!(!m.bench_open(3));
+        assert!(m.act(super::Intent::Bench(3), 1_010).is_empty());
+
+        // 收到回复后立刻恢复可换，不再额外等待 3 秒冷却
+        let _ = m.on_event(EngineEvent::Sent { op: *op, result: Ok(json!({})) }, 1_020, 0.0);
+        assert!(m.bench_open(3));
+        let fx2 = m.act(super::Intent::Bench(3), 1_020);
+        assert!(matches!(fx2.first(), Some(super::Effect::Send { .. })));
     }
 }

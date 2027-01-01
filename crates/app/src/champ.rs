@@ -116,8 +116,7 @@ impl Scene {
         let swaps = board.allies.iter().flat_map(|a| &a.swaps).map(|s| s.id);
         Self {
             trouble: model.trouble(now),
-            bench: session
-                .map(|s| s.bench_champions.iter().map(|b| (b.champion_id, model.bench_open(b.champion_id, now))).collect()),
+            bench: session.map(|s| s.bench_champions.iter().map(|b| (b.champion_id, model.bench_open(b.champion_id))).collect()),
             selected: model.selected(),
             lockable: model.lock_target().is_some(),
             locking: board
@@ -262,7 +261,7 @@ impl ChampSelect {
     /// 备战席一排。不能换的压暗。
     fn bench(&self, fit: Fit, cx: &Context<Self>) -> Option<Div> {
         let store = self.store.read(cx);
-        let (model, now) = (&store.model, store.now());
+        let model = &store.model;
         let bench = &model.session.as_ref().filter(|s| s.bench_enabled)?.bench_champions;
         let holes = BENCH.saturating_sub(bench.len());
         let side = fit.p(62.);
@@ -288,7 +287,7 @@ impl ChampSelect {
             )
             .children(bench.iter().map(|b| {
                 let id = b.champion_id;
-                let open = model.bench_open(id, now);
+                let open = model.bench_open(id);
                 col()
                     .id(("bench", id as u64))
                     .occlude()
