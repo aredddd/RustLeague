@@ -36,9 +36,9 @@ struct Shell {
     want_hidden: bool,
     /// 是否正在退出
     quitting: bool,
-    /// 上一次设定的原生客户端静音目标态
-    ux_audio_muted: bool,
-    /// 静音补扫任务的代次：目标态每切换一次就自增，旧任务看到代次不符即自行退出
+    /// 上一次设定的原生客户端静音目标态与 ux_running（仅在 ux_running 为真时开启 0.5s 补扫，大厅空闲零开销）
+    ux_audio_state: (bool, bool),
+    /// 静音补扫任务的代次：状态切换即自增，旧任务看到代次不符即自行退出
     ux_mute_gen: u64,
     /// Windows 事件驱动原生窗口毫秒级压制器（零 DLL 注入，100% 可逆还原）
     suppressor: UxSuppressor,
@@ -134,7 +134,7 @@ pub fn launch(source: Arc<dyn ProcessSource>, mock: Option<PathBuf>, instance: O
                 (ours, want_mute, model.ux_running, want_suppress, restore_mode)
             };
             watch_dog.set_ours(ours);
-            sync_ux_audio(want_mute, cx);
+            sync_ux_audio(want_mute, ux_running, cx);
             if cx.has_global::<Shell>() {
                 cx.global_mut::<Shell>().suppressor.sync(want_suppress, ux_running, restore_mode);
             }
@@ -162,7 +162,7 @@ pub fn launch(source: Arc<dyn ProcessSource>, mock: Option<PathBuf>, instance: O
         pending_focus: false,
         want_hidden: false,
         quitting: false,
-        ux_audio_muted: false,
+        ux_audio_state: (false, false),
         ux_mute_gen: 0,
         suppressor: UxSuppressor::spawn(),
         bounds: None,
@@ -174,7 +174,7 @@ pub fn launch(source: Arc<dyn ProcessSource>, mock: Option<PathBuf>, instance: O
     cx.observe(&updater, |updater, cx| {
         let (label, enabled) = (updater.read(cx).tray_label(), updater.read(cx).tray_enabled());
         if let Some(item) = &cx.global::<Shell>().tray_update {
-            let _ = item.set_text(label);
+            item.set_text(label);
             item.set_enabled(enabled);
         }
     })
@@ -195,32 +195,36 @@ pub(crate) fn quit_for_update(cx: &mut App) {
 }
 
 /// 同步原生客户端（`LeagueClientUx` / `LeagueClientUxRender`）的 Windows 音量合成器静音态：
-/// 接管期间（含选人、进对局和对局中）持续静音，切回官方、让出或退出时立即恢复。
-/// 官方客户端的音频会话常晚于进程启动几秒才由 CEF 创建，或被重建，所以只静音一次会漏音：
-/// 静音期间每 0.5 秒补扫一次，新出现的会话一露头就静音。
-fn sync_ux_audio(want_mute: bool, cx: &mut App) {
+/// 接管期间（含选人、进对局和对局中）在原生界面进程存活时持续静音，切回官方、让出或退出时立即恢复。
+/// 大厅关闭原生界面进程后自动停掉 0.5 秒补扫，保持空闲零 CPU 占用；原生界面一旦拉起立刻静音并补扫新会话。
+fn sync_ux_audio(want_mute: bool, ux_running: bool, cx: &mut App) {
     const TICK: Duration = Duration::from_millis(500);
     if !cx.has_global::<Shell>() {
         return;
     }
     let shell = cx.global_mut::<Shell>();
-    if shell.ux_audio_muted == want_mute {
+    let target = (want_mute, ux_running);
+    if shell.ux_audio_state == target {
         return;
     }
-    shell.ux_audio_muted = want_mute;
+    let prev_mute = shell.ux_audio_state.0;
+    shell.ux_audio_state = target;
     shell.ux_mute_gen = shell.ux_mute_gen.wrapping_add(1);
     let epoch = shell.ux_mute_gen;
-    cx.background_spawn(async move {
-        crate::ux_audio::set_ux_muted(want_mute);
-    })
-    .detach();
-    if want_mute {
+    let need_immediate = (want_mute && ux_running) || (!want_mute && prev_mute);
+    if need_immediate {
+        cx.background_spawn(async move {
+            crate::ux_audio::set_ux_muted(want_mute);
+        })
+        .detach();
+    }
+    if want_mute && ux_running {
         cx.spawn(async move |cx| {
             loop {
                 cx.background_executor().timer(TICK).await;
                 let keep = cx.update(|cx| {
                     cx.has_global::<Shell>()
-                        && cx.global::<Shell>().ux_audio_muted
+                        && cx.global::<Shell>().ux_audio_state == (true, true)
                         && cx.global::<Shell>().ux_mute_gen == epoch
                         && !cx.global::<Shell>().quitting
                 });
@@ -228,7 +232,7 @@ fn sync_ux_audio(want_mute: bool, cx: &mut App) {
                     break;
                 }
                 cx.background_spawn(async {
-                    crate::ux_audio::set_ux_muted(true);
+                    crate::ux_audio::rescan_ux_muted();
                 })
                 .detach();
             }
@@ -473,7 +477,7 @@ fn quit(kind: QuitKind, cx: &mut App) {
     let shell = cx.global_mut::<Shell>();
     shell.quitting = true;
     shell.want_hidden = true;
-    shell.ux_audio_muted = false;
+    shell.ux_audio_state = (false, false);
     shell.ux_mute_gen = shell.ux_mute_gen.wrapping_add(1);
     shell.tray = None;
     shell.instance = None;
@@ -683,7 +687,7 @@ mod tests {
                 pending_focus: false,
                 want_hidden: false,
                 quitting: false,
-                ux_audio_muted: false,
+                ux_audio_state: (false, false),
                 ux_mute_gen: 0,
                 suppressor: UxSuppressor::noop(),
                 bounds: None,

@@ -375,17 +375,17 @@ impl Root {
         let state = updater.read(cx).state().clone();
         let (title, detail, actions) = match state {
             UpdateState::Available(r) => (
-                format!("发现新版本 v{}", r.version),
-                format!("当前 v{}，点击“立即更新”会下载并自动重启客户端", env!("CARGO_PKG_VERSION")),
+                format!("新版本 v{}", r.version),
+                format!("v{} → v{} · {}", env!("CARGO_PKG_VERSION"), r.version, r.source.label()),
                 true,
             ),
-            UpdateState::Downloading(v) => (format!("正在下载新版本 v{v}…"), "下载并校验需要一点时间，请稍候".to_string(), false),
-            UpdateState::Applying(v) => (format!("正在更新到 v{v}…"), "即将自动重启客户端".to_string(), false),
+            UpdateState::Downloading(v) => (format!("正在下载 v{v}…"), String::new(), false),
+            UpdateState::Applying(v) => (format!("正在更新 v{v}…"), String::new(), false),
             _ => return None,
         };
         let mut bar = row()
             .flex_none()
-            .h(px(46.))
+            .h(px(44.))
             .px(EDGE)
             .gap(px(12.))
             .bg(alpha(ink1(), 0.92))
@@ -393,7 +393,7 @@ impl Root {
             .border_color(alpha(gold(), 0.35))
             .child(div().size(px(7.)).rounded_full().bg(gold()))
             .child(bold(title, px(15.)).text_color(gold_hi()))
-            .child(div().text_size(px(13.)).text_color(fog()).truncate().child(detail))
+            .when(!detail.is_empty(), |d| d.child(div().text_size(px(13.)).text_color(fog()).truncate().child(detail)))
             .child(div().flex_1());
         if actions {
             let install = updater.clone();

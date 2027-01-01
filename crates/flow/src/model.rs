@@ -1750,9 +1750,7 @@ mod tests {
 
     #[test]
     fn suppression_stays_on_through_champ_select_tail_and_game_entry() {
-        let mut m = super::Model::default();
-        m.connected = true;
-        m.phase_known = true;
+        let mut m = super::Model { connected: true, phase_known: true, ..Default::default() };
         m.ux.mode = super::UxMode::Ours;
         for phase in [super::Phase::Lobby, super::Phase::ReadyCheck, super::Phase::ChampSelect] {
             m.phase = phase;

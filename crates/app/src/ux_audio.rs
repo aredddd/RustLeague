@@ -5,7 +5,18 @@
 //! 目的：避免后台原生客户端音乐/音效与 RustLeague 重叠，以及原生 CEF 音频在收起或重启时卡死在单音调循环。
 
 #[cfg(target_os = "windows")]
-pub fn set_ux_muted(muted: bool) {
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
+
+#[cfg(target_os = "windows")]
+static WANT_MUTE: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static AUDIO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn apply_ux_muted(muted: bool, only_if_still_muted: bool) {
     use windows::{
         Win32::{
             Foundation::CloseHandle,
@@ -22,6 +33,11 @@ pub fn set_ux_muted(muted: bool) {
         },
         core::Interface,
     };
+
+    let _guard = AUDIO_LOCK.get_or_init(|| Mutex::new(())).lock().ok();
+    if only_if_still_muted && !WANT_MUTE.load(Ordering::Acquire) {
+        return;
+    }
 
     let pids = {
         let mut found = Vec::new();
@@ -53,11 +69,17 @@ pub fn set_ux_muted(muted: bool) {
             let devices = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
             let device_count = devices.GetCount()?;
             for d in 0..device_count {
+                if only_if_still_muted && !WANT_MUTE.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 let Ok(device) = devices.Item(d) else { continue };
                 let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
                 let Ok(sessions) = manager.GetSessionEnumerator() else { continue };
                 let Ok(count) = sessions.GetCount() else { continue };
                 for i in 0..count {
+                    if only_if_still_muted && !WANT_MUTE.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
                     let Ok(ctrl) = sessions.GetSession(i) else { continue };
                     let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
                     let Ok(pid) = ctrl2.GetProcessId() else { continue };
@@ -77,5 +99,22 @@ pub fn set_ux_muted(muted: bool) {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub fn set_ux_muted(muted: bool) {
+    WANT_MUTE.store(muted, Ordering::SeqCst);
+    apply_ux_muted(muted, muted);
+}
+
+/// 仅在当前仍处于静音目标态时补扫新会话，绝不与切回官方/退出时的恢复音量产生竞态覆盖。
+#[cfg(target_os = "windows")]
+pub fn rescan_ux_muted() {
+    if WANT_MUTE.load(Ordering::Acquire) {
+        apply_ux_muted(true, true);
+    }
+}
+
 #[cfg(not(target_os = "windows"))]
 pub fn set_ux_muted(_muted: bool) {}
+
+#[cfg(not(target_os = "windows"))]
+pub fn rescan_ux_muted() {}

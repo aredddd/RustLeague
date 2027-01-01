@@ -658,11 +658,14 @@ async fn bp_rapid_popups_never_falsely_yield_and_keep_ux_hidden() {
         assert!(!rig.model.ux.yielded, "BP 阶段 {scene} 不应误触发 yielded");
     }
 
-    // 切回官方界面立即停止压制，进对局也停止压制
+    // 切回官方界面立即停止压制，重新接管后即使进入对局也持续隐藏 LeagueClientUx（不碰游戏本体）
     rig.act(Intent::HandBack);
     rig.until("切回官方后停止压制", |m| m.ux.mode == UxMode::Official && !m.should_suppress_ux()).await;
     rig.act(Intent::TakeOver);
     rig.until("重新接管恢复压制", |m| m.ux.mode == UxMode::Ours && m.should_suppress_ux()).await;
     rig.mock.jump("game", true);
-    rig.until("进入对局自动关闭压制不碰游戏", |m| m.phase == Phase::InGame && !m.should_suppress_ux()).await;
+    rig.until("进入对局仍持续压制官方窗口不让其弹出盖住游戏", |m| {
+        m.phase == Phase::InGame && m.should_suppress_ux()
+    })
+    .await;
 }
