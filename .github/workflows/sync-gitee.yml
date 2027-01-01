@@ -1,0 +1,204 @@
+name: Sync to Gitee
+
+# 在 GitHub 仓库 Settings -> Secrets and variables -> Actions 中配置：
+# - 必填 Secret: GITEE_TOKEN（Gitee 私人令牌，需勾选 projects 权限）
+# - 可选 Variable: GITEE_REPO（默认与 GitHub 同名，例如 aredddd/RustLeague）
+# - 可选 Variable: GITEE_USER（默认取 GITEE_REPO 的 owner，例如 aredddd）
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  release:
+    types:
+      - published
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional GitHub Release tag to sync to Gitee (e.g. v0.5.4)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-gitee
+  cancel-in-progress: false
+
+jobs:
+  sync-code:
+    name: Mirror main branch and tags to Gitee
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Gitee token
+        id: check
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          if [ -z "$GITEE_TOKEN" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::GITEE_TOKEN secret is not set; skipping Gitee sync."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.check.outputs.configured == 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Push main branch and tags to Gitee
+        if: steps.check.outputs.configured == 'true'
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_REPO: ${{ vars.GITEE_REPO || github.repository }}
+          GITEE_USER: ${{ vars.GITEE_USER || github.repository_owner }}
+        run: |
+          set -euo pipefail
+          git remote add gitee "https://gitee.com/${GITEE_REPO}.git" || git remote set-url gitee "https://gitee.com/${GITEE_REPO}.git"
+          ASKPASS="$(mktemp)"
+          trap 'rm -f "$ASKPASS"' EXIT
+          cat > "$ASKPASS" <<'EOF'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' "$GITEE_USER" ;;
+            *) printf '%s\n' "$GITEE_TOKEN" ;;
+          esac
+          EOF
+          chmod 700 "$ASKPASS"
+          export GIT_ASKPASS="$ASKPASS"
+          export GIT_TERMINAL_PROMPT=0
+          if git show-ref --verify --quiet refs/remotes/origin/main; then
+            git push gitee refs/remotes/origin/main:refs/heads/main --force
+          fi
+          git push gitee --tags --force
+
+  sync-release:
+    name: Sync GitHub Release and assets to Gitee
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    needs: sync-code
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Gitee token
+        id: check
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          if [ -z "$GITEE_TOKEN" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::GITEE_TOKEN secret is not set; skipping Gitee release sync."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve release metadata and download assets
+        if: steps.check.outputs.configured == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          gh release view "$TAG_NAME" --repo "${{ github.repository }}" --json tagName,name,body,isPrerelease > release-meta.json
+          gh release download "$TAG_NAME" --repo "${{ github.repository }}" --dir release-assets || true
+          ls -la release-assets
+
+      - name: Create or update Gitee Release and upload assets
+        if: steps.check.outputs.configured == 'true'
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_REPO: ${{ vars.GITEE_REPO || github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, sys, urllib.error, urllib.parse, urllib.request
+
+          token = os.environ["GITEE_TOKEN"]
+          repo = os.environ["GITEE_REPO"]
+          meta = json.loads(pathlib.Path("release-meta.json").read_text(encoding="utf-8"))
+          tag = meta["tagName"]
+          name = meta.get("name") or tag
+          body = meta.get("body") or f"Synced from GitHub Release {tag}"
+          prerelease = bool(meta.get("isPrerelease", False))
+          api = f"https://gitee.com/api/v5/repos/{repo}/releases"
+
+          def request_json(method, url, payload=None):
+              data = None
+              headers = {"Accept": "application/json", "User-Agent": "RustLeague-Sync"}
+              if payload is not None:
+                  data = json.dumps(payload).encode("utf-8")
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      return resp.status, json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode("utf-8", errors="replace")
+
+          encoded_tag = urllib.parse.quote(tag, safe="")
+          status, existing = request_json("GET", f"{api}/tags/{encoded_tag}?access_token={urllib.parse.quote(token, safe='')}")
+          if status == 200 and isinstance(existing, dict) and existing.get("id"):
+              release_id = existing["id"]
+              print(f"Reusing existing Gitee release id={release_id} for {tag}")
+          else:
+              status, created = request_json(
+                  "POST",
+                  api,
+                  {
+                      "access_token": token,
+                      "tag_name": tag,
+                      "name": name,
+                      "body": body,
+                      "prerelease": prerelease,
+                      "target_commitish": "main",
+                  },
+              )
+              if status not in (200, 201) or not isinstance(created, dict) or not created.get("id"):
+                  print(f"Failed to create Gitee release ({status}): {created}", file=sys.stderr)
+                  sys.exit(1)
+              release_id = created["id"]
+              print(f"Created Gitee release id={release_id} for {tag}")
+
+          # 列出已有附件避免重复上传
+          status, attached = request_json(
+              "GET",
+              f"{api}/{release_id}/attach_files?access_token={urllib.parse.quote(token, safe='')}&page=1&per_page=100",
+          )
+          existing_names = set()
+          if status == 200 and isinstance(attached, list):
+              for item in attached:
+                  if isinstance(item, dict) and item.get("name"):
+                      existing_names.add(item["name"])
+
+          assets_dir = pathlib.Path("release-assets")
+          for asset in sorted(assets_dir.iterdir()):
+              if not asset.is_file():
+                  continue
+              if asset.name in existing_names:
+                  print(f"Skipping already attached asset: {asset.name}")
+                  continue
+              print(f"Uploading {asset.name} to Gitee release {release_id}...")
+              proc = subprocess.run(
+                  [
+                      "curl",
+                      "-fsS",
+                      "-X",
+                      "POST",
+                      f"{api}/{release_id}/attach_files",
+                      "-F",
+                      f"access_token={token}",
+                      "-F",
+                      f"file=@{asset}",
+                  ],
+                  capture_output=True,
+                  text=True,
+              )
+              if proc.returncode != 0:
+                  print(f"Failed to upload {asset.name}: {proc.stderr}", file=sys.stderr)
+                  sys.exit(1)
+              print(f"Uploaded {asset.name}")
+          PY

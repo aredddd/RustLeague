@@ -76,10 +76,27 @@ pub fn queue(id: i64) -> &'static str {
         450 => "大乱斗",
         480 | 490 => "快速",
         900 | 1900 => "无限火力",
+        1090 => "云顶之弈",
+        1100 => "云顶排位",
+        1130 => "狂暴模式",
+        1160 => "云顶双人",
+        1220 => "发条鸟试炼",
         1700 | 1750 => "斗魂竞技场",
         2300 => "神木之门",
         2400 => "海克斯大乱斗",
         _ => "其他模式",
+    }
+}
+
+/// 排位队列对应的段位类型。
+pub fn rank_queue(queue_id: i64) -> &'static str {
+    match queue_id {
+        420 => "RANKED_SOLO_5x5",
+        440 => "RANKED_FLEX_SR",
+        1100 => "RANKED_TFT",
+        1130 => "RANKED_TFT_TURBO",
+        1160 => "RANKED_TFT_DOUBLE_UP",
+        _ => "",
     }
 }
 
@@ -114,7 +131,7 @@ pub fn presence(availability: &str, game: &str) -> (&'static str, bool) {
     match (availability, game) {
         ("offline", _) => ("离线", false),
         ("mobile", _) => ("手机在线", false),
-        (_, "inGame") => ("游戏中", false),
+        (_, "inGame" | "inProgress") => ("游戏中", false),
         (_, "championSelect") => ("选人中", false),
         (_, "inQueue") => ("排队中", false),
         (_, g) if g.starts_with("hosting") => ("组队中", true),
@@ -122,6 +139,17 @@ pub fn presence(availability: &str, game: &str) -> (&'static str, bool) {
         ("dnd", _) => ("忙碌", true),
         _ => ("在线", true),
     }
+}
+
+/// 好友当前对局已进行的时长（分钟），避免每秒高频重绘。
+pub fn elapsed_minutes(started_ms: i64, now_ms: i64) -> Option<String> {
+    let diff = now_ms - started_ms;
+    // 超过 6 小时通常是客户端遗留的旧时间戳，忽略
+    if !(0..=6 * 3_600_000).contains(&diff) {
+        return None;
+    }
+    let minutes = diff / 60_000;
+    Some(if minutes == 0 { "<1 分钟".into() } else { format!("{minutes} 分钟") })
 }
 
 pub fn restriction(code: &str) -> &'static str {
@@ -157,6 +185,11 @@ mod tests {
         assert_eq!(percent(0.5234), "52.3%");
         assert_eq!([games(812), games(12_340), games(2_345_678)], ["812 场", "1.2 万场", "234 万场"]);
         assert_eq!(ago(0, 3 * 3_600_000), "3 小时前");
+        assert_eq!(elapsed_minutes(10_000, 35_000).as_deref(), Some("<1 分钟"));
+        assert_eq!(elapsed_minutes(0, 14 * 60_000).as_deref(), Some("14 分钟"));
+        assert_eq!(elapsed_minutes(0, 9 * 3_600_000), None);
+        assert_eq!(rank_queue(1100), "RANKED_TFT");
+        assert_eq!(queue(1100), "云顶排位");
     }
 }
 

@@ -75,6 +75,11 @@ pub fn from_game(game: &Game, me: &Summoner) -> Vec<Side> {
     sides
 }
 
+fn eog_champion_level(p: &lcu::types::EogPlayer) -> i64 {
+    let stat = p.stat("LEVEL");
+    if stat > 0 { stat } else { p.stat("CHAMP_LEVEL") }
+}
+
 pub fn from_eog(eog: &EndOfGame) -> Vec<Side> {
     let mut sides: Vec<Side> = eog
         .teams
@@ -88,7 +93,7 @@ pub fn from_eog(eog: &EndOfGame) -> Vec<Side> {
                 .map(|p| Line {
                     champion: p.champion_id,
                     puuid: String::new(),
-                    level: p.level.max(p.stat("LEVEL")),
+                    level: eog_champion_level(p),
                     name: p.display_name().to_string(),
                     me: p.is_local_player || (p.summoner_id != 0 && p.summoner_id == eog.local_player.summoner_id),
                     kda: [p.stat("CHAMPIONS_KILLED"), p.stat("NUM_DEATHS"), p.stat("ASSISTS")],
@@ -180,8 +185,8 @@ fn line(store: &Store, l: &Line, tint: Rgba, top: i64, compact: bool, open: Opti
         .gap(pick(8., 12.))
         .rounded(RADIUS_S)
         .bg(if l.me { alpha(tint, 0.24) } else { alpha(ink0(), 0.8) })
-        .child(
-            div().relative().child(champion(store, l.champion, px(34.))).child(
+        .child(div().relative().child(champion(store, l.champion, px(34.))).when(l.level > 0, |d| {
+            d.child(
                 div()
                     .absolute()
                     .right(px(-4.))
@@ -192,8 +197,8 @@ fn line(store: &Store, l: &Line, tint: Rgba, top: i64, compact: bool, open: Opti
                     .text_size(px(10.))
                     .text_color(fog())
                     .child(l.level.to_string()),
-            ),
-        )
+            )
+        }))
         .child(col().gap(px(2.)).children(l.spells.iter().map(|&s| spell(store, s, px(16.)).rounded(px(3.)))))
         .child(
             col()
@@ -289,5 +294,26 @@ mod tests {
         let sides = from_eog(&eog);
         assert!(sides[0].ours && sides[0].won);
         assert_eq!(sides[0].lines[0].kda, [3, 0, 0]);
+    }
+
+    #[test]
+    fn eog_uses_in_game_champion_level_not_summoner_level() {
+        let eog: EndOfGame = serde_json::from_value(serde_json::json!({ "teams": [
+            {
+                "teamId": 100,
+                "isPlayerTeam": true,
+                "isWinningTeam": true,
+                "players": [
+                    { "championId": 157, "level": 438, "stats": { "LEVEL": 17 } },
+                    { "championId": 238, "level": 512, "stats": { "LEVEL": "16" } },
+                    { "championId": 11, "level": 286, "stats": {} }
+                ]
+            }
+        ]}))
+        .unwrap();
+        let sides = from_eog(&eog);
+        assert_eq!(sides[0].lines[0].level, 17);
+        assert_eq!(sides[0].lines[1].level, 16);
+        assert_eq!(sides[0].lines[2].level, 0, "缺局内等级时绝不能退回显示召唤师等级");
     }
 }

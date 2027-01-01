@@ -171,7 +171,6 @@ async fn whole_game_never_fights_the_official_ui() {
     rig.act(Intent::Lock);
     rig.until("最后调整", |m| m.board.as_ref().is_some_and(|b| b.stage == Stage::Finalizing)).await;
     rig.until("进入游戏", |m| m.phase == Phase::InGame).await;
-    assert!(rig.mock.ux_visible(), "选人末尾它又出来，不再动它");
     rig.until("点赞步骤", |m| m.honor_step.is_some()).await;
     rig.act(Intent::SkipHonor);
     rig.until("结算", |m| m.phase == Phase::EndOfGame).await;
@@ -180,7 +179,7 @@ async fn whole_game_never_fights_the_official_ui() {
     assert!(rig.mock.kills().iter().all(|p| matches!(*p, "None" | "Lobby")), "{:?}", rig.mock.kills());
     assert_eq!(rig.mock.kills().len(), 2);
     let tucked = rig.sent("ux-minimize");
-    assert!((1..=4).contains(&tucked), "就位确认、选人、轮到我选、结算各最多一次：{tucked}");
+    assert!((1..=6).contains(&tucked), "就位确认、选人、轮到我选、最后调整、结算都只收起不关闭：{tucked}");
 }
 
 /// 主人真机反馈：轮到自己选英雄时官方界面又弹出来。每次都要收回去，选人里一次都不能关。
@@ -500,4 +499,173 @@ async fn refused_message_is_reported_in_chinese_and_not_resent() {
     assert_eq!(rig.model.toasts.last().unwrap().text, "发送消息失败：客户端没有接受");
     rig.idle(500).await;
     assert_eq!(rig.sent("/messages"), 1, "失败后不自动重发");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn practice_tool_bots_and_team_switch() {
+    let mut rig = Rig::new("practice", fast(5.0)).await;
+    rig.until("登录数据", |m| m.me.is_some() && !m.queues.is_empty()).await;
+    rig.act(Intent::CreatePractice);
+    rig.until("训练模式房间", |m| {
+        m.phase == Phase::Lobby
+            && m.lobby.as_ref().is_some_and(|l| l.game_config.is_custom && l.game_config.game_mode == "PRACTICETOOL")
+    })
+    .await;
+    rig.act(Intent::AddBot { team: 200, champion: 1 });
+    rig.until("红队已加电脑", |m| m.lobby.as_ref().is_some_and(|l| l.game_config.custom_team200.len() == 1)).await;
+    let bot_name = rig.model.lobby.as_ref().unwrap().game_config.custom_team200[0].summoner_internal_name.clone();
+    rig.act(Intent::SwitchTeams);
+    rig.until("已换到红队", |m| m.lobby.as_ref().is_some_and(|l| l.game_config.custom_team100.is_empty())).await;
+    rig.act(Intent::RemoveBot(bot_name));
+    rig.until("电脑已移除", |m| m.lobby.as_ref().is_some_and(|l| l.game_config.custom_team200.len() == 1)).await;
+    rig.act(Intent::StartCustom);
+    rig.until("训练模式选人", |m| m.session.is_some()).await;
+    assert!(rig.model.toasts.is_empty(), "{:?}", rig.model.toasts);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tft_queue_skips_champ_select_straight_to_game() {
+    let mut rig = Rig::new("tft", fast(6.0)).await;
+    rig.until("登录数据", |m| m.me.is_some() && !m.queues.is_empty()).await;
+    rig.act(Intent::CreateQueue(1100));
+    rig.until("云顶排位房间", |m| {
+        m.phase == Phase::Lobby && m.lobby.as_ref().is_some_and(|l| l.game_config.queue_id == 1100)
+    })
+    .await;
+    rig.act(Intent::StartSearch);
+    rig.until("就位确认", |m| m.phase == Phase::ReadyCheck && m.ready.is_some()).await;
+    rig.act(Intent::Accept);
+    rig.until("直接进云顶对局", |m| m.phase == Phase::InGame).await;
+    assert!(rig.model.board.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mythic_chroma_child_skin_can_be_selected() {
+    let mut rig = Rig::new("chroma", fast(4.0)).await;
+    rig.reach_lobby().await;
+    rig.mock.jump("final", true);
+    rig.until("皮肤清单到位", |m| !m.skins.is_empty()).await;
+    let child_id = rig
+        .model
+        .skins
+        .iter()
+        .flat_map(|s| &s.child_skins)
+        .find(|c| c.is_usable())
+        .map(|c| c.id)
+        .expect("模拟皮肤应含可用炫彩/臻彩");
+    rig.idle(600).await;
+    rig.act(Intent::Skin(child_id));
+    rig.until("已选上臻彩或炫彩", |m| m.board.as_ref().and_then(|b| b.me()).is_some_and(|s| s.skin == child_id)).await;
+    assert!(rig.model.toasts.is_empty(), "{:?}", rig.model.toasts);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ready_check_tucks_official_ux_promptly_and_keeps_focus() {
+    let mut rig = Rig::new("ready-ux", Script { native: true, ..fast(2.0) }).await;
+    rig.until("大厅关掉官方界面", |m| m.connected && m.ux.mode == UxMode::Ours && !m.ux_running).await;
+    rig.reach_lobby().await;
+    rig.effects.clear();
+    rig.mock.jump("ready", false);
+    rig.until("就位确认", |m| m.phase == Phase::ReadyCheck && m.ready.is_some()).await;
+    rig.idle(1_200).await;
+    assert!(!rig.mock.ux_visible(), "匹配确认期间弹出的官方界面应被快速收起");
+    let focus_shows = rig.effects.iter().filter(|e| matches!(e, Effect::Show { focus: true })).count();
+    assert_eq!(focus_shows, 1, "只应进入就位确认时聚焦一次，不能反复抢焦点：{focus_shows}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quit_client_only_works_outside_game() {
+    let mut rig = Rig::new("quit-client", fast(5.0)).await;
+    rig.reach_lobby().await;
+    rig.mock.jump("game", true);
+    rig.until("对局中", |m| m.phase == Phase::InGame).await;
+    rig.act(Intent::QuitClient);
+    rig.idle(300).await;
+    assert_eq!(rig.sent("process-control/v1/process/quit"), 0, "对局中绝不请求退出官方客户端");
+    rig.mock.jump("eog", true);
+    rig.until("结算", |m| m.phase == Phase::EndOfGame).await;
+    rig.act(Intent::QuitClient);
+    rig.until("已请求官方客户端退出", |m| m.ops.state(OpKey::QuitClient) == Some(&OpState::Done)).await;
+    assert_eq!(rig.sent("process-control/v1/process/quit"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tft_cosmetics_load_and_switch_via_loadouts() {
+    let mut rig = Rig::new("tft-cosmetics", fast(5.0)).await;
+    rig.until("登录数据", |m| m.me.is_some() && !m.queues.is_empty()).await;
+    rig.act(Intent::CreateQueue(1100));
+    rig.until("云顶装扮就绪", |m| {
+        m.tft.has_account_loadout()
+            && m.tft.selected(flow::TftSlot::Companion) == Some(30002)
+            && m.tft.owned_items(flow::TftSlot::Companion).len() == 6
+            && m.tft.owned_items(flow::TftSlot::MapSkin).len() == 4
+            && m.tft.owned_items(flow::TftSlot::DamageSkin).len() == 4
+    })
+    .await;
+    // 未拥有的装扮绝不混入列表
+    assert!(!rig.model.tft.owned_items(flow::TftSlot::Companion).iter().any(|c| c.item_id == 30099));
+
+    rig.act(Intent::EquipTft { slot: flow::TftSlot::Companion, item_id: 30004 });
+    rig.act(Intent::EquipTft { slot: flow::TftSlot::MapSkin, item_id: 1003 });
+    rig.act(Intent::EquipTft { slot: flow::TftSlot::DamageSkin, item_id: 2003 });
+    rig.until("三项装扮全部切换完成", |m| {
+        m.tft.selected(flow::TftSlot::Companion) == Some(30004)
+            && m.tft.selected(flow::TftSlot::MapSkin) == Some(1003)
+            && m.tft.selected(flow::TftSlot::DamageSkin) == Some(2003)
+    })
+    .await;
+    assert_eq!(rig.sent("/lol-loadouts/v4/loadouts/tft-account-loadout-1"), 3);
+    let last_body = rig.mock.bodies("/lol-loadouts/v4/loadouts/tft-account-loadout-1").pop().expect("应有 loadout 请求体");
+    assert_eq!(last_body["loadout"]["EMOTE_WHEEL_TOP"]["itemId"], 888, "切换云顶装扮不得误清其他槽位");
+    assert!(rig.model.toasts.is_empty(), "{:?}", rig.model.toasts);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tft_cosmetics_falls_back_to_selection_endpoint_when_loadouts_rejected() {
+    let mut rig = Rig::new("tft-fallback", fast(5.0)).await;
+    rig.until("登录数据", |m| m.me.is_some() && !m.queues.is_empty()).await;
+    rig.act(Intent::CreateQueue(1100));
+    rig.until("云顶装扮就绪", |m| m.tft.has_account_loadout() && m.tft.selected(flow::TftSlot::Companion) == Some(30002)).await;
+
+    rig.mock.fault("/lol-loadouts/v4/loadouts/", FaultKind::Reject);
+    rig.act(Intent::EquipTft { slot: flow::TftSlot::Companion, item_id: 30005 });
+    rig.until("降级到 selection 接口切换成功", |m| m.tft.selected(flow::TftSlot::Companion) == Some(30005)).await;
+    assert_eq!(rig.sent("/lol-loadouts/v4/loadouts/tft-account-loadout-1"), 1);
+    assert_eq!(rig.sent("/lol-cosmetics/v1/selection/companion"), 1);
+    assert!(rig.model.toasts.is_empty(), "自动降级成功时不应弹失败提示：{:?}", rig.model.toasts);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bp_rapid_popups_never_falsely_yield_and_keep_ux_hidden() {
+    let mut rig = Rig::new("bp-suppress", Script { native: true, ..fast(2.0) }).await;
+    rig.until("大厅接管完成", |m| m.connected && m.ux.mode == UxMode::Ours && !m.ux_running).await;
+    rig.reach_lobby().await;
+
+    rig.mock.jump("ready", false);
+    rig.until("就位确认激活压制", |m| m.phase == Phase::ReadyCheck && m.should_suppress_ux()).await;
+    rig.idle(900).await;
+    assert!(!rig.mock.ux_visible(), "匹配确认弹出应被收起");
+
+    // 连续模拟 BP 多个节点（ban / pick / final）反复弹出原生窗口
+    for scene in ["ban", "pick", "final"] {
+        rig.mock.jump(scene, true);
+        rig.until("BP 阶段持续压制且不误判 yielded", |m| {
+            m.phase == Phase::ChampSelect && m.should_suppress_ux() && !m.ux.yielded
+        })
+        .await;
+        rig.idle(900).await;
+        assert!(!rig.mock.ux_visible(), "BP 阶段 {scene} 原生窗口应已收起");
+        assert!(!rig.model.ux.yielded, "BP 阶段 {scene} 不应误触发 yielded");
+    }
+
+    // 切回官方界面立即停止压制，重新接管后即使进入对局也持续隐藏 LeagueClientUx（不碰游戏本体）
+    rig.act(Intent::HandBack);
+    rig.until("切回官方后停止压制", |m| m.ux.mode == UxMode::Official && !m.should_suppress_ux()).await;
+    rig.act(Intent::TakeOver);
+    rig.until("重新接管恢复压制", |m| m.ux.mode == UxMode::Ours && m.should_suppress_ux()).await;
+    rig.mock.jump("game", true);
+    rig.until("进入对局仍持续压制官方窗口不让其弹出盖住游戏", |m| {
+        m.phase == Phase::InGame && m.should_suppress_ux()
+    })
+    .await;
 }

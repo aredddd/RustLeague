@@ -8,6 +8,7 @@ pub mod model;
 pub mod ops;
 pub mod room;
 pub mod runes;
+pub mod tft;
 pub mod ux;
 
 pub use champ::{Board, Form, Seat, Stage, SwapKind};
@@ -17,6 +18,7 @@ pub use model::{Effect, Intent, Model, Phase, Toast, ToastKind, wanted};
 pub use ops::{OpKey, OpState, Ops};
 pub use room::Hall;
 pub use runes::RuneDraft;
+pub use tft::{TftLoadout, TftSlot};
 pub use ux::{UxGuard, UxMode};
 
 /// 单调时钟毫秒。与墙上时间分开，避免系统改时间影响倒计时。

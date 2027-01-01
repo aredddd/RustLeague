@@ -210,6 +210,25 @@ impl World {
             "/lol-perks/v1/inventory".into(),
             json!({ "canAddCustomPage": true, "ownedPageCount": 5, "customPageCount": 3 }),
         );
+        world.res.insert(
+            "/lol-loadouts/v4/loadouts/scope/account".into(),
+            json!([{
+                "id": "tft-account-loadout-1",
+                "name": "TFT_ACCOUNT_LOADOUT",
+                "scope": "ACCOUNT",
+                "loadout": {
+                    "COMPANION_SLOT": { "itemId": 30002, "inventoryType": "COMPANION", "contentId": "tft-comp-2" },
+                    "TFT_MAP_SKIN_SLOT": { "itemId": 1001, "inventoryType": "TFT_MAP_SKIN", "contentId": "tft-map-1" },
+                    "TFT_DAMAGE_SKIN_SLOT": { "itemId": 2001, "inventoryType": "TFT_DAMAGE_SKIN", "contentId": "tft-boom-1" },
+                    "EMOTE_WHEEL_TOP": { "itemId": 888, "inventoryType": "EMOTE" }
+                }
+            }]),
+        );
+        world.res.insert("/lol-cosmetics/v1/selection/companion".into(), json!({ "itemId": 30002, "contentId": "tft-comp-2" }));
+        world.res.insert("/lol-cosmetics/v1/selection/tft-map-skin".into(), json!({ "itemId": 1001, "contentId": "tft-map-1" }));
+        world
+            .res
+            .insert("/lol-cosmetics/v1/selection/tft-damage-skin".into(), json!({ "itemId": 2001, "contentId": "tft-boom-1" }));
         world.sync_pages();
         world.sync_history();
         world.out.clear();
@@ -396,7 +415,13 @@ impl World {
             self.ready = None;
             self.del("/lol-matchmaking/v1/ready-check");
             self.del("/lol-matchmaking/v1/search");
-            self.begin_draft(now, false);
+            let tft = self.res.get("/lol-lobby/v2/lobby").is_some_and(|l| l["gameConfig"]["gameMode"] == "TFT");
+            if tft {
+                self.set_phase("GameStart");
+                self.until = Some(now + self.secs(1.5));
+            } else {
+                self.begin_draft(now, false);
+            }
         } else if r.mine == "Declined" || now >= r.ends {
             self.ready = None;
             self.del("/lol-matchmaking/v1/ready-check");
@@ -933,15 +958,48 @@ impl World {
         if champion <= 0 {
             return;
         }
+        let all_chromas = data::chromas();
         let skins: Vec<Value> = data::skins()
             .into_iter()
             .filter(|(id, _)| id / 1000 == champion)
             .take(9)
             .enumerate()
             .map(|(i, (id, name))| {
+                let mut children: Vec<Value> = all_chromas
+                    .iter()
+                    .filter(|(_, _, base)| *base == id)
+                    .enumerate()
+                    .map(|(ci, (cid, cname, _))| {
+                        let mythic = ci == 0;
+                        json!({
+                            "id": cid, "name": if mythic { format!("{cname} 臻彩") } else { cname.clone() },
+                            "shortName": if mythic { format!("{cname} 臻彩") } else { cname.clone() },
+                            "unlocked": i < 5 && ci < 3, "disabled": false,
+                            "ownership": { "owned": i < 5 && ci < 3 },
+                            "colors": if mythic { json!(["#F0C665", "#9B59B6"]) } else { json!(["#57B9E6", "#1D2935"]) },
+                            "chromaPreviewPath": format!("/lol-game-data/assets/ASSETS/Chroma/{cid}.png"),
+                            "splashPath": if mythic { data::art_path(id, "centered") } else { String::new() },
+                            "tilePath": if mythic { data::art_path(id, "tile") } else { String::new() }
+                        })
+                    })
+                    .collect();
+                // 保证皮肤 1 至少有一款模拟臻彩与一款炫彩，方便离线验证与测试
+                if i == 1 && children.is_empty() {
+                    let cid = id + 50;
+                    children.push(json!({
+                        "id": cid, "name": format!("{name} 臻彩"), "shortName": format!("{name} 臻彩"),
+                        "unlocked": false, "disabled": false,
+                        "ownership": { "owned": true },
+                        "colors": ["#F0C665", "#9B59B6"],
+                        "chromaPreviewPath": "",
+                        "splashPath": data::art_path(id, "centered"),
+                        "tilePath": data::art_path(id, "tile")
+                    }));
+                }
                 json!({
                     "id": id, "championId": champion, "name": name, "isBase": i == 0, "unlocked": i < 5, "disabled": false,
-                    "splashPath": data::art_path(id, "centered"), "tilePath": data::art_path(id, "tile"), "childSkins": []
+                    "ownership": { "owned": i < 5 },
+                    "splashPath": data::art_path(id, "centered"), "tilePath": data::art_path(id, "tile"), "childSkins": children
                 })
             })
             .collect();
@@ -966,11 +1024,13 @@ impl World {
                 .map(|(p, i)| {
                     let s = &p["stats"];
                     let items: Vec<Value> = (0..7).map(|n| s[format!("item{n}")].clone()).collect();
+                    let pid = p["participantId"].as_i64().unwrap_or(1);
                     json!({
                         "championId": p["championId"], "riotIdGameName": i["player"]["gameName"], "riotIdTagLine": i["player"]["tagLine"],
-                        "isLocalPlayer": p["participantId"] == 1, "items": items, "spell1Id": p["spell1Id"], "spell2Id": p["spell2Id"], "level": s["champLevel"],
+                        "isLocalPlayer": pid == 1, "items": items, "spell1Id": p["spell1Id"], "spell2Id": p["spell2Id"], "level": 310 + pid * 17,
                         "leaver": false, "summonerId": i["player"]["summonerId"],
                         "stats": {
+                            "LEVEL": s["champLevel"],
                             "CHAMPIONS_KILLED": s["kills"], "NUM_DEATHS": s["deaths"], "ASSISTS": s["assists"], "GOLD_EARNED": s["goldEarned"],
                             "MINIONS_KILLED": s["totalMinionsKilled"], "NEUTRAL_MINIONS_KILLED": s["neutralMinionsKilled"],
                             "TOTAL_DAMAGE_DEALT_TO_CHAMPIONS": s["totalDamageDealtToChampions"], "TOTAL_DAMAGE_TAKEN": s["totalDamageTaken"], "VISION_SCORE": s["visionScore"]
@@ -1063,12 +1123,15 @@ impl World {
             return fail(400, "QUEUE_NOT_AVAILABLE");
         }
         let info = info.unwrap_or_default();
+        let cfg = &body["customGameLobby"]["configuration"];
+        let game_mode = if custom { cfg["gameMode"].clone() } else { info["gameMode"].clone() };
+        let map_id = if custom { cfg["mapId"].clone() } else { info["mapId"].clone() };
         let me = Self::member(ME, true);
         let lobby = json!({
             "partyId": "party-1", "partyType": "open", "canStartActivity": true, "multiUserChatId": "", "invitations": [], "restrictions": null, "warnings": null,
             "localMember": me, "members": [me],
             "gameConfig": {
-                "queueId": if custom { 0 } else { queue }, "gameMode": info["gameMode"], "mapId": info["mapId"], "isCustom": custom,
+                "queueId": if custom { 0 } else { queue }, "gameMode": game_mode, "mapId": map_id, "isCustom": custom,
                 "maxLobbySize": if custom { json!(10) } else { info["maximumParticipantListSize"].clone() }, "maxTeamSize": 5,
                 "showPositionSelector": info["showPositionSelector"], "customLobbyName": body["customGameLobby"]["lobbyName"],
                 "customTeam100": if custom { json!([me]) } else { json!([]) }, "customTeam200": []
@@ -1117,6 +1180,11 @@ impl World {
                 self.ux_change = Some((now + self.secs(1.0), true));
                 NO_CONTENT
             }
+            ("POST", ["process-control", "v1", "process", "quit"]) => {
+                self.ux_alive = false;
+                self.ux_visible = false;
+                NO_CONTENT
+            }
             ("POST", ["lol-lobby", "v2", "lobby"]) => self.create_lobby(body),
             ("DELETE", ["lol-lobby", "v2", "lobby"]) => {
                 self.match_at = None;
@@ -1140,6 +1208,52 @@ impl World {
                 }
                 self.set("/lol-lobby/v2/lobby", lobby);
                 (201, Value::Null)
+            }
+            ("PUT", ["lol-loadouts", "v4", "loadouts", id]) => {
+                let mut list = self
+                    .res
+                    .get("/lol-loadouts/v4/loadouts/scope/account")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut updated = body.clone();
+                updated["id"] = json!(id);
+                if let Some(slot) = list.iter_mut().find(|entry| entry["id"].as_str() == Some(*id)) {
+                    *slot = updated.clone();
+                } else {
+                    list.push(updated.clone());
+                }
+                self.set("/lol-loadouts/v4/loadouts/scope/account", Value::Array(list));
+                for (slot_key, uri) in [
+                    ("COMPANION_SLOT", "/lol-cosmetics/v1/selection/companion"),
+                    ("TFT_MAP_SKIN_SLOT", "/lol-cosmetics/v1/selection/tft-map-skin"),
+                    ("TFT_DAMAGE_SKIN_SLOT", "/lol-cosmetics/v1/selection/tft-damage-skin"),
+                ] {
+                    if let Some(item_id) = updated["loadout"][slot_key]["itemId"].as_i64() {
+                        self.set(uri, json!({ "itemId": item_id }));
+                    }
+                }
+                (200, updated)
+            }
+            ("PUT", ["lol-cosmetics", "v1", "selection", kind @ ("companion" | "tft-map-skin" | "tft-damage-skin")]) => {
+                let item_id = body.as_i64().or_else(|| body["itemId"].as_i64()).unwrap_or(0);
+                if item_id <= 0 {
+                    return fail(400, "INVALID_ITEM_ID");
+                }
+                let uri = format!("/lol-cosmetics/v1/selection/{kind}");
+                self.set(&uri, json!({ "itemId": item_id }));
+                let (slot_key, inv_type) = match *kind {
+                    "companion" => ("COMPANION_SLOT", "COMPANION"),
+                    "tft-map-skin" => ("TFT_MAP_SKIN_SLOT", "TFT_MAP_SKIN"),
+                    _ => ("TFT_DAMAGE_SKIN_SLOT", "TFT_DAMAGE_SKIN"),
+                };
+                if let Some(mut list) = self.res.get("/lol-loadouts/v4/loadouts/scope/account").and_then(Value::as_array).cloned()
+                    && let Some(first) = list.first_mut()
+                {
+                    first["loadout"][slot_key] = json!({ "itemId": item_id, "inventoryType": inv_type });
+                    self.set("/lol-loadouts/v4/loadouts/scope/account", Value::Array(list));
+                }
+                NO_CONTENT
             }
             ("POST", ["lol-lobby", "v2", "lobby", "invitations"]) => {
                 let Some(mut lobby) = self.res.get("/lol-lobby/v2/lobby").cloned() else { return fail(404, "LOBBY_NOT_FOUND") };
@@ -1187,6 +1301,55 @@ impl World {
                 self.stop_search();
                 NO_CONTENT
             }
+            ("POST", ["lol-lobby", "v1", "lobby", "custom", "bots"]) => {
+                let Some(mut lobby) = self.res.get("/lol-lobby/v2/lobby").cloned() else { return fail(404, "LOBBY_NOT_FOUND") };
+                let team = if body["teamId"] == "200" { "customTeam200" } else { "customTeam100" };
+                let champ = body["championId"].as_i64().unwrap_or(1);
+                let diff = body["botDifficulty"].as_str().unwrap_or("MEDIUM");
+                self.serial += 1;
+                let internal = format!("bot_{}_{}", champ, self.serial);
+                let bot = json!({
+                    "summonerId": 0, "puuid": "", "summonerName": "", "summonerInternalName": internal,
+                    "summonerLevel": 0, "summonerIconId": 0, "isLeader": false, "isBot": true,
+                    "botChampionId": champ, "botDifficulty": diff, "botId": internal, "ready": true,
+                    "allowedInviteOthers": false, "allowedKickOthers": false, "allowedStartActivity": false
+                });
+                if let Some(list) = lobby["gameConfig"][team].as_array_mut()
+                    && list.len() < 5
+                {
+                    list.push(bot);
+                }
+                self.set("/lol-lobby/v2/lobby", lobby);
+                NO_CONTENT
+            }
+            ("DELETE", ["lol-lobby", "v1", "lobby", "custom", "bots", internal]) => {
+                let Some(mut lobby) = self.res.get("/lol-lobby/v2/lobby").cloned() else { return fail(404, "LOBBY_NOT_FOUND") };
+                for key in ["customTeam100", "customTeam200"] {
+                    if let Some(list) = lobby["gameConfig"][key].as_array_mut() {
+                        list.retain(|m| m["summonerInternalName"] != *internal);
+                    }
+                }
+                self.set("/lol-lobby/v2/lobby", lobby);
+                NO_CONTENT
+            }
+            ("POST", ["lol-lobby", "v1", "lobby", "custom", "switch-teams"]) => {
+                let Some(mut lobby) = self.res.get("/lol-lobby/v2/lobby").cloned() else { return fail(404, "LOBBY_NOT_FOUND") };
+                let me = lobby["localMember"].clone();
+                let in1 = lobby["gameConfig"]["customTeam100"]
+                    .as_array()
+                    .is_some_and(|l| l.iter().any(|m| m["summonerId"] == ME && m["isBot"] != true));
+                let (from, to) = if in1 { ("customTeam100", "customTeam200") } else { ("customTeam200", "customTeam100") };
+                if let Some(list) = lobby["gameConfig"][from].as_array_mut() {
+                    list.retain(|m| !(m["summonerId"] == ME && m["isBot"] != true));
+                }
+                if let Some(list) = lobby["gameConfig"][to].as_array_mut()
+                    && list.len() < 5
+                {
+                    list.push(me);
+                }
+                self.set("/lol-lobby/v2/lobby", lobby);
+                NO_CONTENT
+            }
             ("POST", ["lol-lobby", "v1", "lobby", "custom", "start-champ-select"]) => {
                 self.begin_draft(now, true);
                 (200, json!({ "success": true }))
@@ -1216,7 +1379,11 @@ impl World {
             ("PATCH", ["lol-champ-select", "v1", "session", "my-selection"]) => {
                 let locked = |id: i64| {
                     let list = self.res.get("/lol-champ-select/v1/skin-carousel-skins").and_then(Value::as_array);
-                    list.into_iter().flatten().any(|s| s["id"] == id && s["unlocked"] != true)
+                    let usable = |v: &Value| v["unlocked"] == true || v["ownership"]["owned"] == true;
+                    list.into_iter().flatten().any(|s| {
+                        (s["id"] == id && !usable(s))
+                            || s["childSkins"].as_array().into_iter().flatten().any(|c| c["id"] == id && !usable(c))
+                    })
                 };
                 let refused = body["selectedSkinId"].as_i64().is_some_and(locked);
                 let Some(d) = &mut self.cs else { return fail(404, "NO_SESSION") };

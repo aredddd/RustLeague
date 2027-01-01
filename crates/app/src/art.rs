@@ -14,7 +14,8 @@ pub fn mode(queue: i64, mode: &str, map: i64) -> [String; 2] {
         (440, _) => format!("{EXTRA}/Ranked/tutorial-modal-landscape.png"),
         (_, "SWIFTPLAY") => format!("{EXTRA}/Swiftplay/Image-1.jpg"),
         (_, "KIWI") => format!("{EXTRA}/Kiwi/kiwi-tutorial-set3.png"),
-        (0, _) => format!("{MODES}/Classic_SRU/img/champ-select-planning-intro.jpg"),
+        (_, "TFT") | (1090 | 1100 | 1130 | 1160 | 1220, _) => format!("{MODES}/TFT/img/parties-background.jpg"),
+        (0, _) | (_, "PRACTICETOOL") => format!("{MODES}/Classic_SRU/img/champ-select-planning-intro.jpg"),
         _ => ground.clone(),
     };
     [first, ground]
@@ -30,6 +31,7 @@ fn folder(mode: &str, map: i64) -> &'static str {
     match (mode, map) {
         ("URF" | "ARURF", _) => "URF",
         ("CHERRY", _) | (_, 30) => "Cherry",
+        ("TFT", _) | (_, 22) => "TFT",
         (_, 12) => "ARAM",
         _ => "Classic_SRU",
     }

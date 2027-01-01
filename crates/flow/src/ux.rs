@@ -61,22 +61,26 @@ const SETTLE: Millis = 3_000;
 /// 同一次回到大厅，第二次关之前至少隔这么久。
 const BACKOFF: Millis = 30_000;
 /// 窗口露面后等这么久再收，避开它还没画完的那一下。
-const SHOWN: Millis = 600;
+const SHOWN: Millis = 300;
+/// 收到后台主动推送“显示官方界面”（例如匹配到人、轮到禁选）时，尽快收起减少抢占。
+const FAST: Millis = 80;
 /// 收起后这么久还在，就算它不肯走。
 const STUBBORN: Millis = 3_000;
 const TRIES: usize = 2;
 /// 收过一次又露面时不用再等它画完
-const AGAIN: Millis = 200;
-/// 一段里最多收这么多次
-const TUCKS: usize = 6;
-/// 这么短的时间里已经收了三次，说明是在来回抢，停手
-const FLURRY: Millis = 10_000;
+const AGAIN: Millis = 120;
+/// 一段里最多收这么多次（覆盖完整 BP 禁用/多轮选人/交换/最后调整，防止提前让出）
+const TUCKS: usize = 24;
+/// 这么短的时间里连续三次“无明确 BP 节点触发的自发反弹”，说明是在来回抢，停手
+const FLURRY: Millis = 6_000;
 
 #[derive(Debug)]
 pub struct UxGuard {
     pub mode: UxMode,
     /// 只收起、不关闭：多占内存，换来进选人时后台不用重新启动它。
     pub keep: bool,
+    /// 后台拒绝关闭官方界面（常见于部分外服环境）时，自动降级为只收起。
+    auto_keep: bool,
     /// 这一段里收不住它，不再动它。界面据此说明。
     pub yielded: bool,
     zone: Zone,
@@ -84,10 +88,12 @@ pub struct UxGuard {
     seen: Seen,
     running_since: Millis,
     shown_since: Millis,
+    /// 收到后台要求官方界面露面的时刻，用于更快收起
+    nudged_at: Option<Millis>,
     /// 这次回到大厅以来已经动手的时刻
     tries: Vec<Millis>,
-    /// 当前忙碌段里每次收起的时刻
-    tucks: Vec<Millis>,
+    /// 当前忙碌段里每次收起的时刻与是否由明确 BP/后台通知触发（后者不计入自发反弹 flurry）
+    tucks: Vec<(Millis, bool)>,
     /// 连续几次收了没反应
     stuck: usize,
 }
@@ -97,12 +103,14 @@ impl Default for UxGuard {
         Self {
             mode: UxMode::Pending,
             keep: false,
+            auto_keep: false,
             yielded: false,
             zone: Zone::Unknown,
             zone_since: 0,
             seen: Seen::default(),
             running_since: 0,
             shown_since: 0,
+            nudged_at: None,
             tries: vec![],
             tucks: vec![],
             stuck: 0,
@@ -121,12 +129,15 @@ impl UxGuard {
         }
         self.seen = seen;
         if zone != self.zone {
+            let was_calm = self.zone == Zone::Calm;
             if zone != Zone::Calm && zone != Zone::Unknown {
                 // 后台每局都会重新拉起它，所以每经过一局重新计数
                 self.tries.clear();
             }
             if zone != Zone::HandsOff {
+                let recent_nudge = self.nudged_at.filter(|&at| was_calm && now < at + STUBBORN);
                 self.forget_tucks();
+                self.nudged_at = recent_nudge;
             }
             self.zone = zone;
             self.zone_since = now;
@@ -141,8 +152,13 @@ impl UxGuard {
         }
     }
 
+    fn keeping(&self) -> bool {
+        self.keep || self.auto_keep
+    }
+
     fn calm(&mut self, now: Millis) -> Option<UxAct> {
-        if self.keep && !self.seen.on_screen() {
+        let keep = self.keeping();
+        if keep && !self.seen.on_screen() {
             return None;
         }
         if now < self.calm_at() {
@@ -153,11 +169,11 @@ impl UxGuard {
             return None;
         }
         self.tries.push(now);
-        Some(if self.keep { UxAct::Minimize } else { UxAct::Kill })
+        Some(if keep { UxAct::Minimize } else { UxAct::Kill })
     }
 
     fn calm_at(&self) -> Millis {
-        let since = if self.keep { self.shown_since } else { self.running_since };
+        let since = if self.keeping() { self.shown_since } else { self.running_since };
         let settled = since.max(self.zone_since) + SETTLE;
         match self.tries.last() {
             // 两次之间拉开距离；最后一次之后也用同样的时间判断它是不是真的不肯走
@@ -167,16 +183,30 @@ impl UxGuard {
     }
 
     fn busy(&mut self, now: Millis) -> Option<UxAct> {
+        if self.nudged_at.is_some_and(|at| now >= at + STUBBORN) {
+            self.nudged_at = None;
+        }
+        // 仅在原生窗口确实已露面（或平台无法检测可见性时）才执行收起：
+        // 若 CEF 还没把窗口弹出来就抢先收起，既收不到窗口又白耗一次次数，还会把之后真正弹出的窗口误判为 stuck。
         if !self.seen.on_screen() || self.yielded || now < self.busy_at() {
             return None;
         }
-        self.stuck = if self.tucks.last().is_some_and(|&at| self.shown_since <= at) { self.stuck + 1 } else { 0 };
-        let flurry = self.tucks.iter().rev().nth(2).is_some_and(|&at| now < at + FLURRY);
+        let nudged = self.nudged_at.is_some();
+        self.stuck = if self.tucks.last().is_some_and(|&(at, _)| self.shown_since <= at && self.nudged_at.is_none_or(|n| n <= at))
+        {
+            self.stuck + 1
+        } else {
+            0
+        };
+        // 只有无 BP 节点触发的“自发反复弹回”才计入 flurry；正常 BP 连续轮转（禁人/选人/交换/最后调整）绝不误判为互抢
+        let flurry = !nudged
+            && self.tucks.iter().rev().filter(|&&(_, by_nudge)| !by_nudge).nth(2).is_some_and(|&(at, _)| now < at + FLURRY);
         if self.stuck >= 2 || flurry || self.tucks.len() >= TUCKS {
             self.yielded = true;
             return None;
         }
-        self.tucks.push(now);
+        self.nudged_at = None;
+        self.tucks.push((now, nudged));
         Some(UxAct::Minimize)
     }
 
@@ -184,6 +214,23 @@ impl UxGuard {
         self.tucks.clear();
         self.stuck = 0;
         self.yielded = false;
+        self.nudged_at = None;
+    }
+
+    /// 后台主动要求官方界面露面（例如匹配到人、轮到自己禁选）：记下时刻，窗口一旦露面立即用更短延迟收起。
+    pub fn nudge(&mut self, now: Millis) {
+        if self.mode == UxMode::Ours && self.zone != Zone::HandsOff && !self.yielded {
+            self.nudged_at = Some(now);
+        }
+    }
+
+    /// 关闭官方界面被后台拒绝（常见于外服）：自动改用只收起，避免窗口一直留在最前。
+    pub fn kill_failed(&mut self, now: Millis) {
+        if self.mode == UxMode::Ours && !self.keeping() {
+            self.auto_keep = true;
+            self.tries.clear();
+            self.shown_since = now.saturating_sub(SETTLE);
+        }
     }
 
     /// 这一段里收起过几次，写日志用。
@@ -192,10 +239,13 @@ impl UxGuard {
     }
 
     fn busy_at(&self) -> Millis {
+        if let Some(at) = self.nudged_at {
+            return self.shown_since.max(at) + FAST;
+        }
         match self.tucks.last() {
             // 收起后又重新露面；一直没收下去则多等一会儿
-            Some(&at) if self.shown_since > at => self.shown_since + AGAIN,
-            Some(&at) => at + STUBBORN,
+            Some(&(at, _)) if self.shown_since > at => self.shown_since + AGAIN,
+            Some(&(at, _)) => at + STUBBORN,
             None => self.shown_since.max(self.zone_since) + SHOWN,
         }
     }
@@ -210,6 +260,7 @@ impl UxGuard {
     /// 用户明确要求接管：清掉历史，在大厅里立刻动手。
     pub fn take_over(&mut self) {
         self.mode = UxMode::Ours;
+        self.auto_keep = false;
         self.tries.clear();
         self.forget_tucks();
         self.zone_since = 0;
@@ -254,7 +305,7 @@ impl UxGuard {
         }
         let at = match self.zone {
             Zone::Unknown | Zone::HandsOff => return None,
-            Zone::Calm if self.keep && !self.seen.on_screen() => return None,
+            Zone::Calm if self.keeping() && !self.seen.on_screen() => return None,
             Zone::Calm => self.calm_at(),
             Zone::Busy(_) if self.yielded || !self.seen.on_screen() => return None,
             Zone::Busy(_) => self.busy_at(),
@@ -325,10 +376,10 @@ mod tests {
             acts += watch(&mut g, SHOWN, Zone::Busy(1), t, t + 1_000).len();
             watch(&mut g, HIDDEN, Zone::Busy(1), t + 1_000, t + 1_500);
         }
-        assert_eq!(acts, 3, "十秒里收了三次还弹，就不抢了");
+        assert_eq!(acts, 3, "短时间里无故自发弹回三次就不抢了");
         assert!(g.yielded && !g.may_steal_focus());
         // 下一段（例如就位确认之后的选人）重新开始
-        assert_eq!(watch(&mut g, SHOWN, Zone::Busy(2), 100_000, 101_000), [(100_600, UxAct::Minimize)]);
+        assert_eq!(watch(&mut g, SHOWN, Zone::Busy(2), 100_000, 101_000), [(100_300, UxAct::Minimize)]);
         // 隔得再久，一段里也有上限
         let mut acts = 1;
         for t in (120_000..900_000).step_by(20_000) {
@@ -336,6 +387,21 @@ mod tests {
             acts += watch(&mut g, SHOWN, Zone::Busy(2), t + 1_000, t + 2_000).len();
         }
         assert_eq!(acts, TUCKS);
+    }
+
+    #[test]
+    fn fast_bp_turns_with_nudges_do_not_falsely_yield() {
+        let mut g = ours();
+        // 模拟快节奏 BP：进选人、禁用、轮到我禁、轮到我选、交换请求、最后调整，每 2 秒弹一次共 8 次
+        for i in 0..8 {
+            let base = 1_000 + i * 2_000;
+            assert_eq!(g.observe(HIDDEN, Zone::Busy(1), base), None);
+            g.nudge(base);
+            assert_eq!(g.observe(SHOWN, Zone::Busy(1), base + 50), None);
+            assert_eq!(g.observe(SHOWN, Zone::Busy(1), base + 130), Some(UxAct::Minimize), "第 {i} 轮应及时收起");
+        }
+        assert!(!g.yielded, "正常 BP 轮次频繁触发绝不能误判 yielded 放弃压制");
+        assert_eq!(g.tucked(), 8);
     }
 
     #[test]
@@ -421,5 +487,29 @@ mod tests {
         g.observe(SHOWN, Zone::Busy(4), 50_000);
         g.take_over();
         assert_eq!(g.observe(SHOWN, Zone::Busy(4), 50_100), Some(UxAct::Minimize));
+    }
+
+    #[test]
+    fn ux_request_nudge_minimizes_promptly() {
+        let mut g = ours();
+        assert_eq!(g.observe(HIDDEN, Zone::Busy(1), 1_000), None);
+        g.nudge(1_000);
+        // 窗口尚未实际弹出前不空发收起
+        assert_eq!(g.observe(HIDDEN, Zone::Busy(1), 1_200), None);
+        // 窗口 300ms 后弹出，立刻按 FAST (80ms) 延迟收起，不白耗次数也不触发 stuck
+        assert_eq!(g.observe(SHOWN, Zone::Busy(1), 1_300), None);
+        assert_eq!(g.observe(SHOWN, Zone::Busy(1), 1_379), None);
+        assert_eq!(g.observe(SHOWN, Zone::Busy(1), 1_380), Some(UxAct::Minimize));
+        assert_eq!(g.tucked(), 1);
+        assert!(!g.yielded);
+    }
+
+    #[test]
+    fn failed_kill_falls_back_to_minimize() {
+        let mut g = ours();
+        assert_eq!(watch(&mut g, SHOWN, Zone::Calm, 1_000, 5_000), [(4_000, UxAct::Kill)]);
+        g.kill_failed(4_100);
+        assert_eq!(g.observe(SHOWN, Zone::Calm, 4_100), Some(UxAct::Minimize));
+        assert_eq!(g.mode, UxMode::Ours);
     }
 }

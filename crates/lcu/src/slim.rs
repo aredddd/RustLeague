@@ -5,16 +5,19 @@ use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
 use std::collections::HashMap;
 
-use crate::types::{ArtEntry, CatalogItem, CatalogKey, CatalogPrice, CatalogSale};
+use crate::types::{ArtEntry, CatalogItem, CatalogKey, CatalogPrice, CatalogSale, TftCosmetic};
 
 pub const CATALOG: &str = "/lol-store/v1/catalog";
 pub const SKINS: &str = "/lol-game-data/assets/v1/skins.json";
 pub const LOOT: &str = "/lol-game-data/assets/v1/loot.json";
 pub const WARDS: &str = "/lol-game-data/assets/v1/ward-skins.json";
 pub const EMOTES: &str = "/lol-game-data/assets/v1/summoner-emotes.json";
+pub const TFT_COMPANIONS: &str = "/lol-game-data/assets/v1/companions.json";
+pub const TFT_MAP_SKINS: &str = "/lol-game-data/assets/v1/tftmapskins.json";
+pub const TFT_DAMAGE_SKINS: &str = "/lol-game-data/assets/v1/tftdamageskins.json";
 
 pub fn applies(uri: &str) -> bool {
-    [CATALOG, SKINS, LOOT, WARDS, EMOTES].contains(&uri)
+    [CATALOG, SKINS, LOOT, WARDS, EMOTES, TFT_COMPANIONS, TFT_MAP_SKINS, TFT_DAMAGE_SKINS].contains(&uri)
 }
 
 /// 空字段一律当缺省值，后台常把字符串和数组填成 `null`。
@@ -82,6 +85,24 @@ struct Pictured {
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
+struct TftRow {
+    item_id: i64,
+    id: i64,
+    #[serde(deserialize_with = "soft")]
+    content_id: String,
+    #[serde(deserialize_with = "soft")]
+    name: String,
+    #[serde(deserialize_with = "soft")]
+    loadouts_icon: String,
+    level: i64,
+    #[serde(deserialize_with = "soft")]
+    species_name: String,
+    #[serde(deserialize_with = "soft")]
+    group_name: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
 struct Offer {
     #[serde(deserialize_with = "soft")]
     inventory_type: String,
@@ -121,6 +142,28 @@ pub fn reduce(uri: &str, bytes: &[u8]) -> Option<Value> {
     let list = |bytes| serde_json::from_slice::<Vec<&RawValue>>(bytes).ok();
     if uri == CATALOG {
         let items: Vec<CatalogItem> = rows::<Offer>(&list(bytes)?).into_iter().filter_map(offer).collect();
+        return serde_json::to_value(items).ok();
+    }
+    if matches!(uri, TFT_COMPANIONS | TFT_MAP_SKINS | TFT_DAMAGE_SKINS) {
+        let items: Vec<TftCosmetic> = rows::<TftRow>(&list(bytes)?)
+            .into_iter()
+            .filter_map(|r| {
+                let item_id = if r.item_id > 0 { r.item_id } else { r.id };
+                if item_id <= 0 {
+                    return None;
+                }
+                let icon = if r.loadouts_icon.ends_with('/') { String::new() } else { r.loadouts_icon };
+                let group_name = if r.species_name.is_empty() { r.group_name } else { r.species_name };
+                Some(TftCosmetic {
+                    item_id,
+                    content_id: r.content_id,
+                    name: r.name,
+                    loadouts_icon: icon,
+                    level: r.level,
+                    group_name,
+                })
+            })
+            .collect();
         return serde_json::to_value(items).ok();
     }
     let mut art: Vec<ArtEntry> = match uri {
@@ -164,8 +207,15 @@ pub fn reduce(uri: &str, bytes: &[u8]) -> Option<Value> {
 
 fn skin(s: Skin) -> Vec<ArtEntry> {
     let entry = |id: i64, name, image, splash| ArtEntry { key: format!("skin:{id}"), name, image, splash };
-    let mut all: Vec<ArtEntry> =
-        s.chromas.into_iter().map(|c| entry(c.id, c.name, c.chroma_path, s.splash_path.clone())).collect();
+    let mut all: Vec<ArtEntry> = s
+        .chromas
+        .into_iter()
+        .map(|c| {
+            let splash = if c.splash_path.is_empty() { s.splash_path.clone() } else { c.splash_path };
+            let image = if c.chroma_path.is_empty() { c.tile_path } else { c.chroma_path };
+            entry(c.id, c.name, image, splash)
+        })
+        .collect();
     all.push(entry(s.id, s.name, s.tile_path, s.splash_path));
     all
 }
@@ -232,5 +282,23 @@ mod tests {
         assert_eq!(loot.as_array().unwrap().len(), 2);
         let emotes = run(EMOTES, json!([{ "id": 1, "name": "无图", "inventoryIcon": "/lol-game-data/assets/" }]));
         assert_eq!(find(&emotes, "emote:1"), "");
+    }
+
+    #[test]
+    fn tft_cosmetics_catalog_slims_cleanly() {
+        let list = run(
+            TFT_COMPANIONS,
+            json!([
+                { "itemId": 30001, "contentId": "c-1", "name": "羽饰骑士", "loadoutsIcon": "/a.png", "level": 2, "speciesName": "羽饰骑士" },
+                { "id": 30002, "name": "河灵", "loadoutsIcon": "/lol-game-data/assets/", "level": 1 },
+                { "itemId": 0, "name": "无效" }
+            ]),
+        );
+        let arr = list.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["itemId"], 30001);
+        assert_eq!(arr[0]["groupName"], "羽饰骑士");
+        assert_eq!(arr[1]["itemId"], 30002);
+        assert_eq!(arr[1]["loadoutsIcon"], "");
     }
 }

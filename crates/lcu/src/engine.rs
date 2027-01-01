@@ -32,6 +32,8 @@ pub enum Command {
     },
     /// 调整检测官方界面的频率（对局中放慢）。
     PollEvery(Duration),
+    /// 立刻探测一次官方界面窗口状态（收到后台拉起通知时调用）。
+    ProbeNow,
     Shutdown,
 }
 
@@ -175,6 +177,7 @@ impl Worker {
                 command = self.commands.recv() => match command {
                     Err(_) | Ok(Command::Shutdown) => return Flow::Stop,
                     Ok(Command::PollEvery(every)) => self.poll = every,
+                    Ok(Command::ProbeNow) => {}
                     Ok(Command::Fetch { uri, rev }) =>
                         self.emit(EngineEvent::Fetched { uri, rev, result: Err(HttpError::NotSent) }),
                     Ok(Command::Send { op, .. }) =>
@@ -201,6 +204,9 @@ impl Worker {
                         self.poll = every;
                         tick = interval(every);
                     }
+                    Ok(Command::ProbeNow) => {
+                        self.probe().await;
+                    }
                     Ok(command) => self.execute(&http, command),
                 }
             }
@@ -208,7 +214,7 @@ impl Worker {
     }
 
     fn execute(&self, http: &Arc<LcuHttp>, command: Command) {
-        let (http, events, assets) = (http.clone(), self.events.clone(), self.assets.clone());
+        let (http, events, assets, source) = (http.clone(), self.events.clone(), self.assets.clone(), self.config.source.clone());
         tokio::spawn(async move {
             let event = match command {
                 Command::Fetch { uri, rev } => {
@@ -216,7 +222,12 @@ impl Worker {
                     EngineEvent::Fetched { uri, rev, result }
                 }
                 Command::Send { op, method, path, body } => {
+                    let minimize = path == "/riotclient/ux-minimize";
                     let result = http.send_once(method, &path, body.as_ref()).await;
+                    // 外服或就位确认时后台的 ux-minimize 可能延迟或无效，用系统窗口最小化兜底
+                    if minimize {
+                        let _ = spawn_blocking(move || source.minimize_ux()).await;
+                    }
                     EngineEvent::Sent { op, result }
                 }
                 Command::Asset { path } => {
@@ -224,7 +235,7 @@ impl Worker {
                     let result = http.get_bytes(&path).await;
                     EngineEvent::Asset { path, result }
                 }
-                Command::PollEvery(_) | Command::Shutdown => return,
+                Command::PollEvery(_) | Command::ProbeNow | Command::Shutdown => return,
             };
             let _ = events.try_send(event);
         });

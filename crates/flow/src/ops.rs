@@ -41,6 +41,11 @@ pub enum OpKey {
     MinimizeUx,
     SkipHonor,
     Bench(i64),
+    AddBot,
+    RemoveBot,
+    SwitchTeams,
+    QuitClient,
+    TftCosmetic(crate::TftSlot),
 }
 
 impl OpKey {
@@ -77,6 +82,11 @@ impl OpKey {
             OpKey::MinimizeUx => "收起官方界面",
             OpKey::SkipHonor => "跳过点赞",
             OpKey::Bench(_) => "换取英雄",
+            OpKey::AddBot => "添加电脑",
+            OpKey::RemoveBot => "移除电脑",
+            OpKey::SwitchTeams => "更换队伍",
+            OpKey::QuitClient => "退出官方客户端",
+            OpKey::TftCosmetic(slot) => slot.op_label(),
         }
     }
 }

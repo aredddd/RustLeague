@@ -8,11 +8,11 @@ use flow::{
     champ::{Acting, Board, Seat, Swap, SwapState},
 };
 use gpui::{
-    Animation, AnimationExt, Context, Div, Entity, EventEmitter, IntoElement, Pixels, Render, SharedString, Window, canvas, div,
-    fill, linear_color_stop, linear_gradient, prelude::*, px, relative, rgb,
+    Animation, AnimationExt, Context, Div, Entity, EventEmitter, IntoElement, PathBuilder, Pixels, Render, Rgba, SharedString,
+    Window, canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, relative, rgb,
 };
 use insights::{FEW_BASE, HallView};
-use lcu::types::CarouselSkin;
+use lcu::types::{CarouselSkin, ChildSkin};
 
 use crate::{
     chat::ChatBox,
@@ -83,6 +83,8 @@ pub struct ChampSelect {
     icons: i64,
 }
 
+type SkinKey = (i64, bool, Vec<(i64, bool)>);
+
 /// 选人页画了什么。后台每秒都在推会话，这些没变就不用重建整页。
 /// `render` 里新读了模型的哪一项，这里就要跟着加。
 #[derive(PartialEq, Default)]
@@ -98,8 +100,10 @@ struct Scene {
     official: bool,
     /// 当前符文页：编号、名称、能不能改、主系第一个符文
     page: Option<(i64, String, bool, Option<i64>)>,
-    /// 皮肤：编号、解锁、停用、炫彩个数
-    skins: Vec<(i64, bool, bool, usize)>,
+    /// 当前模式是否显示符文页选择（海斗隐藏）
+    has_runes: bool,
+    /// 皮肤：编号、可用、炫彩/臻彩列表
+    skins: Vec<SkinKey>,
     /// 英雄、技能、符文资料到了多少
     known: [usize; 3],
 }
@@ -125,7 +129,12 @@ impl Scene {
             opening: opening(store),
             official: matches!(model.ux.mode, UxMode::Official | UxMode::GaveUp),
             page: model.current_page().map(|p| (p.id, p.name.clone(), p.is_editable, p.selected_perk_ids.first().copied())),
-            skins: model.skins.iter().map(|s| (s.id, s.unlocked, s.disabled, s.child_skins.len())).collect(),
+            has_runes: model.has_runes(),
+            skins: model
+                .skins
+                .iter()
+                .map(|s| (s.id, s.is_usable(), s.child_skins.iter().map(|c| (c.id, c.is_usable())).collect()))
+                .collect(),
             known: [model.champions.len(), model.spells.len(), model.perks.len()],
             board: Some(board.clone()),
         }
@@ -167,6 +176,9 @@ impl ChampSelect {
 
     /// 打开符文编辑（快捷入口与截图工具共用）。
     pub fn open_runes(&mut self, page: i64, cx: &mut Context<Self>) {
+        if !self.store.read(cx).model.has_runes() {
+            return;
+        }
         self.menu = None;
         let store = self.store.clone();
         let editor = cx.new(|cx| RuneEditor::new(store, page, cx));
@@ -180,6 +192,9 @@ impl ChampSelect {
     }
 
     pub fn open_menu(&mut self, which: Which, cx: &mut Context<Self>) {
+        if which == Which::Page && !self.store.read(cx).model.has_runes() {
+            return;
+        }
         let store = self.store.clone();
         let menu = cx.new(|cx| Menu::new(store, which, cx));
         cx.subscribe(&menu, |this, _, _: &MenuClosed, cx| {
@@ -353,6 +368,30 @@ impl ChampSelect {
         let plain = asked.is_none() && sent.is_none() && (seat.ban_hover <= 0 || !banning);
         let state = if crowded && plain { Some((player.clone(), fog())) } else { state };
         let player = if crowded { String::new() } else { player };
+        let border = match () {
+            _ if asked.is_some() => alpha(warn(), 0.34),
+            _ if picking => alpha(gold(), if seat.me { 0.36 } else { 0.24 }),
+            _ if banning => alpha(foe(), if seat.me { 0.36 } else { 0.24 }),
+            _ if seat.me => alpha(gold(), 0.22),
+            _ => alpha(snow(), 0.07),
+        };
+        let glass_card = div()
+            .absolute()
+            .inset_0()
+            .rounded_r(fit.p(10.))
+            .bg(linear_gradient(90., linear_color_stop(alpha(ink1(), 0.54), 0.), linear_color_stop(alpha(ink1(), 0.22), 1.)))
+            .border_t_1()
+            .border_b_1()
+            .border_r_1()
+            .border_color(border)
+            // 轮到谁，谁那一行泛色，扫一眼就知道
+            .when_some(tint, |d, (c, a)| {
+                d.child(div().absolute().inset_0().rounded_r(fit.p(10.)).bg(linear_gradient(
+                    90.,
+                    linear_color_stop(alpha(c, a), 0.),
+                    linear_color_stop(alpha(c, a * 0.1), 1.),
+                )))
+            });
         row()
             .absolute()
             .left_0()
@@ -361,10 +400,7 @@ impl ChampSelect {
             .h(fit.p(SEAT_STEP - 6.))
             .pl(fit.p(20.))
             .pr(fit.p(14.))
-            // 轮到谁，谁那一行泛色，扫一眼就知道
-            .when_some(tint, |d, (c, a)| {
-                d.bg(linear_gradient(90., linear_color_stop(alpha(c, a), 0.), linear_color_stop(alpha(c, a * 0.1), 1.)))
-            })
+            .child(glass_card)
             .when(seat.me, |d| d.child(div().absolute().left_0().top_0().bottom_0().w(fit.p(5.)).bg(gold())))
             .child(
                 col()
@@ -426,13 +462,33 @@ impl ChampSelect {
             None => ("", fog()),
         };
         let ring = (seat.acting == Some(Acting::Pick)).then(foe);
+        let acting = seat.acting.is_some();
+        let glass_card = div()
+            .absolute()
+            .inset_0()
+            .rounded_l(fit.p(10.))
+            .bg(linear_gradient(270., linear_color_stop(alpha(ink1(), 0.54), 0.), linear_color_stop(alpha(ink1(), 0.22), 1.)))
+            .border_t_1()
+            .border_b_1()
+            .border_l_1()
+            .border_color(if acting { alpha(foe(), 0.28) } else { alpha(snow(), 0.07) })
+            .when(acting, |d| {
+                d.child(div().absolute().inset_0().rounded_l(fit.p(10.)).bg(linear_gradient(
+                    270.,
+                    linear_color_stop(alpha(foe(), 0.20), 0.),
+                    linear_color_stop(alpha(foe(), 0.03), 1.),
+                )))
+            });
         row()
             .absolute()
             .right_0()
             .top(fit.p(SEAT_TOP + 3. + SEAT_STEP * nth as f32))
+            .w(fit.p(fit.side()))
             .h(fit.p(SEAT_STEP - 6.))
+            .justify_end()
             .pr(fit.p(17.))
             .gap(fit.p(15.))
+            .child(glass_card)
             .child(bold(label.to_string(), fit.p(if known.is_empty() { 15. } else { 18. })).text_color(tint))
             .child(portrait(store, seat.champion, ring, seat.intent, fit).when(known.is_empty(), |d| {
                 d.child(centred(note(seat.floor.to_string()).text_size(fit.p(18.)).text_color(mist())))
@@ -467,15 +523,20 @@ impl ChampSelect {
         )
     }
 
-    /// 锁定后：背景就是这张皮肤的原画，底下把皮肤一次排开。
+    /// 锁定后：背景就是这张皮肤的原画，底下把皮肤和炫彩/臻彩一次排开。
     fn skins(&self, me: &Seat, fit: Fit, cx: &Context<Self>) -> Div {
         let store = self.store.read(cx);
         let model = &store.model;
         let skins: &[CarouselSkin] =
             if model.skins.first().is_some_and(|s| s.champion_id == me.champion) { &model.skins } else { &[] };
         let current = skins.iter().find(|s| s.id == me.skin || s.child_skins.iter().any(|c| c.id == me.skin)).or(skins.first());
-        let title = current.map(|s| s.name.clone()).filter(|n| !n.is_empty());
-        let title = title.unwrap_or_else(|| model.champion_name(me.champion).to_string());
+        let active_child = current.and_then(|s| s.child_skins.iter().find(|c| c.id == me.skin));
+        let title = active_child
+            .map(|c| c.display_name().to_string())
+            .filter(|n| !n.is_empty())
+            .or_else(|| current.map(|s| s.name.clone()).filter(|n| !n.is_empty()))
+            .unwrap_or_else(|| model.champion_name(me.champion).to_string());
+        let variants = current.filter(|s| !s.child_skins.is_empty()).map(|parent| self.chromas(store, parent, me.skin, fit));
         // 一行八张；多了就加行，三行还放不下再缩小
         let single = skins.len() == 1;
         let columns = skins.len().div_ceil(3).max(8);
@@ -487,63 +548,169 @@ impl ChampSelect {
             .absolute()
             .left(fit.p(fit.side() - 4.))
             .w(fit.p(fit.centre + 8.))
-            .bottom(fit.p(if skins.len() > 8 { 88. } else { 206. }))
+            .bottom(fit.p(if skins.len() > 8 { 88. } else { 196. }))
             .items_center()
             .gap(fit.p(10.))
             .child(bold(title, fit.p(32.)).truncate().text_color(snow_hi()))
-            .child(row().w(fit.p(line * (width + 8.))).flex_wrap().justify_center().gap(fit.p(4.)).children(skins.iter().map(
-                |s| {
-                    let on = current.is_some_and(|c| c.id == s.id);
-                    let usable = s.unlocked && !s.disabled;
-                    // 小图底下只写皮肤名，后面跟着的英雄名去掉
-                    let owner = model.champions.get(&me.champion).map_or("", |c| c.description.as_str());
-                    let short = s.name.strip_suffix(owner).map(str::trim_end).filter(|n| !n.is_empty());
-                    let image = match store.thumb(&s.tile_path) {
+            .children(variants)
+            .when(!skins.is_empty(), |d| {
+                d.child(
+                    div()
+                        .px(fit.p(10.))
+                        .py(fit.p(8.))
+                        .rounded(fit.p(12.))
+                        .bg(alpha(ink0(), 0.68))
+                        .border_1()
+                        .border_color(alpha(snow(), 0.09))
+                        .shadow_md()
+                        .child(row().w(fit.p(line * (width + 8.))).flex_wrap().justify_center().gap(fit.p(4.)).children(
+                            skins.iter().map(|s| {
+                                let on = current.is_some_and(|c| c.id == s.id);
+                                let usable = s.is_usable();
+                                let has_children = s.child_skins.iter().any(ChildSkin::is_usable);
+                                // 若当前选的是这款皮肤的炫彩/臻彩，再点母皮肤可切回原版
+                                let can_click = usable && me.skin != s.id;
+                                // 小图底下只写皮肤名，后面跟着的英雄名去掉
+                                let owner = model.champions.get(&me.champion).map_or("", |c| c.description.as_str());
+                                let short = s.name.strip_suffix(owner).map(str::trim_end).filter(|n| !n.is_empty());
+                                let image = match store.thumb(&s.tile_path) {
+                                    crate::store::Look::Ready(i) => Some(i),
+                                    _ => None,
+                                };
+                                col()
+                                    .id(("skin", s.id as u64))
+                                    .flex_none()
+                                    .w(fit.p(width + 4.))
+                                    .items_center()
+                                    .gap(fit.p(2.))
+                                    .child(
+                                        div()
+                                            .rounded(fit.p(9.))
+                                            .border(px(3.))
+                                            .border_color(alpha(gold(), if on { 1. } else { 0. }))
+                                            .when(can_click && !on, |d| d.hover(|s| s.border_color(snow())))
+                                            .child(
+                                                div()
+                                                    .relative()
+                                                    .w(fit.p(width) - px(4.))
+                                                    .h(fit.p(height) - px(4.))
+                                                    .rounded(fit.p(7.))
+                                                    .bg(ink2())
+                                                    .overflow_hidden()
+                                                    .children(image.map(|i| cover(i).rounded(fit.p(7.))))
+                                                    .when(!usable, |d| d.opacity(0.35))
+                                                    .when(has_children, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .absolute()
+                                                                .right(fit.p(5.))
+                                                                .bottom(fit.p(5.))
+                                                                .size(fit.p(8.))
+                                                                .rounded_full()
+                                                                .bg(gold())
+                                                                .border_1()
+                                                                .border_color(ink0()),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .when(!single, |d| {
+                                        d.child(
+                                            div()
+                                                .max_w_full()
+                                                .truncate()
+                                                .text_size(fit.p(14.))
+                                                .line_height(fit.p(19.))
+                                                .text_color(match () {
+                                                    _ if on => snow_hi(),
+                                                    _ if usable => snow(),
+                                                    _ => fog(),
+                                                })
+                                                .child(short.unwrap_or(&s.name).to_string()),
+                                        )
+                                    })
+                                    .when(can_click, |d| d.cursor_pointer().on_click(self.act(Intent::Skin(s.id))))
+                            }),
+                        )),
+                )
+            })
+    }
+
+    /// 当前皮肤的炫彩与臻彩选择条：原版 + 全部子皮肤。
+    fn chromas(&self, store: &Store, parent: &CarouselSkin, selected: i64, fit: Fit) -> Div {
+        let base_on = selected == parent.id || selected == 0 || !parent.child_skins.iter().any(|c| c.id == selected);
+        let base_usable = parent.is_usable();
+        let base = row()
+            .id(("chroma-base", parent.id as u64))
+            .h(fit.p(28.))
+            .px(fit.p(10.))
+            .justify_center()
+            .rounded_full()
+            .bg(if base_on { ink3() } else { ink2() })
+            .border(px(2.))
+            .border_color(if base_on { alpha(gold(), 1.) } else { alpha(snow(), 0.16) })
+            .text_size(fit.p(12.))
+            .text_color(if base_on { snow_hi() } else { fog() })
+            .child("原版")
+            .when(base_usable && !base_on, |d| {
+                d.cursor_pointer().hover(|s| s.border_color(snow())).on_click(self.act(Intent::Skin(parent.id)))
+            });
+        row()
+            .flex_wrap()
+            .justify_center()
+            .px(fit.p(12.))
+            .py(fit.p(6.))
+            .gap(fit.p(8.))
+            .rounded(fit.p(20.))
+            .bg(alpha(ink0(), 0.72))
+            .border_1()
+            .border_color(alpha(snow(), 0.10))
+            .child(base)
+            .children(parent.child_skins.iter().map(|c| {
+                let on = selected == c.id;
+                let usable = c.is_usable();
+                let preview_path = if !c.tile_path.is_empty() {
+                    c.tile_path.as_str()
+                } else if !c.chroma_preview_path.is_empty() {
+                    c.chroma_preview_path.as_str()
+                } else {
+                    ""
+                };
+                // 臻彩通常带有独立 tilePath 或 splashPath，用小缩略图显示；常规炫彩用双色圆点
+                let is_mythic = !c.tile_path.is_empty() || (!c.splash_path.is_empty() && c.splash_path != parent.splash_path);
+                let face: gpui::AnyElement = if is_mythic || c.colors.is_empty() {
+                    let img_opt = match store.thumb(preview_path) {
                         crate::store::Look::Ready(i) => Some(i),
                         _ => None,
                     };
-                    col()
-                        .id(("skin", s.id as u64))
-                        .flex_none()
-                        .w(fit.p(width + 4.))
-                        .items_center()
-                        .gap(fit.p(2.))
-                        .child(
-                            div()
-                                .rounded(fit.p(9.))
-                                .border(px(3.))
-                                .border_color(alpha(gold(), if on { 1. } else { 0. }))
-                                .when(usable && !on, |d| d.hover(|s| s.border_color(snow())))
-                                .child(
-                                    div()
-                                        .relative()
-                                        .w(fit.p(width) - px(4.))
-                                        .h(fit.p(height) - px(4.))
-                                        .rounded(fit.p(7.))
-                                        .bg(ink2())
-                                        .overflow_hidden()
-                                        .children(image.map(|i| cover(i).rounded(fit.p(7.))))
-                                        .when(!usable, |d| d.opacity(0.35)),
-                                ),
-                        )
-                        .when(!single, |d| {
-                            d.child(
-                                div()
-                                    .max_w_full()
-                                    .truncate()
-                                    .text_size(fit.p(14.))
-                                    .line_height(fit.p(19.))
-                                    .text_color(match () {
-                                        _ if on => snow_hi(),
-                                        _ if usable => snow(),
-                                        _ => fog(),
-                                    })
-                                    .child(short.unwrap_or(&s.name).to_string()),
-                            )
-                        })
-                        .when(usable && !on, |d| d.cursor_pointer().on_click(self.act(Intent::Skin(s.id))))
-                },
-            )))
+                    let has_img = img_opt.is_some();
+                    div()
+                        .relative()
+                        .w(fit.p(38.))
+                        .h(fit.p(24.))
+                        .rounded(fit.p(6.))
+                        .bg(ink2())
+                        .overflow_hidden()
+                        .children(img_opt.map(|i| cover(i).rounded(fit.p(6.))))
+                        .when(!has_img, |d| d.child(swatch(&c.colors, fit.p(24.))))
+                        .into_any_element()
+                } else {
+                    swatch(&c.colors, fit.p(24.)).into_any_element()
+                };
+                let pill = row()
+                    .id(("chroma", c.id as u64))
+                    .p(px(2.))
+                    .rounded(if is_mythic || c.colors.is_empty() { fit.p(8.) } else { fit.p(16.) })
+                    .border(px(2.))
+                    .border_color(if on { alpha(gold(), 1.) } else { alpha(snow(), 0.14) })
+                    .when(!usable, |d| d.opacity(0.3))
+                    .when(usable && !on, |d| {
+                        d.cursor_pointer().hover(|s| s.border_color(snow())).on_click(self.act(Intent::Skin(c.id)))
+                    })
+                    .child(face);
+                let label = if c.display_name().is_empty() { "炫彩".to_string() } else { c.display_name().to_string() };
+                named(pill, label)
+            }))
     }
 
     /// 锁定或禁用，按钮上就写着是谁。
@@ -605,11 +772,12 @@ impl ChampSelect {
 
     // ------------------------------------------------------------ 底部
 
-    /// 符文和召唤师技能。
+    /// 符文和召唤师技能。海斗（KIWI）不使用局外符文页，只显示召唤师技能。
     fn kit(&self, fit: Fit, cx: &Context<Self>) -> Div {
         let store = self.store.read(cx);
         let model = &store.model;
         let spells = model.board.as_ref().and_then(|b| b.me()).map_or([0, 0], |m| m.spells);
+        let has_runes = model.has_runes();
         let page = model.current_page();
         let editable = page.is_some_and(|p| p.is_editable);
         let target = page.filter(|_| editable).map_or(0, |p| p.id);
@@ -622,6 +790,8 @@ impl ChampSelect {
             .gap(fit.p(10.))
             .rounded(fit.p(8.))
             .bg(ink2())
+            .border_1()
+            .border_color(alpha(snow(), 0.08))
             .cursor_pointer()
             .hover(|s| s.bg(ink3()))
             .child(perk(store, page.and_then(|p| p.selected_perk_ids.first().copied()).unwrap_or(0), fit.p(34.)))
@@ -635,15 +805,17 @@ impl ChampSelect {
             .bottom(fit.p(20.))
             .justify_center()
             .gap(fit.p(8.))
-            .child(icon_button(
-                "edit-page",
-                if editable { Icon::Edit } else { Icon::Add },
-                if editable { "编辑符文" } else { "新建符文页" },
-                Tone::Outline,
-                side,
-                Some(Box::new(cx.listener(move |this, _, _, cx| this.open_runes(target, cx)))),
-            ))
-            .child(pages)
+            .when(has_runes, |d| {
+                d.child(icon_button(
+                    "edit-page",
+                    if editable { Icon::Edit } else { Icon::Add },
+                    if editable { "编辑符文" } else { "新建符文页" },
+                    Tone::Outline,
+                    side,
+                    Some(Box::new(cx.listener(move |this, _, _, cx| this.open_runes(target, cx)))),
+                ))
+                .child(pages)
+            })
             .children((0..2).map(|slot| {
                 let button = div()
                     .id(("slot", slot as u64))
@@ -684,6 +856,34 @@ impl ChampSelect {
 
 fn opening(store: &Store) -> bool {
     store.model.ops.busy(OpKey::LaunchUx) || store.model.ops.busy(OpKey::ShowUx)
+}
+
+fn parse_hex(hex: &str) -> Option<Rgba> {
+    let raw = hex.trim().trim_start_matches('#');
+    u32::from_str_radix(raw, 16).ok().filter(|_| raw.len() == 6).map(rgb)
+}
+
+/// 炫彩双色圆点：斜切两半展示主副色调。
+fn swatch(colors: &[String], side: Pixels) -> Div {
+    let a = colors.first().and_then(|c| parse_hex(c)).unwrap_or_else(gold);
+    let b = colors.get(1).and_then(|c| parse_hex(c)).unwrap_or(a);
+    div().size(side).rounded_full().overflow_hidden().child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                window.paint_quad(fill(bounds, a).corner_radii(bounds.size.width / 2.));
+                let mut tri = PathBuilder::fill();
+                tri.move_to(point(bounds.right(), bounds.top()));
+                tri.line_to(point(bounds.right(), bounds.bottom()));
+                tri.line_to(point(bounds.left(), bounds.bottom()));
+                tri.close();
+                if let Ok(path) = tri.build() {
+                    window.paint_path(path, b);
+                }
+            },
+        )
+        .size_full(),
+    )
 }
 
 /// 我已经锁定，没有别的动作要做。

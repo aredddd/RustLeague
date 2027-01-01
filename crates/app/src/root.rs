@@ -27,6 +27,7 @@ use crate::{
     store::Store,
     text,
     theme::*,
+    update::{State as UpdateState, Updater},
     widgets::*,
 };
 
@@ -58,7 +59,7 @@ pub struct Root {
     pub clock: Entity<Countdown>,
     stage: Entity<Stage>,
     pub social: Entity<Social>,
-    lobby: Entity<LobbyView>,
+    pub lobby: Entity<LobbyView>,
     pub history: Entity<History>,
     after: Entity<After>,
     ready: Entity<ReadyCheck>,
@@ -69,6 +70,11 @@ pub struct Root {
     tab: Tab,
     /// 格子上一帧在不在，刚出现时把光标放进搜索框
     picking: bool,
+    /// 探测到的本机免 WeGame 直接启动入口
+    launcher: Option<crate::launcher::LaunchTarget>,
+    launcher_probed: bool,
+    /// 自动更新器（无 Shell 上下文的测试/截图里为空）
+    updater: Option<Entity<Updater>>,
     lost: Option<gpui::Subscription>,
 }
 
@@ -76,12 +82,18 @@ impl Root {
     pub fn new(store: Entity<Store>, insight: Entity<Insight>, cx: &mut Context<Self>) -> Self {
         cx.observe(&store, |this: &mut Self, store, cx| {
             // 断线重连后内容清空了，停在这一页时自动重新读
-            let model = &store.read(cx).model;
-            if let Some(section) = this.tab.section()
-                && model.connected
-                && model.me.is_some()
-                && *model.goods.load(section) == Load::Idle
-            {
+            let (client_running, reload) = {
+                let model = &store.read(cx).model;
+                let reload = this
+                    .tab
+                    .section()
+                    .filter(|&section| model.connected && model.me.is_some() && *model.goods.load(section) == Load::Idle);
+                (model.client_running, reload)
+            };
+            if !client_running && !this.launcher_probed {
+                this.probe_launcher(cx);
+            }
+            if let Some(section) = reload {
                 cx.defer(move |cx| store.update(cx, |s, cx| s.act(Intent::Load(section), cx)));
             }
             cx.notify();
@@ -98,7 +110,11 @@ impl Root {
             });
         })
         .detach();
-        Self {
+        let updater = crate::shell::updater(cx);
+        if let Some(u) = &updater {
+            cx.observe(u, |_this: &mut Self, _, cx| cx.notify()).detach();
+        }
+        let mut root = Self {
             champ,
             crew: cx.new(|cx| Crew::new(store.clone(), insight.clone(), cx)),
             side: cx.new(|cx| Side::new(store.clone(), insight.clone(), cx)),
@@ -115,12 +131,41 @@ impl Root {
             deal: cx.new(|cx| DealView::new(store.clone(), cx)),
             tab: Tab::Lobby,
             picking: false,
+            launcher: None,
+            launcher_probed: false,
+            updater,
             lost: None,
             store,
+        };
+        if !root.store.read(cx).model.client_running {
+            root.probe_launcher(cx);
         }
+        root
+    }
+
+    /// 免 WeGame 启动入口探测涉及注册表与磁盘检查，放后台线程执行，绝不阻塞建窗与弹窗首帧。
+    fn probe_launcher(&mut self, cx: &mut Context<Self>) {
+        if self.launcher_probed {
+            return;
+        }
+        self.launcher_probed = true;
+        let work = cx.background_spawn(async { crate::launcher::detect() });
+        cx.spawn(async move |this, cx| {
+            let found = work.await;
+            if found.is_some() {
+                let _ = this.update(cx, |this, cx| {
+                    this.launcher = found;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn show(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if self.tab != tab {
+            crate::sound::play(crate::sound::Sound::Click);
+        }
         if self.tab.section().is_some() && self.tab != tab {
             self.store.update(cx, |s, cx| s.release_thumbs(cx));
         }
@@ -164,6 +209,22 @@ impl Root {
         };
         let official = matches!(model.ux.mode, UxMode::Official | UxMode::GaveUp);
         let opening = model.ops.busy(OpKey::LaunchUx) || model.ops.busy(OpKey::ShowUx);
+        let muted = crate::sound::muted();
+        let sound_toggle = icon_button(
+            "sound-toggle",
+            if muted { Icon::SoundOff } else { Icon::SoundOn },
+            if muted { "已静音" } else { "提示音" },
+            Tone::Outline,
+            px(40.),
+            Some(Box::new(cx.listener(|_, _, _, cx| {
+                let next = !crate::sound::muted();
+                crate::sound::set_muted(next);
+                if !next {
+                    crate::sound::play(crate::sound::Sound::Click);
+                }
+                cx.notify();
+            }))),
+        );
         let hand_back = icon_button(
             "official",
             Icon::Official,
@@ -175,7 +236,9 @@ impl Root {
         row()
             .h(TOP_BAR)
             .flex_none()
-            .bg(alpha(ink0(), 0.55))
+            .bg(alpha(ink0(), 0.72))
+            .border_b_1()
+            .border_color(alpha(snow(), 0.08))
             .window_control_area(WindowControlArea::Drag)
             // 和下面各页的左边对齐；只有 Mac 预览时要给系统的三个圆点让位
             .pl(if cfg!(target_os = "macos") && !cfg!(feature = "shots") && !window.is_fullscreen() { px(84.) } else { EDGE })
@@ -191,14 +254,22 @@ impl Root {
             })
             .child(div().flex_1())
             .children(model.me.as_ref().filter(|_| model.connected).map(|m| {
+                let store = self.store.read(cx);
                 let rank = model.ranked.queues.iter().find(|r| r.queue_type == "RANKED_SOLO_5x5");
                 row()
-                    .gap(px(10.))
-                    .pr(px(16.))
+                    .h(px(34.))
+                    .px(px(10.))
+                    .mr(px(12.))
+                    .gap(px(9.))
+                    .rounded(RADIUS)
+                    .bg(alpha(ink1(), 0.75))
+                    .border_1()
+                    .border_color(alpha(snow(), 0.07))
                     .text_size(px(13.))
-                    .child(div().max_w(px(180.)).truncate().child(m.name().to_string()))
+                    .child(pic(store.profile_icon(m.profile_icon_id), m.name(), px(22.), px(11.)))
+                    .child(div().max_w(px(160.)).truncate().text_color(snow_hi()).child(m.name().to_string()))
                     .children(rank.map(|r| {
-                        row().gap(px(5.)).child(crest(self.store.read(cx), &r.tier, px(24.))).child(note(format!(
+                        row().gap(px(5.)).child(crest(store, &r.tier, px(20.))).child(note(format!(
                             "{} {}",
                             text::rank(&r.tier, &r.division),
                             r.league_points
@@ -218,6 +289,7 @@ impl Root {
                     .mr(px(8.)),
                 )
             })
+            .child(sound_toggle.mr(px(8.)))
             .child(hand_back)
             .child(div().w(px(12.)))
             .when(cfg!(target_os = "windows"), |d| d.children(window_buttons(window)))
@@ -243,6 +315,24 @@ impl Root {
                     .then(|| Box::new(|_: &_, _: &mut _, cx: &mut gpui::App| crate::elevate::relaunch(cx)) as Click),
             ))
         });
+        let launch_direct = (now == 0 && elevate.is_none()).then(|| self.launcher.clone()).flatten().map(|target| {
+            let store = self.store.clone();
+            let label = target.label;
+            row().pt(px(20.)).child(hero_button(
+                "launch-direct",
+                label,
+                Tone::Gold,
+                Some(Box::new(move |_: &_, _: &mut _, cx: &mut gpui::App| {
+                    if let Err(e) = crate::launcher::start(&target) {
+                        store.update(cx, |s, cx| {
+                            let now = s.now();
+                            s.model.toast(ToastKind::Error, format!("启动客户端失败：{e}"), now);
+                            cx.notify();
+                        });
+                    }
+                })),
+            ))
+        });
         col()
             .size_full()
             .relative()
@@ -262,6 +352,7 @@ impl Root {
             )
             .child(loud(title, px(84.)).text_color(snow_hi()))
             .children(elevate)
+            .children(launch_direct)
             .child(row().pt(px(36.)).gap(px(20.)).children(steps.iter().enumerate().map(|(i, (label, done))| {
                 let tint = if *done {
                     ally()
@@ -277,6 +368,55 @@ impl Root {
                     .child(div().text_size(px(13.)).text_color(tint).child(*label))
             })))
             .into_any_element()
+    }
+
+    fn update_banner(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let updater = self.updater.as_ref()?.clone();
+        let state = updater.read(cx).state().clone();
+        let (title, detail, actions) = match state {
+            UpdateState::Available(r) => (
+                format!("新版本 v{}", r.version),
+                format!("v{} → v{} · {}", env!("CARGO_PKG_VERSION"), r.version, r.source.label()),
+                true,
+            ),
+            UpdateState::Downloading(v) => (format!("正在下载 v{v}…"), String::new(), false),
+            UpdateState::Applying(v) => (format!("正在更新 v{v}…"), String::new(), false),
+            _ => return None,
+        };
+        let mut bar = row()
+            .flex_none()
+            .h(px(44.))
+            .px(EDGE)
+            .gap(px(12.))
+            .bg(alpha(ink1(), 0.92))
+            .border_b_1()
+            .border_color(alpha(gold(), 0.35))
+            .child(div().size(px(7.)).rounded_full().bg(gold()))
+            .child(bold(title, px(15.)).text_color(gold_hi()))
+            .when(!detail.is_empty(), |d| d.child(div().text_size(px(13.)).text_color(fog()).truncate().child(detail)))
+            .child(div().flex_1());
+        if actions {
+            let install = updater.clone();
+            let dismiss = updater;
+            bar = bar
+                .child(button(
+                    "update-install",
+                    "立即更新",
+                    Tone::Gold,
+                    Some(Box::new(move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut gpui::App| {
+                        install.update(cx, |u, cx| u.install(cx));
+                    })),
+                ))
+                .child(button(
+                    "update-dismiss",
+                    "忽略",
+                    Tone::Quiet,
+                    Some(Box::new(move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut gpui::App| {
+                        dismiss.update(cx, |u, cx| u.dismiss(cx));
+                    })),
+                ));
+        }
+        Some(bar.into_any_element())
     }
 
     fn toasts(&self, selecting: Option<Fit>, above: f32, cx: &Context<Self>) -> impl IntoElement {
@@ -475,8 +615,9 @@ impl Render for Root {
             .text_color(snow())
             .font_family(BODY)
             .text_size(size::BODY)
-            .child(div().absolute().inset_0().child(self.stage.clone()))
+            .child(over(self.stage.clone()))
             .child(self.top_bar(home, window, cx))
+            .children(self.update_banner(cx))
             .child(div().flex_1().min_h_0().child(body))
             .when(live && self.store.read(cx).model.deal.is_some(), |d| d.child(self.deal.clone()))
             .when(ready, |d| d.child(self.ready.clone()))

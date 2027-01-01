@@ -16,6 +16,7 @@ use crate::{
     goods::{self, Goods, Section},
     ops::{OpKey, OpState, Ops},
     runes::RuneDraft,
+    tft::{self, TftLoadout, TftSlot},
     ux::{Seen, UxAct, UxGuard, UxMode, Zone},
 };
 
@@ -60,7 +61,7 @@ pub mod uri {
 
 /// 事件流里只解析这些前缀，其余直接丢弃。
 pub fn wanted(u: &str) -> bool {
-    const PREFIXES: [&str; 13] = [
+    const PREFIXES: [&str; 15] = [
         uri::PHASE,
         uri::ME,
         uri::LOBBY,
@@ -74,6 +75,8 @@ pub fn wanted(u: &str) -> bool {
         uri::LP_CHANGE,
         uri::EOG,
         uri::HONOR_STEP,
+        tft::uri::LOADOUTS_PREFIX,
+        tft::uri::SELECTION_PREFIX,
     ];
     const EXACT: [&str; 13] = [
         uri::SESSION,
@@ -149,6 +152,8 @@ pub enum Effect {
     },
     /// 检测官方界面的间隔（毫秒）
     Poll(u64),
+    /// 立刻探测一次官方界面状态
+    ProbeNow,
     /// 游戏已拉起：关掉窗口，缩到托盘
     Hide,
     /// 需要用户看到：窗口关着就重新打开；`focus` 为真才提到前台
@@ -164,11 +169,23 @@ pub enum Intent {
     HandBack,
     /// 官方界面只收起、不关闭
     KeepUx(bool),
+    /// 正常请求官方客户端后台与界面一同退出（仅对局外可用，绝不碰游戏进程）
+    QuitClient,
     CreateQueue(i64),
+    /// 训练模式快捷入口（召唤师峡谷单人/可加电脑）
+    CreatePractice,
     /// 自定义房间，参数为是否征召（有禁用环节）
     CreateCustom {
         draft: bool,
     },
+    /// 自定义极地大乱斗
+    CreateCustomAram,
+    AddBot {
+        team: u16,
+        champion: i64,
+    },
+    RemoveBot(String),
+    SwitchTeams,
     StartCustom,
     LeaveLobby,
     Positions(String, String),
@@ -222,6 +239,11 @@ pub enum Intent {
     /// 在确认单上点了确认
     Commit,
     CloseDeal,
+    /// 切换云顶之弈装扮（小小英雄 / 棋盘 / 进攻特效）
+    EquipTft {
+        slot: TftSlot,
+        item_id: i64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -325,6 +347,7 @@ pub struct Model {
     pub lanes: HashMap<i64, Vec<String>>,
 
     pub goods: Goods,
+    pub tft: TftLoadout,
     pub deal: Option<Deal>,
     pub(crate) deal_seq: u64,
     /// 做完一笔后再刷新一次的时刻
@@ -353,8 +376,10 @@ const PATIENCE: Millis = 4_000;
 const RECHECK_MS: Millis = 1_000;
 /// 锁定成功后，会话最多这么久就该显示已完成
 const VERIFY_MS: Millis = 1_500;
-/// 选人时探测官方界面的间隔，它冒出来要尽快收
-const SELECT_POLL: u64 = 500;
+/// 就位确认时探测官方界面的间隔：匹配到人时后台常把原生客户端提到最前，要尽快收起
+const READY_POLL: u64 = 250;
+/// 排队和选人时探测官方界面的间隔，它冒出来要尽快收
+const SELECT_POLL: u64 = 300;
 /// 换过画面后多久才接受点击
 const CALM: Millis = 500;
 /// 官方界面里备战席换过之后的冷却，会话里没有这个字段，由界面自己计时
@@ -530,6 +555,9 @@ impl Model {
     }
 
     fn resource(&mut self, u: &str, mut data: Option<Value>, now: Millis, epoch_ms: f64, fetched: bool, fx: &mut Effects) {
+        if self.tft_resource(u, data.as_ref()) {
+            return;
+        }
         if self.goods_resource(u, &mut data, fetched, now, fx) {
             return;
         }
@@ -568,6 +596,7 @@ impl Model {
                     .flat_map(|l| l.members.iter().chain(&l.game_config.custom_team100).chain(&l.game_config.custom_team200));
                 let ids: Vec<i64> = ids.filter(|m| !m.is_bot).map(|m| m.summoner_id).collect();
                 self.need_summoners(&ids, fx);
+                self.ensure_tft(fx);
             }
             uri::INVITES => {
                 let had = self.invites.len();
@@ -598,6 +627,15 @@ impl Model {
                     self.cards = list;
                     self.cards_retry = None;
                     self.rest_bench(now);
+                }
+            }
+            uri::UX_REQUEST => {
+                // 后台请求官方界面露面（匹配成功、进选人、轮到自己选等）：往往早于阶段推送一步到达
+                let state = data.as_ref().and_then(|d| d["state"].as_str().or_else(|| d.as_str())).unwrap_or_default();
+                if state.starts_with("Show") && self.zone() != Zone::HandsOff && self.ux.mode == UxMode::Ours {
+                    self.ux.nudge(now);
+                    fx.push(Effect::ProbeNow);
+                    self.guard_ux(now, fx);
                 }
             }
             uri::SKINS => self.skins = parse_list(data.unwrap_or_default()),
@@ -746,6 +784,7 @@ impl Model {
             self.stretch += 1;
         }
         self.late = false;
+        let mut shown = false;
         match phase {
             Phase::GameStart | Phase::InGame if !old.in_game() => {
                 self.eog = None;
@@ -754,10 +793,29 @@ impl Model {
                 fx.push(Effect::Poll(5_000));
                 fx.push(Effect::Hide);
             }
-            Phase::ReadyCheck | Phase::Reconnect | Phase::Failed => self.show(fx),
+            Phase::Matchmaking => {
+                fx.push(Effect::Poll(SELECT_POLL));
+            }
+            Phase::ReadyCheck => {
+                fx.push(Effect::Poll(READY_POLL));
+                fx.push(Effect::ProbeNow);
+                self.ux.nudge(now);
+                // 就位确认推送先到时已经提过一次前台，不重复发聚焦
+                if !self.ready.as_ref().is_some_and(|r| r.state == "InProgress") {
+                    self.show(fx);
+                    shown = true;
+                }
+            }
+            Phase::Reconnect | Phase::Failed => {
+                self.show(fx);
+                shown = true;
+            }
             Phase::ChampSelect => {
                 fx.push(Effect::Poll(SELECT_POLL));
+                fx.push(Effect::ProbeNow);
+                self.ux.nudge(now);
                 self.show(fx);
+                shown = true;
                 for u in [uri::SESSION, uri::CARDS, uri::PICKABLE, uri::BANNABLE, uri::SKINS, uri::CONVERSATIONS] {
                     self.fetch(u, fx);
                 }
@@ -774,11 +832,11 @@ impl Model {
             }
             _ => {}
         }
-        if old.in_game() && !phase.in_game() {
+        if old.in_game() && !phase.in_game() && !shown {
             self.show(fx);
         }
-        let slowed = old.in_game() || old == Phase::ChampSelect;
-        if slowed && !phase.in_game() && phase != Phase::ChampSelect {
+        let fast = |p| matches!(p, Phase::Matchmaking | Phase::ReadyCheck | Phase::ChampSelect);
+        if (old.in_game() || fast(old)) && !phase.in_game() && !fast(phase) {
             fx.push(Effect::Poll(1_500));
         }
         if phase != Phase::ChampSelect && old == Phase::ChampSelect {
@@ -847,7 +905,14 @@ impl Model {
         }
 
         let my_champion = |b: &Option<Board>| b.as_ref().and_then(|b| b.me()).filter(|m| m.locked).map(|m| m.champion);
+        let received_swaps = |b: &Option<Board>| {
+            b.as_ref().map_or(0, |b| {
+                b.allies.iter().flat_map(|s| &s.swaps).filter(|s| s.state == crate::champ::SwapState::Received).count()
+            })
+        };
         let before = my_champion(&self.board);
+        let prev_stage = self.board.as_ref().map(|b| b.stage);
+        let prev_swaps = received_swaps(&self.board);
         // 本地高亮：后台已确认、或目标动作已结束时，就以后台为准。
         if let Some((action, champion)) = self.hover {
             let still = next.actions.iter().flatten().find(|a| a.id == action && !a.completed);
@@ -855,12 +920,24 @@ impl Model {
                 self.hover = None;
             }
         }
-        self.late |= matches!(next.timer.phase.as_str(), "FINALIZATION" | "GAME_STARTING");
+        // 仅在真正拉起游戏前的 GAME_STARTING 阶段彻底停手；FINALIZATION（约 25-30 秒）仍保持只收起不关闭，
+        // 避免最后 10 秒原生客户端弹出并固定盖住画面，同时绝不调用 kill-ux，无秒退风险。
+        self.late |= next.timer.phase == "GAME_STARTING";
+        let now_stage = board.stage;
         self.session = Some(next);
         self.board = Some(board);
         self.rest_bench(now);
         if my_champion(&self.board).is_some_and(|c| Some(c) != before) {
             self.fetch(uri::SKINS, fx);
+        }
+        // 轮到自己禁用、选人、收到交换请求或进入最后调整时，原生客户端常主动跳到前台；立刻加速探测与收起
+        let new_swap = received_swaps(&self.board) > prev_swaps;
+        if (new_swap || (Some(now_stage) != prev_stage && matches!(now_stage, Stage::MyBan | Stage::MyPick | Stage::Finalizing)))
+            && !self.late
+            && self.ux.mode == UxMode::Ours
+        {
+            self.ux.nudge(now);
+            fx.push(Effect::ProbeNow);
         }
         self.fetch_room(fx);
         if self.pool_retry.is_none() && self.missing_pool().is_some() {
@@ -904,6 +981,7 @@ impl Model {
         // 换账号也走这里，上一个账号的东西不能留
         let art = std::mem::take(&mut self.goods.art);
         self.goods = Goods { art, ..Default::default() };
+        self.tft.clear_live();
         self.end_champ_select();
         self.phase = Phase::None;
         self.phase_known = false;
@@ -945,6 +1023,13 @@ impl Model {
         }
     }
 
+    /// 当前是否应启用 Windows 事件驱动毫秒级压制原生客户端窗口：
+    /// 接管期间一直接管窗口显示（选人末尾和进对局瞬间也不撤掉）：进对局时后台会重新拉起并显示官方界面，
+    /// 撤掉压制它就会直接弹到加载/游戏画面上。压制只做纯窗口隐藏，不关进程、不碰游戏本体。
+    pub fn should_suppress_ux(&self) -> bool {
+        self.connected && self.ux.mode == UxMode::Ours && !self.ux.yielded
+    }
+
     /// 人在大厅、没有排队也没有对局，可以趁空做点不急的事。
     pub(crate) fn at_ease(&self) -> bool {
         self.connected && self.zone() == Zone::Calm
@@ -957,7 +1042,10 @@ impl Model {
         }
         match self.ux.observe(self.ux_seen, self.zone(), now) {
             Some(UxAct::Kill) => self.post(OpKey::KillUx, "/riotclient/kill-ux", None, now, fx),
-            Some(UxAct::Minimize) => self.post(OpKey::MinimizeUx, "/riotclient/ux-minimize", None, now, fx),
+            Some(UxAct::Minimize) => {
+                // 只收起官方界面，不再反复发 Show { focus: true }，避免与原生客户端来回互抢焦点
+                self.post(OpKey::MinimizeUx, "/riotclient/ux-minimize", None, now, fx);
+            }
             None => {}
         }
         if was != UxMode::GaveUp && self.ux.mode == UxMode::GaveUp {
@@ -992,7 +1080,32 @@ impl Model {
                 self.ux.keep = keep;
                 self.guard_ux(now, f);
             }
-            Intent::CreateQueue(_) | Intent::CreateCustom { .. } => self.enter_room(intent, now, f),
+            Intent::QuitClient => {
+                if !self.phase.in_game() {
+                    self.ux.hand_back();
+                    self.post(OpKey::QuitClient, "/process-control/v1/process/quit", None, now, f);
+                }
+            }
+            Intent::CreateQueue(_) | Intent::CreatePractice | Intent::CreateCustom { .. } | Intent::CreateCustomAram => {
+                self.enter_room(intent, now, f)
+            }
+            Intent::AddBot { team, champion } => {
+                let body = json!({ "botDifficulty": "MEDIUM", "championId": champion, "teamId": team.to_string() });
+                self.post(OpKey::AddBot, "/lol-lobby/v1/lobby/custom/bots", Some(body), now, f);
+            }
+            Intent::RemoveBot(internal) => {
+                if !internal.is_empty() {
+                    self.request(
+                        OpKey::RemoveBot,
+                        Method::Delete,
+                        &format!("/lol-lobby/v1/lobby/custom/bots/{internal}"),
+                        None,
+                        now,
+                        f,
+                    );
+                }
+            }
+            Intent::SwitchTeams => self.post(OpKey::SwitchTeams, "/lol-lobby/v1/lobby/custom/switch-teams", None, now, f),
             Intent::StartCustom => self.post(OpKey::StartSearch, "/lol-lobby/v1/lobby/custom/start-champ-select", None, now, f),
             Intent::LeaveLobby => {
                 self.request(OpKey::LeaveLobby, Method::Delete, uri::LOBBY, None, now, f);
@@ -1169,6 +1282,7 @@ impl Model {
             Intent::Prepare(kind) => self.deal_open(kind, now, f),
             Intent::Commit => self.deal_commit(now, f),
             Intent::CloseDeal => self.deal_close(f),
+            Intent::EquipTft { slot, item_id } => self.equip_tft(slot, item_id, now, f),
         }
         fx
     }
@@ -1274,7 +1388,7 @@ impl Model {
         }
     }
 
-    /// 当前对局模式，例如 CLASSIC、ARAM、KIWI。
+    /// 当前对局模式，例如 CLASSIC、ARAM、KIWI、PRACTICETOOL、TFT。
     pub fn game_mode(&self) -> &str {
         let config = self.lobby.as_ref().map(|l| &l.game_config);
         let queue = self.session.as_ref().map(|s| s.queue_id).filter(|&q| q > 0).or(config.map(|c| c.queue_id)).unwrap_or(0);
@@ -1283,6 +1397,18 @@ impl Model {
             .filter(|m| !m.is_empty())
             .or_else(|| self.queues.iter().find(|q| q.id == queue).map(|q| q.game_mode.as_str()))
             .unwrap_or("CLASSIC")
+    }
+
+    /// 当前选人是否使用局外符文页。海克斯大乱斗（KIWI / 2400）使用局内强化符文，不显示符文页选择。
+    pub fn has_runes(&self) -> bool {
+        let queue = self
+            .session
+            .as_ref()
+            .map(|s| s.queue_id)
+            .filter(|&q| q > 0)
+            .or_else(|| self.lobby.as_ref().map(|l| l.game_config.queue_id))
+            .unwrap_or(0);
+        self.game_mode() != "KIWI" && queue != 2400
     }
 
     /// 选人界面缺了关键的东西，用户在这里选不了英雄。界面据此说明，并给出切回官方界面的按钮。
@@ -1345,8 +1471,24 @@ impl Model {
     }
 
     pub(crate) fn create_room(&mut self, intent: &Intent, now: Millis, fx: &mut Effects) {
+        let owner = self.me.as_ref().map_or("练习".into(), |m| format!("{}的房间", m.name()));
         match *intent {
             Intent::CreateQueue(id) => self.post(OpKey::CreateLobby, uri::LOBBY, Some(json!({ "queueId": id })), now, fx),
+            Intent::CreatePractice => {
+                let body = json!({
+                    "customGameLobby": {
+                        "configuration": {
+                            "gameMode": "PRACTICETOOL", "gameMutator": "", "gameServerRegion": "", "mapId": 11,
+                            "mutators": { "id": 1 },
+                            "spectatorPolicy": "NotAllowed", "teamSize": 5
+                        },
+                        "lobbyName": "训练模式",
+                        "lobbyPassword": ""
+                    },
+                    "isCustom": true
+                });
+                self.post(OpKey::CreateLobby, uri::LOBBY, Some(body), now, fx);
+            }
             Intent::CreateCustom { draft } => {
                 let body = json!({
                     "customGameLobby": {
@@ -1355,7 +1497,22 @@ impl Model {
                             "mutators": { "id": if draft { 2 } else { 1 } },
                             "spectatorPolicy": "AllAllowed", "teamSize": 5
                         },
-                        "lobbyName": self.me.as_ref().map_or("练习".into(), |m| format!("{}的练习", m.name())),
+                        "lobbyName": owner,
+                        "lobbyPassword": format!("{:04}", now % 10_000)
+                    },
+                    "isCustom": true
+                });
+                self.post(OpKey::CreateLobby, uri::LOBBY, Some(body), now, fx);
+            }
+            Intent::CreateCustomAram => {
+                let body = json!({
+                    "customGameLobby": {
+                        "configuration": {
+                            "gameMode": "ARAM", "gameMutator": "", "gameServerRegion": "", "mapId": 12,
+                            "mutators": { "id": 4 },
+                            "spectatorPolicy": "AllAllowed", "teamSize": 5
+                        },
+                        "lobbyName": owner,
                         "lobbyPassword": format!("{:04}", now % 10_000)
                     },
                     "isCustom": true
@@ -1412,6 +1569,12 @@ impl Model {
             }
             // 收不起来就让它留着，不值得打断用户；结果已经写进日志
             OpState::Failed(_) if key == OpKey::MinimizeUx => {}
+            // 部分外服环境拒绝 kill-ux，自动改用收起兜底
+            OpState::Failed(_) if key == OpKey::KillUx => {
+                self.ux.kill_failed(now);
+                self.guard_ux(now, fx);
+            }
+            OpState::Failed(_) if matches!(key, OpKey::TftCosmetic(_)) && self.tft_sent(op, false, now, fx) => {}
             OpState::Failed(why) => {
                 self.error(format!("{}失败：{why}", key.label()), now);
                 if matches!(key, OpKey::CompleteAction(_)) {
@@ -1425,6 +1588,9 @@ impl Model {
                 OpKey::SavePage | OpKey::DeletePage | OpKey::SelectPage => self.fetch(uri::PAGES, fx),
                 OpKey::CompleteAction(id) => self.verify = Some((id, now + VERIFY_MS)),
                 OpKey::Invite(_) => self.toast(ToastKind::Info, "邀请已发出".into(), now),
+                OpKey::TftCosmetic(_) => {
+                    self.tft_sent(op, true, now, fx);
+                }
                 _ => {}
             },
             OpState::InFlight { .. } => {}
@@ -1443,7 +1609,7 @@ impl Model {
         }
     }
 
-    fn error(&mut self, text: String, now: Millis) {
+    pub(crate) fn error(&mut self, text: String, now: Millis) {
         self.toast(ToastKind::Error, text, now);
     }
 
@@ -1564,5 +1730,48 @@ mod tests {
         }
         let good = super::lanes(Some(json!({ "266": { "recommendedPositions": ["top"] } })));
         assert_eq!(good[&266], ["TOP"]);
+    }
+
+    #[test]
+    fn kiwi_hides_runes_while_other_modes_keep_them() {
+        let mut m = super::Model::default();
+        assert!(m.has_runes());
+        m.session = Some(lcu::types::ChampSelectSession { queue_id: 2400, ..Default::default() });
+        assert!(!m.has_runes());
+        m.session = Some(lcu::types::ChampSelectSession { queue_id: 450, ..Default::default() });
+        assert!(m.has_runes());
+        m.session = None;
+        m.lobby = Some(lcu::types::Lobby {
+            game_config: lcu::types::GameConfig { game_mode: "KIWI".into(), ..Default::default() },
+            ..Default::default()
+        });
+        assert!(!m.has_runes());
+    }
+
+    #[test]
+    fn suppression_stays_on_through_champ_select_tail_and_game_entry() {
+        let mut m = super::Model { connected: true, phase_known: true, ..Default::default() };
+        m.ux.mode = super::UxMode::Ours;
+        for phase in [super::Phase::Lobby, super::Phase::ReadyCheck, super::Phase::ChampSelect] {
+            m.phase = phase;
+            assert!(m.should_suppress_ux());
+        }
+        // 选人末尾（GAME_STARTING）与进对局后后台会重新拉起官方界面，压制不能撤
+        m.phase = super::Phase::ChampSelect;
+        m.late = true;
+        assert!(m.should_suppress_ux());
+        for phase in [super::Phase::GameStart, super::Phase::InGame] {
+            m.phase = phase;
+            assert!(m.should_suppress_ux());
+        }
+        // 切回官方、让出或断线后立即停手
+        m.ux.yielded = true;
+        assert!(!m.should_suppress_ux());
+        m.ux.yielded = false;
+        m.ux.mode = super::UxMode::Official;
+        assert!(!m.should_suppress_ux());
+        m.ux.mode = super::UxMode::Ours;
+        m.connected = false;
+        assert!(!m.should_suppress_ux());
     }
 }

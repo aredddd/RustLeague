@@ -629,7 +629,9 @@ impl Side {
             return quiet(why);
         }
         let rank = card.rank.clone().unwrap_or_default();
-        let tier = rank.solo.as_ref().map_or("", |r| r.tier.as_str());
+        let primary = rank.solo.as_ref().or(rank.flex.as_ref());
+        let tier = primary.map_or("", |r| r.tier.as_str());
+        let flex_extra = rank.solo.is_some().then_some(rank.flex.as_ref()).flatten();
         let used = card.on_champion.as_ref().filter(|_| card.champion > 0).map(|f| match f.recent.games {
             0 => "近期没用过".to_string(),
             n => format!("近期 {n} 场 {:.0}%", f.recent.win_rate() * 100.),
@@ -666,9 +668,7 @@ impl Side {
                         col()
                             .flex_1()
                             .min_w_0()
-                            .child(
-                                bold(people::rank_text(rank.solo.as_ref()), fit.p(14.)).truncate().text_color(tier_color(tier)),
-                            )
+                            .child(bold(people::rank_detail(primary), fit.p(14.)).truncate().text_color(tier_color(tier)))
                             .child(note(people::summary(card)).text_size(fit.p(12.)).truncate()),
                     )
                     .children(used.map(|u| {
@@ -678,6 +678,11 @@ impl Side {
                             .child(face(store, card.champion, fit.p(20.), fit.p(4.)))
                             .child(note(u).text_size(fit.p(12.)))
                     })),
+            )
+            .children(
+                flex_extra.map(|f| {
+                    note(format!("灵活 {}", people::rank_detail(Some(f)))).px(fit.p(8.)).text_size(fit.p(12.)).truncate()
+                }),
             )
             .child(div().flex_none().px(fit.p(8.)).child(people::favorites(store, &card.favorites, fit)))
             .when(!card.me, |d| d.child(div().flex_none().px(fit.p(8.)).child(self.note.clone())))

@@ -56,6 +56,14 @@ impl Watchdog {
             state.tell();
         }
     }
+
+    /// 明确撤防：用户选择“仅退出 RustLeague”或“退出全部”时，退出后不要再把官方界面拉回来。
+    pub fn disarm(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.ours = false;
+        state.creds = None;
+        state.tell();
+    }
 }
 
 impl State {
@@ -83,7 +91,10 @@ pub fn run() {
         last = parse(&line);
     }
     if let Some(creds) = last {
+        // 无论主程序正常退出还是崩溃，先恢复原生音频、唤回官方界面并确保隐藏窗口 100% 还原可见
+        crate::ux_audio::set_ux_muted(false);
         let _ = lcu::engine::restore_official_ux(&creds);
+        crate::ux_suppress::restore_all_ux_windows();
     }
 }
 

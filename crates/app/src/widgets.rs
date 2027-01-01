@@ -89,7 +89,10 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, tone: To
         (_, false) => base.bg(ink2()).text_color(mist()),
     };
     match click {
-        Some(f) => base.cursor_pointer().on_click(f),
+        Some(f) => base.cursor_pointer().on_click(move |e, w, cx| {
+            crate::sound::play(crate::sound::Sound::Click);
+            f(e, w, cx);
+        }),
         None => base.cursor_default(),
     }
 }
@@ -144,7 +147,10 @@ pub fn hero_button(id: impl Into<ElementId>, label: impl Into<SharedString>, ton
         })
         .child(div().relative().child(label.into()))
         .map(|d| match click {
-            Some(f) => d.cursor_pointer().active(|s| s.opacity(0.8)).on_click(f),
+            Some(f) => d.cursor_pointer().active(|s| s.opacity(0.8)).on_click(move |e, w, cx| {
+                crate::sound::play(crate::sound::Sound::Click);
+                f(e, w, cx);
+            }),
             None => d.cursor_default(),
         })
 }
@@ -169,7 +175,10 @@ pub fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool, 
                 }
             },
         )
-        .on_click(click)
+        .on_click(move |e, w, cx| {
+            crate::sound::play(crate::sound::Sound::Click);
+            click(e, w, cx);
+        })
         .child(label.into())
 }
 
@@ -489,7 +498,7 @@ pub fn lane(position: &str, side: Pixels, on: Rgba) -> impl IntoElement {
 pub fn enter(id: impl Into<ElementId>, element: Div) -> AnyElement {
     element
         .relative()
-        .with_animation(id, Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()), |e, t| {
+        .with_animation(id, Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()).with_max_fps(60.), |e, t| {
             e.opacity(t).top(px((1.0 - t) * 10.0))
         })
         .into_any_element()

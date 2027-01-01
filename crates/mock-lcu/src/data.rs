@@ -63,6 +63,8 @@ fn queues() -> Value {
         q(480, "快速模式", "快速", 11, "SWIFTPLAY", false, true, 5, true),
         q(450, "极地大乱斗", "大乱斗", 12, "ARAM", false, false, 5, true),
         q(2400, "海克斯大乱斗", "海克斯", 12, "KIWI", false, false, 5, true),
+        q(1100, "云顶之弈 排位赛", "云顶排位", 22, "TFT", true, false, 3, true),
+        q(1090, "云顶之弈 匹配模式", "云顶之弈", 22, "TFT", false, false, 8, true),
         q(1700, "斗魂竞技场", "斗魂", 30, "CHERRY", false, false, 8, false),
     ])
 }
@@ -97,9 +99,16 @@ const FRIENDS: [(i64, &str, &str, &str, &str, &str, &str); 14] = [
 ];
 
 pub fn friends() -> Vec<Value> {
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
     FRIENDS
         .iter()
         .map(|(id, name, tag, availability, status, game, group)| {
+            let started = if *game == "inGame" {
+                let mins = 12 + (*id % 19);
+                (now_ms - mins * 60_000).to_string()
+            } else {
+                String::new()
+            };
             json!({
                 "id": format!("{id}@hn10.pvp.net"), "pid": format!("{id}@hn10.pvp.net"), "summonerId": id,
                 "puuid": format!("00000000-0000-4000-8000-{id:012}"),
@@ -109,6 +118,7 @@ pub fn friends() -> Vec<Value> {
                 "lastSeenOnlineTimestamp": null,
                 "lol": {
                     "gameStatus": game, "championId": (id % 150).to_string(), "level": (30 + id % 400).to_string(),
+                    "timeStamp": started,
                     "rankedLeagueTier": (["GOLD", "PLATINUM", "EMERALD", "DIAMOND"][*id as usize % 4]),
                     "rankedLeagueDivision": (["I", "II", "III", "IV"][*id as usize % 4])
                 }
@@ -143,7 +153,9 @@ pub fn ranked(lp: i64) -> Value {
         { "queueType": "RANKED_SOLO_5x5", "tier": "EMERALD", "division": "II", "leaguePoints": lp, "wins": 87, "losses": 79,
           "isProvisional": false, "previousSeasonEndTier": "PLATINUM", "previousSeasonEndDivision": "I" },
         { "queueType": "RANKED_FLEX_SR", "tier": "PLATINUM", "division": "I", "leaguePoints": 41, "wins": 23, "losses": 18,
-          "isProvisional": false, "previousSeasonEndTier": "GOLD", "previousSeasonEndDivision": "III" }
+          "isProvisional": false, "previousSeasonEndTier": "GOLD", "previousSeasonEndDivision": "III" },
+        { "queueType": "RANKED_TFT", "tier": "DIAMOND", "division": "IV", "leaguePoints": 34, "wins": 19, "losses": 15,
+          "isProvisional": false, "previousSeasonEndTier": "EMERALD", "previousSeasonEndDivision": "II" }
     ]})
 }
 
@@ -305,10 +317,36 @@ pub fn asset_lists() -> Vec<(&'static str, Value)> {
         ],
         "LootRecipes": [], "LootTables": [], "LootBundles": []
     });
+    let tft_companions = json!([
+        { "itemId": 30001, "contentId": "tft-comp-1", "name": "河灵", "loadoutsIcon": art_path(103_000, "tile"), "level": 1, "speciesName": "河灵" },
+        { "itemId": 30002, "contentId": "tft-comp-2", "name": "羽饰骑士", "loadoutsIcon": art_path(86_000, "tile"), "level": 2, "speciesName": "羽饰骑士" },
+        { "itemId": 30003, "contentId": "tft-comp-3", "name": "胖胖龙", "loadoutsIcon": art_path(157_000, "tile"), "level": 3, "speciesName": "胖胖龙" },
+        { "itemId": 30004, "contentId": "tft-comp-4", "name": "小小亚索", "loadoutsIcon": art_path(157_001, "tile"), "level": 1, "speciesName": "小小英雄" },
+        { "itemId": 30005, "contentId": "tft-comp-5", "name": "小小阿狸", "loadoutsIcon": art_path(103_015, "tile"), "level": 1, "speciesName": "小小英雄" },
+        { "itemId": 30006, "contentId": "tft-comp-6", "name": "夜月兔", "loadoutsIcon": art_path(222_004, "tile"), "level": 2, "speciesName": "夜月兔" },
+        { "itemId": 30099, "contentId": "tft-comp-99", "name": "未拥有小小英雄", "loadoutsIcon": art_path(238_003, "tile"), "level": 1, "speciesName": "其他" }
+    ]);
+    let tft_maps = json!([
+        { "itemId": 1001, "contentId": "tft-map-1", "name": "默认棋盘", "loadoutsIcon": "/lol-game-data/assets/content/src/LeagueClient/GameModeAssets/TFT/img/parties-background.jpg", "level": 0, "groupName": "经典" },
+        { "itemId": 1002, "contentId": "tft-map-2", "name": "弗雷尔卓德", "loadoutsIcon": "/lol-game-data/assets/content/src/LeagueClient/GameModeAssets/ARAM/img/parties-background.jpg", "level": 0, "groupName": "主题" },
+        { "itemId": 1003, "contentId": "tft-map-3", "name": "神龙之境", "loadoutsIcon": "/lol-game-data/assets/content/src/LeagueClient/GameModeAssets/Classic_SRU/img/map-south.png", "level": 0, "groupName": "神话" },
+        { "itemId": 1004, "contentId": "tft-map-4", "name": "星之守护者", "loadoutsIcon": "/lol-game-data/assets/content/src/LeagueClient/GameModeAssets/Cherry/img/parties-background.jpg", "level": 0, "groupName": "神话" },
+        { "itemId": 1099, "contentId": "tft-map-99", "name": "未拥有棋盘", "loadoutsIcon": "", "level": 0, "groupName": "其他" }
+    ]);
+    let tft_booms = json!([
+        { "itemId": 2001, "contentId": "tft-boom-1", "name": "默认进攻", "loadoutsIcon": format!("{A}chest_generic.png"), "level": 1, "groupName": "经典" },
+        { "itemId": 2002, "contentId": "tft-boom-2", "name": "海克斯光束", "loadoutsIcon": format!("{A}Masterwork_chest_224.png"), "level": 2, "groupName": "海克斯" },
+        { "itemId": 2003, "contentId": "tft-boom-3", "name": "星辰坠落", "loadoutsIcon": format!("{A}Mythic_Essence_490px.png"), "level": 3, "groupName": "神话" },
+        { "itemId": 2004, "contentId": "tft-boom-4", "name": "金铲铲冲击", "loadoutsIcon": format!("{A}Capsule_3.png"), "level": 3, "groupName": "赛季" },
+        { "itemId": 2099, "contentId": "tft-boom-99", "name": "未拥有特效", "loadoutsIcon": "", "level": 1, "groupName": "其他" }
+    ]);
     vec![
         ("/lol-game-data/assets/v1/skins.json", Value::Object(map)),
         ("/lol-game-data/assets/v1/loot.json", loot),
         ("/lol-game-data/assets/v1/ward-skins.json", Value::Array(wards())),
         ("/lol-game-data/assets/v1/summoner-emotes.json", Value::Array(emotes())),
+        ("/lol-game-data/assets/v1/companions.json", tft_companions),
+        ("/lol-game-data/assets/v1/tftmapskins.json", tft_maps),
+        ("/lol-game-data/assets/v1/tftdamageskins.json", tft_booms),
     ]
 }

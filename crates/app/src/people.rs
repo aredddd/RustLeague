@@ -106,6 +106,17 @@ pub fn rank_text(line: Option<&RankLine>) -> String {
     line.map_or("未定级".into(), |r| format!("{} {} 点", text::rank(&r.tier, &r.division), r.points))
 }
 
+/// 5V5 段位加胜率与场次，用于选人和对局中双方名单。
+pub fn rank_detail(line: Option<&RankLine>) -> String {
+    let Some(r) = line else { return "未定级".into() };
+    let games = r.wins + r.losses;
+    if games > 0 {
+        format!("{} {} 点 · {} 场 {}%", text::rank(&r.tier, &r.division), r.points, games, r.wins * 100 / games)
+    } else {
+        rank_text(Some(r))
+    }
+}
+
 /// 常用英雄：头像，下面是近期场次和胜率；近期没打过的只写成就等级。
 pub fn favorites(store: &Store, list: &[Favorite], fit: Fit) -> Div {
     row().items_start().justify_between().children(list.iter().take(5).map(|f| {
@@ -132,13 +143,15 @@ pub fn line(store: &Store, card: &PlayerCard, fit: Fit) -> AnyElement {
         (_, true) => store.model.champion_name(card.champion).to_string(),
         _ => card.name.clone(),
     };
-    let solo = card.rank.as_ref().map(|r| rank_text(r.solo.as_ref().or(r.flex.as_ref())));
+    let solo = card.rank.as_ref().map(|r| rank_detail(r.solo.as_ref().or(r.flex.as_ref())));
     row()
         .h(fit.p(64.))
         .px(fit.p(12.))
         .gap(fit.p(12.))
         .rounded(RADIUS)
         .bg(if card.me { alpha(ink3(), 0.85) } else { glass() })
+        .border_1()
+        .border_color(alpha(snow(), 0.07))
         .child(face(store, card.champion, fit.p(44.), fit.p(6.)))
         .child(
             col()
@@ -149,12 +162,10 @@ pub fn line(store: &Store, card: &PlayerCard, fit: Fit) -> AnyElement {
                     row()
                         .gap(fit.p(8.))
                         .child(bold(name, fit.p(15.)).truncate().text_color(snow_hi()))
-                        .children(card.party.map(|p| party(p, fit))),
+                        .children(card.party.map(|p| party(p, fit)))
+                        .children(card.note.as_ref().map(|n| note(n.text.clone()).truncate().text_color(warn()))),
                 )
-                .child(match &card.note {
-                    Some(n) => note(n.text.clone()).truncate().text_color(warn()),
-                    None => note(solo.unwrap_or_default()).truncate(),
-                }),
+                .child(note(solo.unwrap_or_default()).truncate()),
         )
         .child(
             col()
@@ -259,5 +270,12 @@ mod tests {
         assert_eq!(summary(&card(2)), "20 场 60%，KDA 3.0");
         assert_eq!(summary(&card(-4)), "20 场 60%，KDA 3.0，4 连败");
         assert_eq!(summary(&PlayerCard::default()), "近期没有对局");
+    }
+
+    #[test]
+    fn rank_detail_includes_games_and_win_rate() {
+        let r = RankLine { tier: "EMERALD".into(), division: "II".into(), points: 58, wins: 87, losses: 79 };
+        assert_eq!(rank_detail(Some(&r)), "流光翡翠 II 58 点 · 166 场 52%");
+        assert_eq!(rank_detail(None), "未定级");
     }
 }

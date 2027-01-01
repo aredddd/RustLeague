@@ -83,6 +83,9 @@ lcu_types! {
         summoner_icon_id: i64,
         is_leader: bool,
         is_bot: bool,
+        bot_champion_id: i64,
+        bot_difficulty: String,
+        bot_id: String,
         ready: bool,
         first_position_preference: String,
         second_position_preference: String,
@@ -228,6 +231,15 @@ lcu_types! {
         total_time_in_phase: f64,
         is_infinite: bool,
     }
+    SkinOwnership {
+        owned: bool,
+        loyalty_reward: bool,
+        xbox_gp_reward: bool,
+        rental: SkinRental,
+    }
+    SkinRental {
+        rented: bool,
+    }
     CarouselSkin {
         id: i64,
         champion_id: i64,
@@ -235,11 +247,25 @@ lcu_types! {
         is_base: bool,
         unlocked: bool,
         disabled: bool,
+        ownership: SkinOwnership,
         splash_path: String,
         tile_path: String,
         child_skins: Vec<ChildSkin>,
     }
-    ChildSkin { id: i64, name: String, unlocked: bool, disabled: bool, colors: Vec<String>, chroma_preview_path: String }
+    ChildSkin {
+        id: i64,
+        name: String,
+        short_name: String,
+        is_base: bool,
+        unlocked: bool,
+        disabled: bool,
+        ownership: SkinOwnership,
+        colors: Vec<String>,
+        chroma_preview_path: String,
+        splash_path: String,
+        tile_path: String,
+        stage: i64,
+    }
 
     // ---- 符文 ----
     PerkPage {
@@ -400,6 +426,7 @@ lcu_types! {
         items: Vec<i64>,
         spell1_id: i64,
         spell2_id: i64,
+        /// 召唤师账号等级（非局内英雄等级；局内英雄等级在 `stats["LEVEL"]`）
         level: i64,
         /// 大写下划线的键，例如 CHAMPIONS_KILLED
         stats: HashMap<String, Value>,
@@ -544,6 +571,16 @@ lcu_types! {
 
     /// 图标与名称索引的一条，见 [`crate::slim`]
     ArtEntry { key: String, name: String, image: String, splash: String }
+
+    /// 云顶之弈装扮（小小英雄 / 棋盘 / 进攻特效），由 [`crate::slim`] 从静态清单精简得到
+    TftCosmetic {
+        item_id: i64,
+        content_id: String,
+        name: String,
+        loadouts_icon: String,
+        level: i64,
+        group_name: String,
+    }
 }
 
 impl ParticipantStats {
@@ -558,7 +595,12 @@ impl ParticipantStats {
 
 impl EogPlayer {
     pub fn stat(&self, key: &str) -> i64 {
-        self.stats.get(key).and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))).unwrap_or(0)
+        self.stats
+            .get(key)
+            .and_then(|v| {
+                v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)).or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+            })
+            .unwrap_or(0)
     }
 
     pub fn display_name(&self) -> &str {
@@ -579,6 +621,39 @@ impl Friend {
 
     pub fn lol(&self, key: &str) -> &str {
         self.lol.get(key).and_then(Value::as_str).unwrap_or("")
+    }
+
+    /// 好友当前对局开始时间（Unix 毫秒）。后台有时给字符串，有时给数字。
+    pub fn game_started_ms(&self) -> Option<i64> {
+        let raw = self.lol.get("timeStamp")?;
+        let ts = raw.as_i64().or_else(|| raw.as_str().and_then(|s| s.trim().parse::<i64>().ok()))?;
+        match ts {
+            1_000_000_000_000.. => Some(ts),
+            1_000_000_000..1_000_000_000_000 => Some(ts * 1000),
+            _ => None,
+        }
+    }
+}
+
+impl SkinOwnership {
+    pub fn available(&self) -> bool {
+        self.owned || self.rental.rented || self.loyalty_reward || self.xbox_gp_reward
+    }
+}
+
+impl CarouselSkin {
+    pub fn is_usable(&self) -> bool {
+        !self.disabled && (self.unlocked || self.ownership.available())
+    }
+}
+
+impl ChildSkin {
+    pub fn is_usable(&self) -> bool {
+        !self.disabled && (self.unlocked || self.ownership.available())
+    }
+
+    pub fn display_name(&self) -> &str {
+        if self.short_name.is_empty() { &self.name } else { &self.short_name }
     }
 }
 
