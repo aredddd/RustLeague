@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 
 enum Shape {
     Text,
+    /// 可为空字符串或 `null` 的文字（例如自定义房间密码）
+    OptionText,
     Flag,
     I32,
     I64,
@@ -40,7 +42,8 @@ const LOBBY: Shape = Object(&[
         "customGameLobby",
         Object(&[
             ("lobbyName", Text),
-            ("lobbyPassword", Text),
+            ("lobbyPassword", OptionText),
+            ("hidePublicly", Flag),
             (
                 "configuration",
                 Object(&[
@@ -50,6 +53,9 @@ const LOBBY: Shape = Object(&[
                     ("mapId", I32),
                     ("mutators", Object(&[("id", I64)])),
                     ("spectatorPolicy", Text),
+                    ("spectatorDelayEnabled", Flag),
+                    ("hidePublicly", Flag),
+                    ("aramMapMutator", Text),
                     ("teamSize", I32),
                 ]),
             ),
@@ -155,6 +161,7 @@ fn check(shape: &Shape, value: &Value, name: &str) -> Result<(), String> {
     let (fits, want) = match shape {
         Any => (true, ""),
         Text => (value.is_string(), "a string"),
+        OptionText => (value.is_string() || value.is_null(), "a string or null"),
         Flag => (value.is_boolean(), "a boolean"),
         I32 => (whole(i32::MIN.into(), i32::MAX.into()), "an int32"),
         I64 => (whole(i64::MIN.into(), i64::MAX.into()), "an int64"),

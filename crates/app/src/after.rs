@@ -86,16 +86,26 @@ impl Render for After {
                     hero_button("repair", "切回官方界面", Tone::Gold, free(OpKey::ShowUx).then(|| self.act(Intent::HandBack)));
                 return self.message("游戏没有启动成功", Some(b.into_any_element()));
             }
-            Phase::WaitingForStats => return self.message("正在等待结算", None),
+            Phase::WaitingForStats => {
+                let b = hero_button(
+                    "skip-stats",
+                    "跳过结算，回到大厅",
+                    Tone::Outline,
+                    free(OpKey::ExitPostgame).then(|| self.act(Intent::ExitPostgame)),
+                );
+                return self.message("正在等待结算", Some(b.into_any_element()));
+            }
             _ => {}
         }
         let again = hero_button("again", "再来一局", Tone::Gold, free(OpKey::PlayAgain).then(|| self.act(Intent::PlayAgain)));
+        let home =
+            hero_button("home", "回到大厅", Tone::Outline, free(OpKey::ExitPostgame).then(|| self.act(Intent::ExitPostgame)));
         let skip = model
             .honor_step
             .as_ref()
             .map(|_| hero_button("skip", "跳过点赞", Tone::Outline, free(OpKey::SkipHonor).then(|| self.act(Intent::SkipHonor))));
         let Some(eog) = &model.eog else {
-            let both = row().gap(px(12.)).child(again).children(skip).children(self.counting(cx));
+            let both = row().gap(px(12.)).child(home).child(again).children(skip).children(self.counting(cx));
             return self.message("对局结束", Some(both.into_any_element()));
         };
         let sides = score::from_eog(eog);
@@ -151,16 +161,8 @@ impl Render for After {
             .child(
                 div().id("eog").flex_1().min_h_0().overflow_y_scroll().px(EDGE).child(score::table(store, &sides, false, None)),
             )
-            .child(
-                col().flex_none().px(EDGE).pt(px(14.)).pb(px(22.)).child(
-                    row()
-                        .gap(px(12.))
-                        .children(self.counting(cx))
-                        .child(div().flex_1())
-                        .children(skip)
-                        .child(hero_button("home", "回到大厅", Tone::Outline, Some(self.act(Intent::LeaveLobby))))
-                        .child(again),
-                ),
-            )
+            .child(col().flex_none().px(EDGE).pt(px(14.)).pb(px(22.)).child(
+                row().gap(px(12.)).children(self.counting(cx)).child(div().flex_1()).children(skip).child(home).child(again),
+            ))
     }
 }

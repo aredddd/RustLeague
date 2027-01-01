@@ -246,6 +246,7 @@ impl Store {
     fn why(&self, path: &str) -> String {
         let m = &self.model;
         match path {
+            "/riotclient/kill-ux" if m.phase == Phase::InGame => "（关闭官方界面：对局进行中，释放原生界面内存）".into(),
             "/riotclient/kill-ux" => format!("（关闭官方界面：在大厅里，阶段 {:?}）", m.phase),
             "/riotclient/ux-minimize" => format!("（收起官方界面：它露面了，阶段 {:?}，这一段第 {} 次）", m.phase, m.ux.tucked()),
             "/riotclient/ux-show" | "/riotclient/launch-ux" => "（用户要切回官方界面）".into(),

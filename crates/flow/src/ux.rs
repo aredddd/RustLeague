@@ -32,7 +32,9 @@ pub enum Zone {
     Calm,
     /// 排队、就位确认、选人、结算：不能关，只能收起。带的数字区分是第几段。
     Busy(u32),
-    /// 选人末尾到游戏里：完全不碰。
+    /// 游戏进行中（`InProgress`）：游戏本体独立运行，稳定后关一次官方界面释放内存（每局最多一次，不碰游戏本体）。
+    InGame,
+    /// 选人末尾、拉起游戏（`GameStart`）、断线重连：完全不碰。
     HandsOff,
 }
 
@@ -58,6 +60,8 @@ impl Seen {
 
 /// 进大厅或看到它回来后先等一会儿：后台可能正在启动它，立刻关容易反复。
 const SETTLE: Millis = 3_000;
+/// 进入对局进行中（InProgress）后多等一会儿，确保游戏本体完全稳定后再关一次原生界面释放内存。
+const IN_GAME_SETTLE: Millis = 8_000;
 /// 同一次回到大厅，第二次关之前至少隔这么久。
 const BACKOFF: Millis = 30_000;
 /// 窗口露面后等这么久再收，避开它还没画完的那一下。
@@ -92,6 +96,8 @@ pub struct UxGuard {
     nudged_at: Option<Millis>,
     /// 这次回到大厅以来已经动手的时刻
     tries: Vec<Millis>,
+    /// 本局 InGame 是否已经尝试过一次关闭官方界面（每局最多一次，不重试也不触发 GaveUp）
+    in_game_killed: bool,
     /// 当前忙碌段里每次收起的时刻与是否由明确 BP/后台通知触发（后者不计入自发反弹 flurry）
     tucks: Vec<(Millis, bool)>,
     /// 连续几次收了没反应
@@ -112,6 +118,7 @@ impl Default for UxGuard {
             shown_since: 0,
             nudged_at: None,
             tries: vec![],
+            in_game_killed: false,
             tucks: vec![],
             stuck: 0,
         }
@@ -134,7 +141,10 @@ impl UxGuard {
                 // 后台每局都会重新拉起它，所以每经过一局重新计数
                 self.tries.clear();
             }
-            if zone != Zone::HandsOff {
+            if zone != Zone::InGame {
+                self.in_game_killed = false;
+            }
+            if !matches!(zone, Zone::HandsOff | Zone::InGame) {
                 let recent_nudge = self.nudged_at.filter(|&at| was_calm && now < at + STUBBORN);
                 self.forget_tucks();
                 self.nudged_at = recent_nudge;
@@ -148,6 +158,7 @@ impl UxGuard {
         match zone {
             Zone::Unknown | Zone::HandsOff => None,
             Zone::Calm => self.calm(now),
+            Zone::InGame => self.in_game(now),
             Zone::Busy(_) => self.busy(now),
         }
     }
@@ -180,6 +191,18 @@ impl UxGuard {
             Some(last) => settled.max(last + BACKOFF),
             None => settled,
         }
+    }
+
+    fn in_game(&mut self, now: Millis) -> Option<UxAct> {
+        if self.keeping() || self.in_game_killed || now < self.in_game_at() {
+            return None;
+        }
+        self.in_game_killed = true;
+        Some(UxAct::Kill)
+    }
+
+    fn in_game_at(&self) -> Millis {
+        self.running_since.max(self.zone_since) + IN_GAME_SETTLE
     }
 
     fn busy(&mut self, now: Millis) -> Option<UxAct> {
@@ -219,7 +242,7 @@ impl UxGuard {
 
     /// 后台主动要求官方界面露面（例如匹配到人、轮到自己禁选）：记下时刻，窗口一旦露面立即用更短延迟收起。
     pub fn nudge(&mut self, now: Millis) {
-        if self.mode == UxMode::Ours && self.zone != Zone::HandsOff && !self.yielded {
+        if self.mode == UxMode::Ours && !matches!(self.zone, Zone::HandsOff | Zone::InGame) && !self.yielded {
             self.nudged_at = Some(now);
         }
     }
@@ -307,6 +330,8 @@ impl UxGuard {
             Zone::Unknown | Zone::HandsOff => return None,
             Zone::Calm if self.keeping() && !self.seen.on_screen() => return None,
             Zone::Calm => self.calm_at(),
+            Zone::InGame if self.keeping() || self.in_game_killed => return None,
+            Zone::InGame => self.in_game_at(),
             Zone::Busy(_) if self.yielded || !self.seen.on_screen() => return None,
             Zone::Busy(_) => self.busy_at(),
         };
@@ -511,5 +536,26 @@ mod tests {
         g.kill_failed(4_100);
         assert_eq!(g.observe(SHOWN, Zone::Calm, 4_100), Some(UxAct::Minimize));
         assert_eq!(g.mode, UxMode::Ours);
+    }
+
+    #[test]
+    fn in_game_kills_once_after_settle_and_never_retries_or_gives_up() {
+        let mut g = ours();
+        // 8 秒稳定期内不动手，避免与游戏启动过程抢资源
+        assert!(watch(&mut g, HIDDEN, Zone::InGame, 1_000, 8_900).is_empty());
+        assert_eq!(watch(&mut g, HIDDEN, Zone::InGame, 8_900, 12_000), [(9_000, UxAct::Kill)]);
+        // 若进程在局中再次出现，不再重复杀也不触发 GaveUp
+        assert!(watch(&mut g, GONE, Zone::InGame, 12_000, 15_000).is_empty());
+        assert!(watch(&mut g, SHOWN, Zone::InGame, 15_000, 120_000).is_empty());
+        assert_eq!(g.mode, UxMode::Ours);
+        // 回到大厅后如果官方界面又拉起，依然能正常关掉
+        assert_eq!(watch(&mut g, SHOWN, Zone::Calm, 120_000, 125_000), [(123_000, UxAct::Kill)]);
+    }
+
+    #[test]
+    fn in_game_respects_keep_mode() {
+        let mut g = UxGuard { keep: true, ..ours() };
+        assert!(watch(&mut g, SHOWN, Zone::InGame, 0, 60_000).is_empty());
+        assert_eq!(g.next_check(60_000), None);
     }
 }

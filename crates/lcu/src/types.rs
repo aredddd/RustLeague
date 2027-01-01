@@ -130,6 +130,26 @@ lcu_types! {
         game_select_mode_group: String,
         game_select_priority: i64,
     }
+    CustomGameQueues {
+        subcategories: Vec<CustomGameSubcategory>,
+        queue_availability: String,
+        spectator_policies: Vec<String>,
+        game_server_regions: Vec<String>,
+    }
+    CustomGameSubcategory {
+        map_id: i64,
+        game_mode: String,
+        mutators: Vec<CustomGameMutator>,
+        num_players_per_team: i64,
+        queue_availability: String,
+        custom_spectator_policies: Vec<String>,
+    }
+    CustomGameMutator {
+        id: i64,
+        name: String,
+        pick_mode: String,
+        ban_mode: String,
+    }
 
     // ---- 匹配 ----
     Search {

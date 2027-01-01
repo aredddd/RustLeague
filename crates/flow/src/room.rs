@@ -46,9 +46,15 @@ impl Model {
 
     /// 点了一个模式。上一次离开或建房还没答复就先记着：
     /// 后到的“离开”会把新房间也关掉，没答复的建房会挡住这一次。
+    /// 若当前已经在旧房间里且目标为训练模式/自定义，先离开旧房间再建新房，避免被后台拒收。
     pub(crate) fn enter_room(&mut self, intent: Intent, now: Millis, fx: &mut Effects) {
         if self.switch.joining.is_some() {
             return;
+        }
+        let custom = matches!(intent, Intent::CreatePractice | Intent::CreateCustom { .. } | Intent::CreateCustomAram);
+        if custom && self.lobby.is_some() && !self.ops.busy(OpKey::LeaveLobby) {
+            self.request(OpKey::LeaveLobby, lcu::Method::Delete, crate::model::uri::LOBBY, None, now, fx);
+            self.leave_room(now);
         }
         let wait = self.ops.busy(OpKey::LeaveLobby) || self.ops.busy(OpKey::CreateLobby);
         if !wait {
@@ -130,6 +136,7 @@ impl Model {
                 }
             }
             Intent::CreatePractice => {
+                config.queue_id = 3140;
                 config.is_custom = true;
                 config.game_mode = "PRACTICETOOL".into();
                 config.map_id = 11;

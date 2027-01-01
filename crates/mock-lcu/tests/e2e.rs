@@ -664,3 +664,107 @@ async fn bp_rapid_popups_never_falsely_yield_and_keep_ux_hidden() {
     })
     .await;
 }
+
+/// 回归 Bug 1：训练模式、自定义征召/盲选/大乱斗全部按 16.x 协议（含 queueId）建房成功，且支持从旧房直接切换与旧服降级。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn all_custom_and_practice_modes_succeed_with_modern_and_legacy_servers() {
+    let mut rig = Rig::new("custom-16x", fast(5.0)).await;
+    rig.until("登录与自定义队列数据就绪", |m| m.me.is_some() && m.custom_queues.is_some()).await;
+
+    for (label, intent, want_mode, want_map, want_queue) in [
+        ("训练模式", Intent::CreatePractice, "PRACTICETOOL", 11, 3140),
+        ("自定义征召", Intent::CreateCustom { draft: true }, "CLASSIC", 11, 3110),
+        ("自定义盲选", Intent::CreateCustom { draft: false }, "CLASSIC", 11, 3100),
+        ("自定义大乱斗", Intent::CreateCustomAram, "ARAM", 12, 3220),
+    ] {
+        rig.act(intent);
+        rig.until(label, move |m| {
+            m.phase == Phase::Lobby
+                && m.lobby.as_ref().is_some_and(|l| {
+                    l.game_config.is_custom
+                        && l.game_config.game_mode == want_mode
+                        && l.game_config.map_id == want_map
+                        && l.game_config.queue_id == want_queue
+                })
+        })
+        .await;
+    }
+    assert!(rig.model.toasts.is_empty(), "所有训练/自定义模式不应弹出拒绝提示：{:?}", rig.model.toasts);
+
+    // 验证旧服（仅认 isCustom: true + 小号 mutator）能自动降级一次并成功建房，不弹报错
+    let mut legacy = Rig::new("custom-legacy", Script { legacy_custom: true, ..fast(5.0) }).await;
+    legacy.until("登录数据", |m| m.me.is_some() && m.custom_queues.is_some()).await;
+    legacy.act(Intent::CreatePractice);
+    legacy
+        .until("旧服自动降级创建训练模式", |m| {
+            m.phase == Phase::Lobby
+                && m.lobby.as_ref().is_some_and(|l| l.game_config.is_custom && l.game_config.game_mode == "PRACTICETOOL")
+        })
+        .await;
+    assert_eq!(legacy.sent("POST /lol-lobby/v2/lobby"), 2, "首次 16.x 被拒后应自动降级重试一次");
+    assert!(legacy.model.toasts.is_empty(), "降级成功不应弹错误提示：{:?}", legacy.model.toasts);
+}
+
+/// 回归 Bug 2：结算页/点赞页点击“回到大厅”走 dismiss-stats / skip-pre-end-of-game（绝不误发 DELETE lobby 被拒）；
+/// 自定义/训练模式结算点击“再来一局”被后台拒收时自动降级回大厅。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgame_exit_and_custom_play_again_return_home_without_refusal() {
+    let mut rig = Rig::new("eog-home", fast(5.0)).await;
+    rig.reach_lobby().await;
+    rig.mock.jump("eog", true);
+    rig.until("进入结算页", |m| m.phase == Phase::EndOfGame && m.eog.is_some()).await;
+
+    // EndOfGame 点击“回到大厅”走 POST /lol-end-of-game/v1/state/dismiss-stats
+    rig.act(Intent::ExitPostgame);
+    rig.until("结算页成功回到主页", |m| m.phase == Phase::None && m.eog.is_none()).await;
+    assert_eq!(rig.sent("/lol-end-of-game/v1/state/dismiss-stats"), 1);
+    assert_eq!(rig.sent("DELETE /lol-lobby/v2/lobby"), 0, "结算页绝不能发 DELETE /lol-lobby/v2/lobby");
+    assert!(rig.model.toasts.is_empty(), "{:?}", rig.model.toasts);
+
+    // 即使在 EndOfGame 收到 Intent::LeaveLobby 也会自动转走 dismiss-stats
+    rig.mock.jump("eog", true);
+    rig.until("再次进入结算页", |m| m.phase == Phase::EndOfGame).await;
+    rig.act(Intent::LeaveLobby);
+    rig.until("兜底转走 dismiss-stats 回到主页", |m| m.phase == Phase::None).await;
+    assert_eq!(rig.sent("/lol-end-of-game/v1/state/dismiss-stats"), 2);
+    assert!(rig.model.toasts.is_empty(), "{:?}", rig.model.toasts);
+
+    // 自定义房间结束后点“再来一局”：后台拒绝 play-again 时自动降级 dismiss-stats 回大厅
+    rig.act(Intent::CreatePractice);
+    rig.until("训练模式房间", |m| m.phase == Phase::Lobby && m.lobby.as_ref().is_some_and(|l| l.game_config.is_custom)).await;
+    rig.mock.jump("eog", true);
+    rig.until("训练模式结算", |m| m.phase == Phase::EndOfGame).await;
+    rig.act(Intent::PlayAgain);
+    rig.until("自定义再来一局自动降级回大厅", |m| m.phase == Phase::None).await;
+    assert_eq!(rig.sent("/lol-lobby/v2/play-again"), 1);
+    assert_eq!(rig.sent("/lol-end-of-game/v1/state/dismiss-stats"), 3);
+    assert!(rig.model.toasts.is_empty(), "自动降级成功不应弹错误提示：{:?}", rig.model.toasts);
+}
+
+/// 回归 Bug 3：对局进行中（InGame）在稳定期后安全 kill-ux 释放原生界面内存（且绝不在 GameStart/选人里关），
+/// 结算退回大厅后也能正常再次释放。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_game_safely_kills_ux_after_settle_to_free_memory() {
+    let mut rig = Rig::new("ingame-kill", Script { native: true, ..fast(4.0) }).await;
+    rig.until("大厅先关掉一次", |m| m.connected && m.ux.mode == UxMode::Ours && !m.ux_running).await;
+    rig.reach_lobby().await;
+
+    // 模拟选人拉起官方界面后进入对局并停留在 InGame
+    rig.mock.jump("final", true);
+    rig.until("选人中官方界面被拉起", |m| m.phase == Phase::ChampSelect && m.ux_running).await;
+    let kills_before = rig.sent("kill-ux");
+    rig.mock.jump("game", true);
+    rig.until("进入 InGame", |m| m.phase == Phase::InGame).await;
+    assert_eq!(rig.sent("kill-ux"), kills_before, "刚进对局稳定期内不能立刻 kill-ux");
+
+    // 超过 8 秒稳定期后自动 kill-ux 一次释放原生界面内存
+    rig.until("对局稳定后释放原生界面内存", |m| m.phase == Phase::InGame && !m.ux_running).await;
+    assert_eq!(rig.sent("kill-ux"), kills_before + 1);
+    assert!(rig.mock.kills().iter().all(|p| matches!(*p, "None" | "Lobby" | "InProgress")), "{:?}", rig.mock.kills());
+
+    // 结算退回大厅后若原生界面再次拉起，回到主页后仍能第一时间关掉
+    rig.mock.jump("eog", true);
+    rig.until("结算阶段", |m| m.phase == Phase::EndOfGame).await;
+    rig.act(Intent::ExitPostgame);
+    rig.until("退回主页并保持原生界面关闭", |m| m.phase == Phase::None && !m.ux_running).await;
+}

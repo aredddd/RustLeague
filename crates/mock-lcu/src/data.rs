@@ -22,6 +22,8 @@ pub fn statics() -> Vec<(&'static str, Value)> {
         (path("summoner-spells.json"), Value::Array(load(include_str!("../data/spells.json")))),
         (path("items.json"), Value::Array(load(include_str!("../data/items.json")))),
         ("/lol-game-queues/v1/queues", queues()),
+        ("/lol-game-queues/v1/custom", custom_queues()),
+        ("/lol-game-queues/v1/custom-non-default", custom_non_default_queues()),
         ("/lol-perks/v1/recommended-champion-positions", lanes()),
     ]
 }
@@ -67,6 +69,62 @@ fn queues() -> Value {
         q(1090, "云顶之弈 匹配模式", "云顶之弈", 22, "TFT", false, false, 8, true),
         q(1700, "斗魂竞技场", "斗魂", 30, "CHERRY", false, false, 8, false),
     ])
+}
+
+/// 真实 16.x 客户端 `/lol-game-queues/v1/custom` 返回结构（mutator id 即自定义队列 ID）。
+fn custom_queues() -> Value {
+    json!({
+        "queueAvailability": "Available",
+        "spectatorPolicies": ["LobbyAllowed", "FriendsAllowed", "AllAllowed", "NotAllowed"],
+        "spectatorSlotLimit": 6,
+        "gameServerRegions": [],
+        "subcategories": [
+            {
+                "mapId": 11,
+                "gameMode": "CLASSIC",
+                "numPlayersPerTeam": 5,
+                "queueAvailability": "Available",
+                "customSpectatorPolicies": ["LobbyAllowed", "FriendsAllowed", "AllAllowed", "NotAllowed"],
+                "mutators": [
+                    { "id": 3100, "name": "GAME_CFG_PICK_BLIND", "pickMode": "SimulPickStrategy", "banMode": "SkipBanStrategy" },
+                    { "id": 3110, "name": "GAME_CFG_DRAFT_STD", "pickMode": "DraftModePickStrategy", "banMode": "StandardBanStrategy" },
+                    { "id": 3120, "name": "GAME_CFG_PICK_RANDOM", "pickMode": "AllRandomPickStrategy", "banMode": "SkipBanStrategy" }
+                ]
+            },
+            {
+                "mapId": 12,
+                "gameMode": "ARAM",
+                "numPlayersPerTeam": 5,
+                "queueAvailability": "Available",
+                "customSpectatorPolicies": ["LobbyAllowed", "FriendsAllowed", "AllAllowed", "NotAllowed"],
+                "mutators": [
+                    { "id": 3220, "name": "GAME_CFG_PICK_RANDOM", "pickMode": "AllRandomPickStrategy", "banMode": "SkipBanStrategy" },
+                    { "id": 3200, "name": "GAME_CFG_PICK_BLIND", "pickMode": "SimulPickStrategy", "banMode": "SkipBanStrategy" }
+                ]
+            }
+        ]
+    })
+}
+
+fn custom_non_default_queues() -> Value {
+    json!({
+        "queueAvailability": "Available",
+        "spectatorPolicies": ["AllAllowed", "NotAllowed"],
+        "spectatorSlotLimit": 0,
+        "gameServerRegions": [],
+        "subcategories": [
+            {
+                "mapId": 11,
+                "gameMode": "PRACTICETOOL",
+                "numPlayersPerTeam": 5,
+                "queueAvailability": "Available",
+                "customSpectatorPolicies": ["AllAllowed", "NotAllowed"],
+                "mutators": [
+                    { "id": 3140, "name": "GAME_CFG_PICK_BLIND", "pickMode": "SimulPickStrategy", "banMode": "SkipBanStrategy" }
+                ]
+            }
+        ]
+    })
 }
 
 pub const ALLIES: [(&str, &str); 4] =

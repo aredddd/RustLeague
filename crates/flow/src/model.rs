@@ -47,6 +47,8 @@ pub mod uri {
     /// 每个英雄常去的分路，选人时按分路筛选用
     pub const LANES: &str = "/lol-perks/v1/recommended-champion-positions";
     pub const QUEUES: &str = "/lol-game-queues/v1/queues";
+    pub const CUSTOM_QUEUES: &str = "/lol-game-queues/v1/custom";
+    pub const CUSTOM_QUEUES_NON_DEFAULT: &str = "/lol-game-queues/v1/custom-non-default";
     pub const EOG: &str = "/lol-end-of-game/v1/eog-stats-block";
     pub const HONOR_STEP: &str = "/lol-pre-end-of-game/v1/currentSequenceEvent";
     pub const HISTORY: &str = "/lol-match-history/v1/products/lol/current-summoner/matches?begIndex=0&endIndex=19";
@@ -226,6 +228,8 @@ pub enum Intent {
     Kick(i64),
     SkipHonor,
     PlayAgain,
+    /// 从结算 / 等待结算 / 点赞页安全退回大厅或主页（走 dismiss-stats / skip-pre-end-of-game，不发 DELETE lobby）
+    ExitPostgame,
     Reconnect,
     LoadHistory,
     OpenGame(i64),
@@ -258,6 +262,22 @@ pub struct Toast {
     pub kind: ToastKind,
     pub text: String,
     pub until: Millis,
+}
+
+#[derive(Clone, Debug)]
+struct PendingCreate {
+    op: u64,
+    intent: Intent,
+    legacy: bool,
+    tried_fallback: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PostgameStep {
+    SkipPreEog,
+    CompleteHonor,
+    DismissStats,
+    DeclinePlayAgain,
 }
 
 #[derive(Default)]
@@ -327,6 +347,11 @@ pub struct Model {
     pub pages: Vec<PerkPage>,
     pub can_add_page: bool,
     pub queues: Vec<Queue>,
+    pub custom_queues: Option<CustomGameQueues>,
+    pub custom_non_default: Option<CustomGameQueues>,
+    pending_create: Option<PendingCreate>,
+    exiting_postgame: bool,
+    pending_postgame: Option<(u64, PostgameStep)>,
     pub eog: Option<EndOfGame>,
     pub honor_step: Option<String>,
     pub history: Option<Vec<Game>>,
@@ -416,6 +441,8 @@ impl Model {
                     uri::RANKED,
                     uri::PAGES,
                     uri::PERK_INVENTORY,
+                    uri::CUSTOM_QUEUES,
+                    uri::CUSTOM_QUEUES_NON_DEFAULT,
                     uri::EOG,
                     uri::LANES,
                 ] {
@@ -665,6 +692,12 @@ impl Model {
             uri::QUEUES => {
                 self.queues = parse_list(data.unwrap_or_default());
             }
+            uri::CUSTOM_QUEUES => {
+                self.custom_queues = data.and_then(|d| parse(d).ok());
+            }
+            uri::CUSTOM_QUEUES_NON_DEFAULT => {
+                self.custom_non_default = data.and_then(|d| parse(d).ok());
+            }
             uri::CHAMPIONS => self.champions = by_id(data, |c: &Champion| c.id),
             uri::SPELLS => self.spells = by_id(data, |s: &SummonerSpell| s.id),
             uri::PERKS => self.perks = by_id(data, |p: &Perk| p.id),
@@ -772,6 +805,11 @@ impl Model {
             self.deal_interrupt(now);
         }
         let after = |p| matches!(p, Phase::WaitingForStats | Phase::PreEndOfGame | Phase::EndOfGame);
+        if !after(phase) {
+            self.exiting_postgame = false;
+            self.pending_postgame = None;
+            self.ops.forget(|k| matches!(k, OpKey::ExitPostgame | OpKey::PlayAgain | OpKey::SkipHonor));
+        }
         if !(after(old) && after(phase)) {
             self.stretch += 1;
         }
@@ -784,6 +822,16 @@ impl Model {
                 self.honor_step = None;
                 fx.push(Effect::Poll(5_000));
                 fx.push(Effect::Hide);
+                if phase == Phase::InGame {
+                    fx.push(Effect::ProbeNow);
+                }
+            }
+            Phase::InGame => {
+                // GameStart -> InGame：立刻探测原生界面是否在运行，以便稳定 8 秒后释放内存
+                fx.push(Effect::ProbeNow);
+            }
+            Phase::None | Phase::Lobby if old.in_game() || after(old) => {
+                fx.push(Effect::ProbeNow);
             }
             Phase::Matchmaking => {
                 fx.push(Effect::Poll(SELECT_POLL));
@@ -817,8 +865,15 @@ impl Model {
             }
             Phase::PreEndOfGame => self.fetch(uri::HONOR_STEP, fx),
             Phase::EndOfGame => {
-                for u in [uri::EOG, uri::RANKED, uri::LP_CHANGE] {
-                    self.fetch(u, fx);
+                if self.exiting_postgame {
+                    if !self.ops.busy(OpKey::ExitPostgame) {
+                        self.exiting_postgame = false;
+                        self.send_postgame(PostgameStep::DismissStats, "/lol-end-of-game/v1/state/dismiss-stats", now, fx);
+                    }
+                } else {
+                    for u in [uri::EOG, uri::RANKED, uri::LP_CHANGE] {
+                        self.fetch(u, fx);
+                    }
                 }
                 self.history = None;
             }
@@ -978,6 +1033,9 @@ impl Model {
         self.backdrop = 0;
         self.lobby = None;
         self.switch = Default::default();
+        self.pending_create = None;
+        self.exiting_postgame = false;
+        self.pending_postgame = None;
         self.search = None;
         self.ready = None;
         self.invites.clear();
@@ -1007,7 +1065,8 @@ impl Model {
             | Phase::WaitingForStats
             | Phase::PreEndOfGame
             | Phase::EndOfGame => Zone::Busy(self.stretch),
-            Phase::GameStart | Phase::InGame | Phase::Reconnect => Zone::HandsOff,
+            Phase::InGame => Zone::InGame,
+            Phase::GameStart | Phase::Reconnect => Zone::HandsOff,
             _ => Zone::Unknown,
         }
     }
@@ -1097,8 +1156,12 @@ impl Model {
             Intent::SwitchTeams => self.post(OpKey::SwitchTeams, "/lol-lobby/v1/lobby/custom/switch-teams", None, now, f),
             Intent::StartCustom => self.post(OpKey::StartSearch, "/lol-lobby/v1/lobby/custom/start-champ-select", None, now, f),
             Intent::LeaveLobby => {
-                self.request(OpKey::LeaveLobby, Method::Delete, uri::LOBBY, None, now, f);
-                self.leave_room(now);
+                if matches!(self.phase, Phase::WaitingForStats | Phase::PreEndOfGame | Phase::EndOfGame) {
+                    self.exit_postgame(now, f);
+                } else {
+                    self.request(OpKey::LeaveLobby, Method::Delete, uri::LOBBY, None, now, f);
+                    self.leave_room(now);
+                }
             }
             Intent::Positions(first, second) => {
                 let second = if second == first && first != "FILL" { "UNSELECTED".into() } else { second };
@@ -1247,9 +1310,12 @@ impl Model {
             Intent::SkipHonor => {
                 if let Some(step) = self.honor_step.clone() {
                     self.post(OpKey::SkipHonor, &format!("/lol-pre-end-of-game/v1/complete/{step}"), None, now, f);
+                } else if self.phase == Phase::PreEndOfGame {
+                    self.post(OpKey::SkipHonor, "/lol-pre-end-of-game/v1/skip-pre-end-of-game", None, now, f);
                 }
             }
             Intent::PlayAgain => self.post(OpKey::PlayAgain, "/lol-lobby/v2/play-again", None, now, f),
+            Intent::ExitPostgame => self.exit_postgame(now, f),
             Intent::Reconnect => self.post(OpKey::Reconnect, "/lol-gameflow/v1/reconnect", None, now, f),
             Intent::LoadHistory => {
                 self.history_error = None;
@@ -1443,55 +1509,200 @@ impl Model {
     }
 
     pub(crate) fn create_room(&mut self, intent: &Intent, now: Millis, fx: &mut Effects) {
-        let owner = self.me.as_ref().map_or("练习".into(), |m| format!("{}的房间", m.name()));
         match *intent {
-            Intent::CreateQueue(id) => self.post(OpKey::CreateLobby, uri::LOBBY, Some(json!({ "queueId": id })), now, fx),
-            Intent::CreatePractice => {
-                let body = json!({
-                    "customGameLobby": {
-                        "configuration": {
-                            "gameMode": "PRACTICETOOL", "gameMutator": "", "gameServerRegion": "", "mapId": 11,
-                            "mutators": { "id": 1 },
-                            "spectatorPolicy": "NotAllowed", "teamSize": 5
-                        },
-                        "lobbyName": "训练模式",
-                        "lobbyPassword": ""
-                    },
-                    "isCustom": true
-                });
-                self.post(OpKey::CreateLobby, uri::LOBBY, Some(body), now, fx);
+            Intent::CreateQueue(id) => {
+                self.pending_create = None;
+                self.post(OpKey::CreateLobby, uri::LOBBY, Some(json!({ "queueId": id })), now, fx);
             }
-            Intent::CreateCustom { draft } => {
-                let body = json!({
-                    "customGameLobby": {
-                        "configuration": {
-                            "gameMode": "CLASSIC", "gameMutator": "", "gameServerRegion": "", "mapId": 11,
-                            "mutators": { "id": if draft { 2 } else { 1 } },
-                            "spectatorPolicy": "AllAllowed", "teamSize": 5
-                        },
-                        "lobbyName": owner,
-                        "lobbyPassword": format!("{:04}", now % 10_000)
-                    },
-                    "isCustom": true
-                });
-                self.post(OpKey::CreateLobby, uri::LOBBY, Some(body), now, fx);
-            }
-            Intent::CreateCustomAram => {
-                let body = json!({
-                    "customGameLobby": {
-                        "configuration": {
-                            "gameMode": "ARAM", "gameMutator": "", "gameServerRegion": "", "mapId": 12,
-                            "mutators": { "id": 4 },
-                            "spectatorPolicy": "AllAllowed", "teamSize": 5
-                        },
-                        "lobbyName": owner,
-                        "lobbyPassword": format!("{:04}", now % 10_000)
-                    },
-                    "isCustom": true
-                });
-                self.post(OpKey::CreateLobby, uri::LOBBY, Some(body), now, fx);
+            Intent::CreatePractice | Intent::CreateCustom { .. } | Intent::CreateCustomAram => {
+                let (body, legacy) = self.build_custom_lobby_body(intent, now, None);
+                self.send_create_custom(intent.clone(), body, legacy, false, now, fx);
             }
             _ => {}
+        }
+    }
+
+    fn send_create_custom(
+        &mut self,
+        intent: Intent,
+        body: Value,
+        legacy: bool,
+        tried_fallback: bool,
+        now: Millis,
+        fx: &mut Effects,
+    ) {
+        if !self.connected {
+            self.error(format!("{}失败：没有连上客户端", OpKey::CreateLobby.label()), now);
+            return;
+        }
+        if let Some(op) = self.ops.begin(OpKey::CreateLobby, now) {
+            self.pending_create = Some(PendingCreate { op, intent, legacy, tried_fallback });
+            fx.push(Effect::Send { op, method: Method::Post, path: uri::LOBBY.into(), body: Some(body) });
+        }
+    }
+
+    /// 构造训练模式 / 自定义房间建房请求体：
+    /// 优先按实时 16.x 官方客户端（`rcp-fe-lol-parties`）协议发送 `queueId` + `customGameLobby`（并从 `/lol-game-queues/v1/custom` 动态读取模式与 mutator）；
+    /// 若服务端明确返回旧版小号 mutator（< 1000）或触发一次降级重试，则切换为旧版 `isCustom: true` 结构。
+    fn build_custom_lobby_body(&self, intent: &Intent, now: Millis, force_legacy: Option<bool>) -> (Value, bool) {
+        let base = self.me.as_ref().map(|m| sanitize_lobby_owner(m.name())).unwrap_or_default();
+        let suffix = (now / 100) % 1_000;
+        let policy = self.custom_spectator_policy();
+        let region = self.custom_server_region();
+        let (map_id, game_mode, default_queue, default_legacy_mutator, practice) = match *intent {
+            Intent::CreatePractice => (11, "PRACTICETOOL", 3140, 1, true),
+            Intent::CreateCustom { draft: true } => (11, "CLASSIC", 3110, 2, false),
+            Intent::CreateCustom { draft: false } => (11, "CLASSIC", 3100, 1, false),
+            Intent::CreateCustomAram => (12, "ARAM", 3220, 4, false),
+            _ => return (Value::Null, false),
+        };
+        let discovered = self.resolve_custom_mutator(intent, map_id, game_mode);
+        let legacy = force_legacy.unwrap_or_else(|| discovered.is_some_and(|id| id > 0 && id < 1_000) && !practice);
+        let lobby_name = if practice {
+            if base.is_empty() { format!("训练房间 {suffix:03}") } else { format!("{base}的训练 {suffix:03}") }
+        } else if base.is_empty() {
+            format!("自定义房间 {suffix:03}")
+        } else {
+            format!("{base}的房间 {suffix:03}")
+        };
+        let password = if practice { Value::Null } else { json!(format!("{:04}", now % 10_000)) };
+        if legacy {
+            let mutator_id = discovered.filter(|&id| id > 0 && id < 1_000).unwrap_or(default_legacy_mutator);
+            let legacy_pw = if practice { json!("") } else { password };
+            let body = json!({
+                "customGameLobby": {
+                    "configuration": {
+                        "gameMode": game_mode,
+                        "gameMutator": "",
+                        "gameServerRegion": region,
+                        "mapId": map_id,
+                        "mutators": { "id": mutator_id },
+                        "spectatorPolicy": policy,
+                        "teamSize": 5
+                    },
+                    "lobbyName": lobby_name,
+                    "lobbyPassword": legacy_pw
+                },
+                "isCustom": true
+            });
+            return (body, true);
+        }
+        let queue_id = if practice {
+            self.resolve_practice_queue_id().unwrap_or(default_queue)
+        } else {
+            discovered.filter(|&id| id >= 1_000).unwrap_or(default_queue)
+        };
+        let mutator_id = if practice { 1 } else { queue_id };
+        let mut config = json!({
+            "gameMode": game_mode,
+            "gameMutator": "",
+            "gameServerRegion": region,
+            "mapId": map_id,
+            "mutators": { "id": mutator_id },
+            "spectatorDelayEnabled": false,
+            "spectatorPolicy": policy,
+            "teamSize": 5,
+            "hidePublicly": true
+        });
+        if !practice {
+            config["aramMapMutator"] = json!("NONE");
+        }
+        let body = json!({
+            "queueId": queue_id,
+            "customGameLobby": {
+                "configuration": config,
+                "lobbyName": lobby_name,
+                "hidePublicly": true,
+                "lobbyPassword": password
+            }
+        });
+        (body, false)
+    }
+
+    fn custom_subcategories(&self) -> impl Iterator<Item = &CustomGameSubcategory> {
+        self.custom_queues.iter().chain(&self.custom_non_default).flat_map(|c| c.subcategories.iter())
+    }
+
+    fn resolve_practice_queue_id(&self) -> Option<i64> {
+        self.custom_subcategories()
+            .filter(|s| s.game_mode == "PRACTICETOOL")
+            .flat_map(|s| s.mutators.iter())
+            .map(|m| m.id)
+            .find(|&id| id >= 1_000)
+            .or_else(|| self.queues.iter().find(|q| q.game_mode == "PRACTICETOOL" && q.id >= 1_000).map(|q| q.id))
+    }
+
+    fn resolve_custom_mutator(&self, intent: &Intent, map_id: i64, game_mode: &str) -> Option<i64> {
+        let mutators: Vec<&CustomGameMutator> = self
+            .custom_subcategories()
+            .filter(|s| s.map_id == map_id && s.game_mode == game_mode)
+            .flat_map(|s| s.mutators.iter())
+            .collect();
+        if mutators.is_empty() {
+            return None;
+        }
+        let matches = |m: &&CustomGameMutator| -> bool {
+            let n = m.name.as_str();
+            let p = m.pick_mode.as_str();
+            match *intent {
+                Intent::CreateCustom { draft: true } => {
+                    matches!(n, "GAME_CFG_DRAFT_STD" | "GAME_CFG_TEAM_BUILDER_DRAFT" | "TeamBuilderDraftPickStrategy")
+                        || matches!(p, "DraftModePickStrategy" | "TeamBuilderDraftPickStrategy")
+                }
+                Intent::CreateCustom { draft: false } => {
+                    matches!(n, "GAME_CFG_PICK_BLIND" | "GAME_CFG_TEAM_BUILDER_BLIND" | "SimulPickStrategy")
+                        || matches!(p, "SimulPickStrategy" | "BlindPickStrategy")
+                }
+                Intent::CreateCustomAram => {
+                    matches!(n, "GAME_CFG_PICK_RANDOM" | "GAME_CFG_TEAM_BUILDER_RANDOM" | "AllRandomPickStrategy")
+                        || p == "AllRandomPickStrategy"
+                }
+                Intent::CreatePractice => true,
+                _ => false,
+            }
+        };
+        mutators.iter().copied().find(matches).map(|m| m.id)
+    }
+
+    fn custom_spectator_policy(&self) -> &str {
+        let policies = self.custom_queues.as_ref().map(|c| c.spectator_policies.as_slice()).unwrap_or_default();
+        if policies.is_empty() || policies.iter().any(|p| p == "AllAllowed") {
+            "AllAllowed"
+        } else {
+            policies.first().map_or("AllAllowed", String::as_str)
+        }
+    }
+
+    fn custom_server_region(&self) -> &str {
+        self.custom_queues.as_ref().and_then(|c| c.game_server_regions.iter().find(|r| !r.is_empty())).map_or("", String::as_str)
+    }
+
+    fn exit_postgame(&mut self, now: Millis, fx: &mut Effects) {
+        match self.phase {
+            Phase::PreEndOfGame => {
+                self.exiting_postgame = true;
+                self.send_postgame(PostgameStep::SkipPreEog, "/lol-pre-end-of-game/v1/skip-pre-end-of-game", now, fx);
+            }
+            Phase::EndOfGame | Phase::WaitingForStats => {
+                self.exiting_postgame = false;
+                self.send_postgame(PostgameStep::DismissStats, "/lol-end-of-game/v1/state/dismiss-stats", now, fx);
+            }
+            Phase::Lobby => {
+                self.request(OpKey::LeaveLobby, Method::Delete, uri::LOBBY, None, now, fx);
+                self.leave_room(now);
+            }
+            _ => {}
+        }
+    }
+
+    fn send_postgame(&mut self, step: PostgameStep, path: &str, now: Millis, fx: &mut Effects) {
+        if !self.connected {
+            self.error(format!("{}失败：没有连上客户端", OpKey::ExitPostgame.label()), now);
+            return;
+        }
+        if let Some(op) = self.ops.begin(OpKey::ExitPostgame, now) {
+            self.pending_postgame = Some((op, step));
+            fx.push(Effect::Send { op, method: Method::Post, path: path.into(), body: None });
         }
     }
 
@@ -1499,7 +1710,7 @@ impl Model {
         self.request(key, Method::Post, path, body, now, fx);
     }
 
-    fn request(&mut self, key: OpKey, method: Method, path: &str, body: Option<Value>, now: Millis, fx: &mut Effects) {
+    pub(crate) fn request(&mut self, key: OpKey, method: Method, path: &str, body: Option<Value>, now: Millis, fx: &mut Effects) {
         if !self.connected {
             self.error(format!("{}失败：没有连上客户端", key.label()), now);
             return;
@@ -1529,7 +1740,13 @@ impl Model {
         if op & DEAL_BIT != 0 {
             return self.deal_sent(op, result, now, fx);
         }
+        let status_code = match &result {
+            Err(HttpError::Status { status, .. }) => Some(*status),
+            _ => None,
+        };
         let Some((key, state)) = self.ops.finish(op, result.as_ref().map(drop), now) else { return };
+        let pending_create = self.pending_create.take_if(|p| p.op == op);
+        let pending_postgame = self.pending_postgame.take_if(|(id, _)| *id == op).map(|(_, step)| step);
         match state {
             OpState::Checking { .. } => {
                 self.error(format!("{}：没有收到结果，正在核对…", key.label()), now);
@@ -1537,19 +1754,60 @@ impl Model {
             }
             // 收不起来就让它留着，不值得打断用户；结果已经写进日志
             OpState::Failed(_) if key == OpKey::MinimizeUx => {}
-            // 部分外服环境拒绝 kill-ux，自动改用收起兜底
+            // 仅在后台明确以 4xx 拒绝 kill-ux（常见于部分外服环境）时自动降级为只收起；瞬时超时/连接波动不锁死
             OpState::Failed(_) if key == OpKey::KillUx => {
-                self.ux.kill_failed(now);
-                self.guard_ux(now, fx);
+                if status_code.is_some_and(|s| (400..500).contains(&s)) {
+                    self.ux.kill_failed(now);
+                    self.guard_ux(now, fx);
+                }
             }
             OpState::Failed(_) if matches!(key, OpKey::TftCosmetic(_)) && self.tft_sent(op, false, now, fx) => {}
+            // 训练模式/自定义建房若遭服务端状态码拒绝，自动在 16.x queueId 与旧版 isCustom 协议之间降级重试一次
+            OpState::Failed(_)
+                if key == OpKey::CreateLobby
+                    && status_code.is_some()
+                    && pending_create.as_ref().is_some_and(|p| !p.tried_fallback) =>
+            {
+                let p = pending_create.expect("已检查存在");
+                let (body, next_legacy) = self.build_custom_lobby_body(&p.intent, now, Some(!p.legacy));
+                self.send_create_custom(p.intent, body, next_legacy, true, now, fx);
+            }
+            // 结算页点击“再来一局”在自定义/训练模式或已关闭队列中会被后台拒绝，按官方客户端做法自动降级退回大厅
+            OpState::Failed(_)
+                if key == OpKey::PlayAgain
+                    && status_code.is_some()
+                    && matches!(self.phase, Phase::WaitingForStats | Phase::PreEndOfGame | Phase::EndOfGame) =>
+            {
+                self.exit_postgame(now, fx);
+            }
+            // 结算/点赞页“回到大厅”链路容错降级
+            OpState::Failed(_)
+                if key == OpKey::ExitPostgame
+                    && status_code.is_some()
+                    && pending_postgame.is_some()
+                    && self.retry_exit_postgame(pending_postgame.unwrap(), now, fx) => {}
             OpState::Failed(why) => {
-                self.error(format!("{}失败：{why}", key.label()), now);
+                let text = if key == OpKey::CreateLobby {
+                    match status_code {
+                        Some(409) => "创建房间失败：房间名已被占用，请重试".into(),
+                        Some(437) => "创建房间失败：房间名不符合规范".into(),
+                        Some(423) => "创建房间失败：客户端正在更新中".into(),
+                        _ => format!("{}失败：{why}", key.label()),
+                    }
+                } else {
+                    format!("{}失败：{why}", key.label())
+                };
+                self.error(text, now);
                 if matches!(key, OpKey::CompleteAction(_)) {
                     self.drop_card();
                 }
                 if key == OpKey::StartSearch {
                     self.fetch(uri::SEARCH, fx);
+                }
+                if key == OpKey::ExitPostgame {
+                    self.exiting_postgame = false;
+                    self.fetch(uri::PHASE, fx);
+                    self.fetch(uri::LOBBY, fx);
                 }
             }
             OpState::Done => match key {
@@ -1559,9 +1817,47 @@ impl Model {
                 OpKey::TftCosmetic(_) => {
                     self.tft_sent(op, true, now, fx);
                 }
+                OpKey::ExitPostgame => match pending_postgame {
+                    Some(PostgameStep::SkipPreEog | PostgameStep::CompleteHonor)
+                        if self.exiting_postgame && matches!(self.phase, Phase::EndOfGame | Phase::WaitingForStats) =>
+                    {
+                        self.exiting_postgame = false;
+                        self.send_postgame(PostgameStep::DismissStats, "/lol-end-of-game/v1/state/dismiss-stats", now, fx);
+                    }
+                    Some(PostgameStep::DismissStats | PostgameStep::DeclinePlayAgain) => {
+                        self.fetch(uri::PHASE, fx);
+                        self.fetch(uri::LOBBY, fx);
+                    }
+                    _ => {}
+                },
                 _ => {}
             },
             OpState::InFlight { .. } => {}
+        }
+    }
+
+    fn retry_exit_postgame(&mut self, failed: PostgameStep, now: Millis, fx: &mut Effects) -> bool {
+        match failed {
+            PostgameStep::SkipPreEog => {
+                if let Some(step) = self.honor_step.clone() {
+                    self.send_postgame(PostgameStep::CompleteHonor, &format!("/lol-pre-end-of-game/v1/complete/{step}"), now, fx);
+                    true
+                } else {
+                    self.exiting_postgame = false;
+                    self.send_postgame(PostgameStep::DismissStats, "/lol-end-of-game/v1/state/dismiss-stats", now, fx);
+                    true
+                }
+            }
+            PostgameStep::CompleteHonor => {
+                self.exiting_postgame = false;
+                self.send_postgame(PostgameStep::DismissStats, "/lol-end-of-game/v1/state/dismiss-stats", now, fx);
+                true
+            }
+            PostgameStep::DismissStats => {
+                self.send_postgame(PostgameStep::DeclinePlayAgain, "/lol-lobby/v2/play-again-decline", now, fx);
+                true
+            }
+            PostgameStep::DeclinePlayAgain => false,
         }
     }
 
@@ -1630,6 +1926,11 @@ impl Model {
 }
 
 const HOVER_BIT: u64 = 1 << 63;
+/// 只保留自定义房间名允许的中文、字母和数字，去掉标点并截短，避免触发 InvalidCustomGameNameException (437)。
+fn sanitize_lobby_owner(name: &str) -> String {
+    name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '\u{4e00}'..='\u{9fff}')).take(10).collect()
+}
+
 /// 正式英雄的编号都在一千以内，更大的是特殊模式里的变体，不能禁。
 const ORDINARY: std::ops::Range<i64> = 1..1000;
 
@@ -1781,5 +2082,97 @@ mod tests {
         assert!(m.bench_open(3));
         let fx2 = m.act(super::Intent::Bench(3), 1_020);
         assert!(matches!(fx2.first(), Some(super::Effect::Send { .. })));
+    }
+
+    #[test]
+    fn custom_and_practice_payloads_match_live_lcu_schema() {
+        let mut m = super::Model { connected: true, ..Default::default() };
+        m.me = Some(lcu::types::Summoner { game_name: "半夏の微凉1".into(), ..Default::default() });
+        for (intent, want_q, want_mut, want_mode, want_map, pw_null) in [
+            (super::Intent::CreatePractice, 3140, 1, "PRACTICETOOL", 11, true),
+            (super::Intent::CreateCustom { draft: false }, 3100, 3100, "CLASSIC", 11, false),
+            (super::Intent::CreateCustom { draft: true }, 3110, 3110, "CLASSIC", 11, false),
+            (super::Intent::CreateCustomAram, 3220, 3220, "ARAM", 12, false),
+        ] {
+            let (body, legacy) = m.build_custom_lobby_body(&intent, 12_345, None);
+            assert!(!legacy);
+            assert_eq!(body["queueId"], want_q);
+            assert!(body.get("isCustom").is_none());
+            let cfg = &body["customGameLobby"]["configuration"];
+            assert_eq!(cfg["gameMode"], want_mode);
+            assert_eq!(cfg["mapId"], want_map);
+            assert_eq!(cfg["mutators"]["id"], want_mut);
+            assert_eq!(cfg["spectatorPolicy"], "AllAllowed");
+            assert_eq!(cfg["hidePublicly"], true);
+            assert_eq!(body["customGameLobby"]["lobbyPassword"].is_null(), pw_null);
+            let name = body["customGameLobby"]["lobbyName"].as_str().unwrap();
+            assert!(!name.contains('の') && name.chars().count() <= 25, "房间名应已清洗且不超长：{name}");
+        }
+    }
+
+    #[test]
+    fn exit_postgame_handles_pre_eog_race_in_both_orders() {
+        use lcu::{
+            EngineEvent,
+            ws::{EventKind, WsEvent},
+        };
+        // 情况 A：Pushed(EndOfGame) 先于 Sent(skip-pre-end-of-game, Ok) 到达
+        let mut m = super::Model { connected: true, phase: super::Phase::PreEndOfGame, phase_known: true, ..Default::default() };
+        let fx = m.act(super::Intent::ExitPostgame, 100);
+        let Some(super::Effect::Send { op, path, .. }) = fx.first() else { panic!("应发 skip-pre-end-of-game") };
+        assert_eq!(path, "/lol-pre-end-of-game/v1/skip-pre-end-of-game");
+
+        let fx_push = m.on_event(
+            EngineEvent::Pushed(WsEvent { uri: super::uri::PHASE.into(), kind: EventKind::Update, data: json!("EndOfGame") }),
+            150,
+            0.0,
+        );
+        assert!(fx_push.iter().all(|e| !matches!(e, super::Effect::Send { .. })), "在途时不抢发");
+
+        let fx_done = m.on_event(EngineEvent::Sent { op: *op, result: Ok(json!(null)) }, 200, 0.0);
+        assert!(
+            fx_done
+                .iter()
+                .any(|e| matches!(e, super::Effect::Send { path, .. } if path == "/lol-end-of-game/v1/state/dismiss-stats")),
+            "skip 完成后立刻补发 dismiss-stats：{fx_done:?}"
+        );
+    }
+
+    #[test]
+    fn kill_ux_only_latches_auto_keep_on_4xx_refusal() {
+        use lcu::{EngineEvent, HttpError, discover::Probe};
+        let mut m = super::Model { connected: true, phase: super::Phase::Lobby, phase_known: true, ..Default::default() };
+        m.ux.begin();
+        let _ = m.on_event(
+            EngineEvent::Probe(Probe {
+                client_pid: Some(1),
+                ux_running: true,
+                ux_visible: Some(true),
+                ux_unreadable: false,
+                creds: None,
+            }),
+            1_000,
+            0.0,
+        );
+        let fx = m.tick(4_500);
+        let Some(super::Effect::Send { op, path, .. }) = fx.first() else { panic!("应发出 kill-ux") };
+        assert_eq!(path, "/riotclient/kill-ux");
+        // 瞬时超时（Unknown）不应锁死 auto_keep
+        let fx_err = m.on_event(EngineEvent::Sent { op: *op, result: Err(HttpError::Unknown) }, 4_600, 0.0);
+        assert!(fx_err.iter().all(|e| !matches!(e, super::Effect::Send { path, .. } if path == "/riotclient/ux-minimize")));
+
+        // 30 秒退避后再次尝试 kill-ux，若服务端明确 403 拒绝才降级为只收起
+        let fx2 = m.tick(35_000);
+        let Some(super::Effect::Send { op: op2, path: path2, .. }) = fx2.first() else { panic!("应再次尝试 kill-ux") };
+        assert_eq!(path2, "/riotclient/kill-ux");
+        let fx_refuse = m.on_event(
+            EngineEvent::Sent { op: *op2, result: Err(HttpError::Status { status: 403, message: "FORBIDDEN".into() }) },
+            35_100,
+            0.0,
+        );
+        assert!(
+            fx_refuse.iter().any(|e| matches!(e, super::Effect::Send { path, .. } if path == "/riotclient/ux-minimize")),
+            "明确 4xx 拒绝后应降级为收起：{fx_refuse:?}"
+        );
     }
 }

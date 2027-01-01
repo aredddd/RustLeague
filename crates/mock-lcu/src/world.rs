@@ -35,6 +35,8 @@ pub struct Script {
     pub no_bans: bool,
     /// 离开和建立房间要多少毫秒，真客户端大约一两秒
     pub room_ms: u64,
+    /// 模拟旧版仅接受 `isCustom: true` + 小号 mutator(1/2/4) 的服务器，用来测自动降级兼容
+    pub legacy_custom: bool,
 }
 
 impl Default for Script {
@@ -51,6 +53,7 @@ impl Default for Script {
             broken: "",
             no_bans: false,
             room_ms: 0,
+            legacy_custom: false,
         }
     }
 }
@@ -1116,8 +1119,41 @@ impl World {
     }
 
     fn create_lobby(&mut self, body: &Value) -> Reply {
-        let custom = body["isCustom"].as_bool().unwrap_or(false);
-        let queue = body["queueId"].as_i64().unwrap_or(0);
+        let has_custom = body["customGameLobby"].is_object();
+        let is_legacy_flag = body["isCustom"].as_bool().unwrap_or(false);
+        let custom = has_custom || is_legacy_flag;
+        let queue = body["queueId"].as_i64();
+        if custom {
+            let cfg = &body["customGameLobby"]["configuration"];
+            let mode = cfg["gameMode"].as_str().unwrap_or("");
+            let map = cfg["mapId"].as_i64().unwrap_or(0);
+            let mutator = cfg["mutators"]["id"].as_i64().unwrap_or(0);
+            let name = body["customGameLobby"]["lobbyName"].as_str().unwrap_or("");
+            if name.trim().is_empty() {
+                return fail(437, "INVALID_CUSTOM_GAME_NAME");
+            }
+            if self.script.legacy_custom {
+                // 旧版协议仅认 isCustom: true + 小号 mutator(1/2/4)
+                if !is_legacy_flag || !(1..=10).contains(&mutator) {
+                    return fail(400, "INVALID_LEGACY_CUSTOM_LOBBY");
+                }
+            } else {
+                // 真实 16.x 协议（LolLobbyLobbyChangeGameDto）要求提供合法 queueId
+                let Some(qid) = queue else {
+                    return fail(400, "Missing required field 'queueId'");
+                };
+                let valid = match (mode, map, qid) {
+                    ("PRACTICETOOL", 11, 3140) => mutator == 1 || mutator == 3140,
+                    ("CLASSIC", 11, 3100 | 3110 | 3120 | 3130) => mutator == qid,
+                    ("ARAM", 12, 3200 | 3210 | 3220 | 3230) => mutator == qid,
+                    _ => false,
+                };
+                if !valid {
+                    return fail(400, "INVALID_CUSTOM_QUEUE_CONFIG");
+                }
+            }
+        }
+        let queue = queue.unwrap_or(0);
         let info = self.res["/lol-game-queues/v1/queues"].as_array().into_iter().flatten().find(|q| q["id"] == queue).cloned();
         if !custom && info.as_ref().is_none_or(|q| q["queueAvailability"] != "Available") {
             return fail(400, "QUEUE_NOT_AVAILABLE");
@@ -1131,7 +1167,7 @@ impl World {
             "partyId": "party-1", "partyType": "open", "canStartActivity": true, "multiUserChatId": "", "invitations": [], "restrictions": null, "warnings": null,
             "localMember": me, "members": [me],
             "gameConfig": {
-                "queueId": if custom { 0 } else { queue }, "gameMode": game_mode, "mapId": map_id, "isCustom": custom,
+                "queueId": queue, "gameMode": game_mode, "mapId": map_id, "isCustom": custom,
                 "maxLobbySize": if custom { json!(10) } else { info["maximumParticipantListSize"].clone() }, "maxTeamSize": 5,
                 "showPositionSelector": info["showPositionSelector"], "customLobbyName": body["customGameLobby"]["lobbyName"],
                 "customTeam100": if custom { json!([me]) } else { json!([]) }, "customTeam200": []
@@ -1187,6 +1223,10 @@ impl World {
             }
             ("POST", ["lol-lobby", "v2", "lobby"]) => self.create_lobby(body),
             ("DELETE", ["lol-lobby", "v2", "lobby"]) => {
+                // 真实 LCU 在结算/等待结算/点赞阶段调用 DELETE /lol-lobby/v2/lobby 会被拒绝（404/409）
+                if matches!(self.phase, "WaitingForStats" | "PreEndOfGame" | "EndOfGame") {
+                    return fail(404, "LOBBY_NOT_FOUND");
+                }
                 self.match_at = None;
                 self.del("/lol-lobby/v2/lobby");
                 self.del("/lol-matchmaking/v1/search");
@@ -1194,8 +1234,34 @@ impl World {
                 NO_CONTENT
             }
             ("POST", ["lol-lobby", "v2", "play-again"]) => {
+                // 自定义 / 训练模式结束后真实 LCU 不允许 play-again
+                let is_custom = self.res.get("/lol-lobby/v2/lobby").is_some_and(|l| l["gameConfig"]["isCustom"] == true);
+                if is_custom {
+                    return fail(400, "CANNOT_PLAY_AGAIN");
+                }
                 self.del("/lol-end-of-game/v1/eog-stats-block");
                 self.set_phase("Lobby");
+                NO_CONTENT
+            }
+            ("POST", ["lol-lobby", "v2", "play-again-decline"]) => {
+                self.del("/lol-end-of-game/v1/eog-stats-block");
+                self.del("/lol-lobby/v2/lobby");
+                self.set_phase("None");
+                NO_CONTENT
+            }
+            ("POST", ["lol-end-of-game", "v1", "state", "dismiss-stats"]) => {
+                if !matches!(self.phase, "WaitingForStats" | "PreEndOfGame" | "EndOfGame") {
+                    return fail(400, "NOT_IN_END_OF_GAME");
+                }
+                self.until = None;
+                self.del("/lol-end-of-game/v1/eog-stats-block");
+                self.del("/lol-pre-end-of-game/v1/currentSequenceEvent");
+                self.del("/lol-lobby/v2/lobby");
+                self.set_phase("None");
+                NO_CONTENT
+            }
+            ("POST", ["lol-pre-end-of-game", "v1", "skip-pre-end-of-game"]) if self.phase == "PreEndOfGame" => {
+                self.finish_game();
                 NO_CONTENT
             }
             ("PUT", [.., "localMember", "position-preferences"]) => {
@@ -1646,6 +1712,7 @@ impl World {
             "ready" => self.begin_ready(now),
             "eog" => self.finish_game(),
             "game" => {
+                self.end_draft();
                 self.set_phase("InProgress");
                 self.until = Some(now + Duration::from_secs(600));
             }
