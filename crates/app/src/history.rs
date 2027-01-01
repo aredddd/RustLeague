@@ -1,9 +1,9 @@
-//! 战绩：默认是自己，也能按“名字#编号”和大区查别人。左边一页对局，右边选中那一局的双方数据。
+//! 战绩：默认是自己，也能按“名字#编号”和大区查别人。方案 A+ 暗金精雕风格。
 
 use std::sync::Arc;
 
 use flow::Intent;
-use gpui::{AnyElement, Context, Entity, IntoElement, Render, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Entity, IntoElement, Render, Window, div, linear_color_stop, linear_gradient, prelude::*, px};
 use insights::{GameRecord, HistoryQuery, HistoryView, Region, Source, Status, Who};
 
 use crate::{
@@ -48,7 +48,6 @@ impl History {
             this.seen = view;
             if this.fresh() {
                 let games = &this.seen.games;
-                // 新的一页到了就打开最近一局；刷新时原来看的那局还在就不动
                 if !games.iter().any(|g| Some(g.id) == this.selected) {
                     match games.first().map(|g| g.id) {
                         Some(id) => this.select(id, cx),
@@ -86,7 +85,6 @@ impl History {
         }
     }
 
-    /// 每次切到这一页都刷新，旧内容先留着。
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.open(self.query.clone(), cx);
     }
@@ -98,7 +96,6 @@ impl History {
         cx.notify();
     }
 
-    /// 查输入框里的人；空着就回到自己。
     pub fn search(&mut self, cx: &mut Context<Self>) {
         let text = self.input.read(cx).text().trim().to_string();
         let who = if text.is_empty() { Some(Who::Me) } else { Who::parse(&text) };
@@ -128,14 +125,12 @@ impl History {
         }
     }
 
-    /// 手里这份是不是现在要看的那一页。
     fn fresh(&self) -> bool {
         self.seen.query.as_ref() == Some(&self.query) && !matches!(self.seen.status, Status::Loading | Status::Failed(_))
     }
 
     fn select(&mut self, id: i64, cx: &mut Context<Self>) {
         self.selected = Some(id);
-        // 从客户端后台取的列表每局只有一个人，整局另外要
         let alone = self.seen.games.iter().find(|g| g.id == id).is_some_and(|g| g.players.len() < 2);
         if alone {
             let store = self.store.clone();
@@ -153,20 +148,20 @@ impl History {
         Some(
             row()
                 .id(("game", id as u64))
-                .h(px(64.))
+                .h(px(60.))
                 .flex_none()
                 .pr(px(14.))
-                .gap(px(12.))
+                .gap(px(10.))
                 .rounded(RADIUS_S)
                 .cursor_pointer()
                 .overflow_hidden()
                 .relative()
-                .bg(if on { ink2().into() } else { alpha(ink1(), 0.8) })
+                .bg(if on { alpha(ink3(), 0.94) } else { alpha(ink2(), 0.78) })
                 .border_1()
-                .border_color(if on { alpha(snow(), 0.14) } else { alpha(snow(), 0.05) })
-                .when(!on, |d| d.hover(|s| s.bg(ink2()).border_color(alpha(snow(), 0.1))))
-                .child(div().w(px(4.)).h_full().bg(tint))
-                .child(champion(store, p.champion, px(46.)))
+                .border_color(if on { brass_line_mid() } else { soft_line() })
+                .when(!on, |d| d.hover(|s| s.bg(alpha(ink3(), 0.82)).border_color(brass_line())))
+                .child(div().w(px(3.)).h_full().bg(tint))
+                .child(champion(store, p.champion, px(40.)))
                 .child(
                     col()
                         .flex_1()
@@ -174,16 +169,17 @@ impl History {
                         .gap(px(2.))
                         .child(
                             row()
-                                .gap(px(8.))
-                                .child(bold(label, px(17.)).text_color(tint))
-                                .child(note(text::queue(game.queue)).truncate()),
+                                .gap(px(6.))
+                                .child(bold(label, px(14.)).text_color(tint))
+                                .child(note(text::queue(game.queue)).text_size(px(11.5)).truncate()),
                         )
                         .child(
                             note(format!(
-                                "{}，{}",
+                                "{} · {}",
                                 text::ago(game.at, Store::epoch_ms() as i64),
                                 text::clock(game.seconds as u64)
                             ))
+                            .text_size(px(11.))
                             .text_color(mist()),
                         ),
                 )
@@ -192,47 +188,55 @@ impl History {
                         .flex_none()
                         .items_end()
                         .gap(px(2.))
-                        .child(bold(format!("{} / {} / {}", p.kills, p.deaths, p.assists), px(17.)))
-                        .child(note(format!("KDA {}", score::kda_ratio([p.kills, p.deaths, p.assists]))).text_color(mist())),
+                        .child(bold(format!("{} / {} / {}", p.kills, p.deaths, p.assists), px(14.)).text_color(snow_hi()))
+                        .child(
+                            note(format!("KDA {}", score::kda_ratio([p.kills, p.deaths, p.assists])))
+                                .text_size(px(11.))
+                                .text_color(mist()),
+                        ),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| this.select(id, cx))),
         )
     }
 
-    /// 搜索、大区、按模式筛选，一行。
     fn tools(&self, cx: &Context<Self>) -> impl IntoElement {
         let region = row()
             .id("region")
             .relative()
-            .h(px(40.))
+            .h(px(34.))
             .px(px(12.))
-            .gap(px(8.))
-            .rounded_r(RADIUS)
+            .gap(px(6.))
+            .rounded_r(RADIUS_S)
             .bg(ink2())
+            .border_y_1()
+            .border_r_1()
+            .border_color(soft_line())
             .cursor_pointer()
-            .hover(|s| s.bg(ink3()))
+            .hover(|s| s.bg(ink3()).border_color(brass_line_mid()))
+            .text_size(px(12.5))
             .whitespace_nowrap()
             .child(self.region.map_or("本区", Region::label))
-            .child(icon(Icon::Down, px(14.), fog()))
+            .child(icon(Icon::Down, px(13.), fog()))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.choosing = !this.choosing;
                 cx.notify();
             }));
         let search = row()
-            .w(px(300.))
+            .w(px(270.))
             .flex_none()
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .h(px(40.))
-                    .px(px(12.))
+                    .h(px(34.))
+                    .px(px(10.))
                     .flex()
                     .items_center()
-                    .rounded_l(RADIUS)
-                    .bg(alpha(ink0(), 0.8))
+                    .rounded_l(RADIUS_S)
+                    .bg(alpha(ink0(), 0.88))
                     .border_1()
-                    .border_color(if self.wrong { foe() } else { ink3() })
+                    .border_color(if self.wrong { foe().into() } else { soft_line() })
+                    .text_size(px(12.5))
                     .child(div().flex_1().min_w_0().child(self.input.clone())),
             )
             .child(region);
@@ -241,25 +245,24 @@ impl History {
             let click = cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, _, cx| {
                 this.open(HistoryQuery { queue: id, page: 0, ..this.query.clone() }, cx)
             });
-            chip(("queue", id.unwrap_or(0) as u64), label, queue == id, Box::new(click)).h(px(40.))
+            hex_pill(("queue", id.unwrap_or(0) as u64), label, queue == id, Box::new(click)).h(px(30.))
         };
         row()
             .flex_none()
-            .gap(px(10.))
+            .gap(px(8.))
             .child(search)
             .when(self.query.who != Who::Me, |d| {
                 let back = cx.listener(|this: &mut Self, _: &gpui::ClickEvent, _, cx| {
                     this.type_in("", None, cx);
                     this.search(cx);
                 });
-                d.child(button("mine", "看自己", Tone::Outline, Some(Box::new(back))).h(px(40.)))
+                d.child(hex_outline("mine", "看自己", Some(Box::new(back))).h(px(34.)))
             })
             .child(div().flex_1())
             .child(
                 row()
                     .flex_none()
-                    .rounded(RADIUS)
-                    .bg(glass())
+                    .gap(px(4.))
                     .child(mode(None, "全部"))
                     .children(QUEUES.map(|id| mode(Some(id), if id == 430 { "盲选" } else { short(id) }))),
             )
@@ -269,25 +272,26 @@ impl History {
         let all = std::iter::once(None).chain(Region::ALL.iter().copied().map(Some));
         col()
             .absolute()
-            .left(EDGE + px(170.))
-            .top(px(64.))
-            .w(px(150.))
-            .p(px(6.))
+            .left(EDGE + px(150.))
+            .top(px(58.))
+            .w(px(144.))
+            .p(px(5.))
             .occlude()
             .rounded(RADIUS)
             .bg(ink2())
             .border_1()
-            .border_color(ink3())
+            .border_color(brass_line_mid())
             .shadow_lg()
             .children(all.enumerate().map(|(i, region)| {
                 row()
                     .id(("region", i))
-                    .h(px(40.))
+                    .h(px(34.))
                     .px(px(10.))
                     .rounded(RADIUS_S)
                     .cursor_pointer()
+                    .text_size(px(13.))
                     .hover(|s| s.bg(ink3()))
-                    .when(region == self.region, |d| d.text_color(gold()))
+                    .when(region == self.region, |d| d.text_color(gold_hi()))
                     .child(region.map_or("本区", Region::label))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         (this.region, this.choosing) = (region, false);
@@ -296,45 +300,62 @@ impl History {
             }))
     }
 
-    /// 是谁、什么段位、这一页打得怎么样。
     fn head(&self, cx: &Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
         let model = &store.model;
         let view = &self.seen;
         let mine = self.mine(&self.query, cx);
         let known = view.query.as_ref().is_some_and(|q| q.who == self.query.who);
-        // 自己的段位本来就一直有，不用等
-        let ranks = [("RANKED_SOLO_5x5", "单双排"), ("RANKED_FLEX_SR", "灵活排位")].map(|(kind, label)| {
-            let found = if mine {
-                let r = model.ranked.queues.iter().find(|r| r.queue_type == kind);
-                r.map(|r| (r.tier.clone(), r.division.clone(), r.league_points, r.wins, r.losses))
-            } else {
-                let rank = view.rank.as_ref().filter(|_| known);
-                let line = rank.and_then(|r| if kind == "RANKED_SOLO_5x5" { r.solo.as_ref() } else { r.flex.as_ref() });
-                line.map(|r| (r.tier.clone(), r.division.clone(), r.points, r.wins, r.losses))
-            };
-            let found = found.filter(|r| !matches!(r.0.as_str(), "" | "NONE"));
-            // 别的大区查不到段位，就不画
-            let blank = !mine && view.rank.is_none();
-            let tier = found.as_ref().map_or(String::new(), |r| r.0.clone());
-            let (rank, detail) = match found {
-                Some((tier, division, points, wins, losses)) => {
-                    let games = wins + losses;
-                    let record = if games > 0 {
-                        format!(" · {} 胜 {} 负 ({}%)", wins, losses, wins * 100 / games)
-                    } else {
-                        String::new()
-                    };
-                    (text::rank(&tier, &division), format!("{points} 胜点{record}"))
-                }
-                None => ("未定级".into(), String::new()),
-            };
-            row().gap(px(12.)).when(!blank, |d| {
-                d.child(crest(store, &tier, px(64.))).child(
-                    col().gap(px(2.)).child(note(label)).child(bold(rank, px(22.)).whitespace_nowrap()).child(note(detail)),
+        let mut queue_specs: Vec<(&str, &str)> = vec![("RANKED_SOLO_5x5", "单双排"), ("RANKED_FLEX_SR", "灵活排位")];
+        if mine && model.ranked.queues.iter().any(|r| r.queue_type == "RANKED_TFT" && !matches!(r.tier.as_str(), "" | "NONE")) {
+            queue_specs.push(("RANKED_TFT", "云顶排位"));
+        }
+        let ranks: Vec<_> = queue_specs
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (kind, label))| {
+                let found = if mine {
+                    let r = model.ranked.queues.iter().find(|r| r.queue_type == kind);
+                    r.map(|r| (r.tier.clone(), r.division.clone(), r.league_points, r.wins, r.losses))
+                } else {
+                    let rank = view.rank.as_ref().filter(|_| known);
+                    let line = rank.and_then(|r| if kind == "RANKED_SOLO_5x5" { r.solo.as_ref() } else { r.flex.as_ref() });
+                    line.map(|r| (r.tier.clone(), r.division.clone(), r.points, r.wins, r.losses))
+                };
+                let found = found.filter(|r| !matches!(r.0.as_str(), "" | "NONE"));
+                let blank = !mine && view.rank.is_none();
+                let tier = found.as_ref().map_or(String::new(), |r| r.0.clone());
+                let (rank_txt, detail) = match found {
+                    Some((tier, division, points, wins, losses)) => {
+                        let games = wins + losses;
+                        let record = if games > 0 {
+                            format!(" · {} 胜 {} 负 ({}%)", wins, losses, wins * 100 / games)
+                        } else {
+                            String::new()
+                        };
+                        (text::rank(&tier, &division), format!("{points} 胜点{record}"))
+                    }
+                    None => ("未定级".into(), String::new()),
+                };
+                row().gap(px(12.)).when(idx > 0 && !blank, |d| d.pl(px(20.)).border_l_1().border_color(brass_line())).when(
+                    !blank,
+                    |d| {
+                        d.child(crest(store, &tier, px(42.))).child(
+                            col()
+                                .gap(px(2.))
+                                .child(note(label).text_size(px(11.)).text_color(mist()))
+                                .child(
+                                    bold(rank_txt, px(16.))
+                                        .text_color(if tier.is_empty() { fog() } else { tier_color(&tier) })
+                                        .whitespace_nowrap(),
+                                )
+                                .child(note(detail).text_size(px(11.))),
+                        )
+                    },
                 )
             })
-        });
+            .collect();
+
         let counted: Vec<_> = view
             .games
             .iter()
@@ -349,9 +370,9 @@ impl History {
             col()
                 .gap(px(2.))
                 .items_end()
-                .child(note(format!("本页 {} 局 · {rate}%", counted.len())))
-                .child(bold(format!("{wins} 胜 {} 负", counted.len() - wins), px(22.)))
-                .child(note(format!("KDA {}", score::kda_ratio(sum))))
+                .child(note(format!("本页 {} 局 · {rate}%", counted.len())).text_size(px(11.)).text_color(mist()))
+                .child(bold(format!("{wins} 胜 {} 负", counted.len() - wins), px(18.)).text_color(snow_hi()))
+                .child(note(format!("KDA {}", score::kda_ratio(sum))).text_size(px(11.5)).text_color(gold()))
         });
         let name = match &self.query.who {
             _ if mine => None,
@@ -359,18 +380,26 @@ impl History {
             _ => known.then(|| (view.name.clone(), view.tag.clone())),
         };
         row()
+            .relative()
             .flex_none()
-            .h(px(72.))
-            .gap(px(36.))
+            .min_h(px(74.))
+            .px(px(20.))
+            .py(px(12.))
+            .gap(px(22.))
+            .rounded(RADIUS_S)
+            .bg(linear_gradient(180., linear_color_stop(alpha(ink2(), 0.88), 0.), linear_color_stop(alpha(ink1(), 0.94), 1.)))
+            .border_1()
+            .border_color(brass_line())
+            .child(div().absolute().left_0().top(px(8.)).bottom(px(8.)).w(px(2.)).bg(gold()))
             .children(name.map(|(name, tag)| {
                 col()
-                    .w(px(220.))
+                    .w(px(200.))
                     .flex_none()
                     .gap(px(4.))
                     .child(
                         row()
                             .gap(px(6.))
-                            .child(bold(name, px(20.)).truncate().text_color(snow_hi()))
+                            .child(bold(name, px(17.)).truncate().text_color(snow_hi()))
                             .child(note(format!("#{tag}")).flex_none()),
                     )
                     .when(known && !view.puuid.is_empty(), |d| d.child(self.note.clone()))
@@ -392,17 +421,16 @@ impl History {
         let more = self.fresh() && self.seen.more;
         row()
             .flex_none()
-            .h(px(44.))
+            .h(px(40.))
             .justify_center()
             .gap(px(14.))
             .child(icon_button("before", Icon::Before, "上一页", Tone::Outline, px(40.), turn(page.checked_sub(1))))
-            .child(bold(format!("{}", page + 1), px(17.)))
+            .child(bold(format!("{}", page + 1), px(15.)).text_color(gold_hi()))
             .child(icon_button("after", Icon::After, "下一页", Tone::Outline, px(40.), turn(more.then_some(page + 1))))
     }
 
     fn list(&self, cx: &Context<Self>) -> AnyElement {
         let view = &self.seen;
-        // 换人、翻页时旧列表先压暗留着，不闪空
         let same = view.query.as_ref() == Some(&self.query);
         let failed_now = same.then_some(view.status).and_then(|s| match s {
             Status::Failed(why) => Some(why.to_string()),
@@ -413,12 +441,12 @@ impl History {
         }
         if view.games.is_empty() {
             return match waiting(view.status).filter(|_| view.status != Status::Idle) {
-                None if same => bold("没有对局记录", px(18.)).text_color(fog()).into_any_element(),
+                None if same => bold("没有对局记录", px(16.)).text_color(fog()).into_any_element(),
                 _ => note("正在读取战绩…").into_any_element(),
             };
         }
         col()
-            .gap(px(4.))
+            .gap(px(6.))
             .when(!same, |d| d.opacity(0.4))
             .children(view.games.iter().filter_map(|g| self.entry(g, cx)))
             .into_any_element()
@@ -437,7 +465,6 @@ impl History {
         } else {
             return note("正在读取这一局…").into_any_element();
         };
-        // 点名字接着查那个人，大区跟着现在这一页
         let (this, region) = (cx.entity(), self.query.region);
         let open = move |l: &score::Line| -> Click {
             let (this, puuid) = (this.clone(), l.puuid.clone());
@@ -448,7 +475,14 @@ impl History {
                 })
             })
         };
-        score::table(store, &sides, compact, Some(&open)).into_any_element()
+        div()
+            .p(px(14.))
+            .rounded(RADIUS_S)
+            .bg(alpha(ink1(), 0.86))
+            .border_1()
+            .border_color(brass_line())
+            .child(score::table(store, &sides, compact, Some(&open)))
+            .into_any_element()
     }
 }
 
@@ -462,15 +496,15 @@ fn short(queue: i64) -> &'static str {
 
 impl Render for History {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 窗口窄时详情只剩五百多像素，改用紧凑列宽
         let compact = window.viewport_size().width < px(1400.);
         let partial = self.fresh() && self.seen.source == Source::Client && !self.seen.games.is_empty();
         col()
             .relative()
             .size_full()
+            .bg(alpha(ink0(), 0.94))
             .px(EDGE)
-            .pt(px(20.))
-            .pb(px(20.))
+            .pt(px(18.))
+            .pb(px(18.))
             .gap(px(14.))
             .child(self.tools(cx))
             .child(self.head(cx))
@@ -479,10 +513,10 @@ impl Render for History {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .gap(PAD)
+                    .gap(px(16.))
                     .child(
                         col()
-                            .w(px(332.))
+                            .w(px(286.))
                             .flex_none()
                             .h_full()
                             .gap(px(8.))

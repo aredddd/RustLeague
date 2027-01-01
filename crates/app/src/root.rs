@@ -14,7 +14,7 @@ use crate::{
     crew::Crew,
     deal::DealView,
     history::History,
-    icons::{Icon, icon_button},
+    icons::Icon,
     insight::Insight,
     lobby::LobbyView,
     loot::LootView,
@@ -197,25 +197,45 @@ impl Root {
                 // 顶栏是拖动区，可点的东西必须挡住它，否则 Windows 上点击会变成拖窗口
                 .occlude()
                 .h_full()
-                .px(px(13.))
+                .px(px(16.))
                 .relative()
                 .cursor_pointer()
-                .text_size(px(15.))
-                .text_color(if on { snow_hi() } else { fog() })
-                .hover(|s| s.text_color(snow_hi()))
+                .text_size(px(14.))
+                .map(|d| {
+                    if on {
+                        d.text_color(gold_hi()).font_weight(gpui::FontWeight::SEMIBOLD)
+                    } else {
+                        d.text_color(fog()).hover(|s| s.text_color(snow_hi()))
+                    }
+                })
                 .child(label)
-                .when(on, |d| d.child(div().absolute().left(px(13.)).right(px(13.)).bottom_0().h(px(2.)).bg(gold())))
+                .when(on, |d| {
+                    d.child(div().absolute().left(px(14.)).right(px(14.)).bottom_0().h(px(2.)).bg(gpui::linear_gradient(
+                        90.,
+                        gpui::linear_color_stop(alpha(gold_hi(), 0.), 0.),
+                        gpui::linear_color_stop(alpha(gold_hi(), 1.), 0.5),
+                    )))
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom(px(4.))
+                            .flex()
+                            .justify_center()
+                            .child(diamond(px(4.), alpha(gold_hi(), 0.95))),
+                    )
+                })
                 .on_click(cx.listener(move |this, _, _, cx| this.show(which, cx)))
         };
         let official = matches!(model.ux.mode, UxMode::Official | UxMode::GaveUp);
         let opening = model.ops.busy(OpKey::LaunchUx) || model.ops.busy(OpKey::ShowUx);
         let muted = crate::sound::muted();
-        let sound_toggle = icon_button(
+        let sound_toggle = hex_icon_btn(
             "sound-toggle",
             if muted { Icon::SoundOff } else { Icon::SoundOn },
             if muted { "已静音" } else { "提示音" },
-            Tone::Outline,
-            px(40.),
+            muted.then(foe),
             Some(Box::new(cx.listener(|_, _, _, cx| {
                 let next = !crate::sound::muted();
                 crate::sound::set_muted(next);
@@ -225,30 +245,41 @@ impl Root {
                 cx.notify();
             }))),
         );
-        let hand_back = icon_button(
+        let hand_back = hex_icon_btn(
             "official",
             Icon::Official,
             "切回官方界面",
-            Tone::Outline,
-            px(40.),
+            None,
             (model.connected && !opening).then(|| self.act(Intent::HandBack)),
         );
         row()
             .h(TOP_BAR)
             .flex_none()
-            .bg(alpha(ink0(), 0.72))
+            .relative()
+            .bg(gpui::linear_gradient(
+                180.,
+                gpui::linear_color_stop(gpui::rgb(0x0a1019), 0.),
+                gpui::linear_color_stop(gpui::rgb(0x060a11), 1.),
+            ))
             .border_b_1()
-            .border_color(alpha(snow(), 0.08))
+            .border_color(brass_line())
             .window_control_area(WindowControlArea::Drag)
             // 和下面各页的左边对齐；只有 Mac 预览时要给系统的三个圆点让位
-            .pl(if cfg!(target_os = "macos") && !cfg!(feature = "shots") && !window.is_fullscreen() { px(84.) } else { EDGE })
-            .child(loud("RustLeague", px(20.)).text_color(gold()).pr(px(20.)))
+            .pl(if cfg!(target_os = "macos") && !cfg!(feature = "shots") && !window.is_fullscreen() { px(84.) } else { px(24.) })
+            .child(
+                row()
+                    .gap(px(10.))
+                    .pr(px(22.))
+                    .child(brand_emblem(px(18.)))
+                    .child(bold("RUSTLEAGUE", px(15.)).text_color(gold_hi())),
+            )
+            .child(div().w(px(1.)).h(px(18.)).mr(px(8.)).bg(brass_line_mid()))
             .when(tabs, |d| {
                 d.child(tab("大厅", Tab::Lobby))
                     .child(tab("战绩", Tab::History))
                     .child(tab("战利品", Tab::Loot))
                     .child(tab("任务", Tab::Missions).when(model.goods.claimable() > 0, |d| {
-                        d.child(div().absolute().top(px(13.)).right(px(7.)).size(px(6.)).rounded_full().bg(warn()))
+                        d.child(div().absolute().top(px(15.)).right(px(8.)).size(px(5.)).rounded_full().bg(warn()))
                     }))
                     .child(tab("商城", Tab::Shop))
             })
@@ -258,40 +289,57 @@ impl Root {
                 let rank = model.ranked.queues.iter().find(|r| r.queue_type == "RANKED_SOLO_5x5");
                 row()
                     .h(px(34.))
-                    .px(px(10.))
-                    .mr(px(12.))
-                    .gap(px(9.))
-                    .rounded(RADIUS)
-                    .bg(alpha(ink1(), 0.75))
+                    .pl(px(5.))
+                    .pr(px(12.))
+                    .mr(px(10.))
+                    .gap(px(10.))
+                    .rounded(RADIUS_S)
+                    .bg(gpui::linear_gradient(
+                        180.,
+                        gpui::linear_color_stop(alpha(ink3(), 0.85), 0.),
+                        gpui::linear_color_stop(alpha(ink1(), 0.92), 1.),
+                    ))
                     .border_1()
-                    .border_color(alpha(snow(), 0.07))
-                    .text_size(px(13.))
-                    .child(pic(store.profile_icon(m.profile_icon_id), m.name(), px(22.), px(11.)))
-                    .child(div().max_w(px(160.)).truncate().text_color(snow_hi()).child(m.name().to_string()))
+                    .border_color(brass_line())
+                    .text_size(px(12.5))
+                    .child(div().p(px(1.)).rounded(RADIUS_S).border_1().border_color(alpha(gold(), 0.52)).child(pic(
+                        store.profile_icon(m.profile_icon_id),
+                        m.name(),
+                        px(22.),
+                        px(1.),
+                    )))
+                    .child(
+                        div()
+                            .max_w(px(150.))
+                            .truncate()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(snow_hi())
+                            .child(m.name().to_string()),
+                    )
                     .children(rank.map(|r| {
-                        row().gap(px(5.)).child(crest(store, &r.tier, px(20.))).child(note(format!(
-                            "{} {}",
-                            text::rank(&r.tier, &r.division),
-                            r.league_points
-                        )))
+                        row()
+                            .gap(px(6.))
+                            .child(div().w(px(1.)).h(px(12.)).bg(brass_line()))
+                            .child(crest(store, &r.tier, px(16.)))
+                            .child(bold(text::rank(&r.tier, &r.division), px(12.)).text_color(tier_color(&r.tier)))
+                            .child(note(format!("{}", r.league_points)))
                     }))
             }))
             .when(official && model.connected, |d| {
                 d.child(
-                    icon_button(
+                    hex_icon_btn(
                         "take-over",
                         Icon::CloseOfficial,
                         "关掉官方界面",
-                        Tone::Gold,
-                        px(40.),
+                        Some(gold_hi()),
                         Some(self.act(Intent::TakeOver)),
                     )
-                    .mr(px(8.)),
+                    .mr(px(6.)),
                 )
             })
-            .child(sound_toggle.mr(px(8.)))
+            .child(sound_toggle.mr(px(6.)))
             .child(hand_back)
-            .child(div().w(px(12.)))
+            .child(div().w(px(14.)))
             .when(cfg!(target_os = "windows"), |d| d.children(window_buttons(window)))
     }
 

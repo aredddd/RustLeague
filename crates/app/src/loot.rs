@@ -1,11 +1,14 @@
-//! 战利品：左边按类别铺开，右边是选中那件能做的事。没有任何批量操作。
+//! 战利品：顶部精粹资产条、暗金碎片网格、右侧双层暗金详情面板（方案 A+）。
 
 use flow::{
     DealKind, Intent, Section,
     deal::{auto_picks, is_shard, slots},
     goods::{Load, clean, loot_image, loot_name},
 };
-use gpui::{AnyElement, Context, Div, Entity, IntoElement, Render, SharedString, Window, div, prelude::*, px, uniform_list};
+use gpui::{
+    AnyElement, Context, Div, Entity, FontWeight, IntoElement, Render, SharedString, Window, div, linear_color_stop,
+    linear_gradient, prelude::*, px, uniform_list,
+};
 use lcu::types::{Loot, LootRecipe};
 
 use crate::{store::Store, text::grouped, theme::*, widgets::*};
@@ -13,18 +16,18 @@ use crate::{store::Store, text::grouped, theme::*, widgets::*};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     All,
+    Chest,
     Champion,
     Skin,
-    Chest,
     Material,
     Other,
 }
 
 const KINDS: [(Kind, &str); 6] = [
     (Kind::All, "全部"),
-    (Kind::Champion, "英雄"),
-    (Kind::Skin, "皮肤"),
-    (Kind::Chest, "宝箱"),
+    (Kind::Chest, "宝箱与法球"),
+    (Kind::Champion, "英雄碎片"),
+    (Kind::Skin, "皮肤碎片"),
     (Kind::Material, "精萃与材料"),
     (Kind::Other, "其他"),
 ];
@@ -39,7 +42,6 @@ fn kind(l: &Loot) -> Kind {
     }
 }
 
-/// 占位棋子上写的字。
 fn letter(l: &Loot, name: &str) -> String {
     match (kind(l), l.loot_id.as_str()) {
         (Kind::Chest, _) => "箱".into(),
@@ -58,22 +60,19 @@ pub struct LootView {
     pub rerolling: bool,
 }
 
-/// 卡片最窄多少
-const CARD: f32 = 124.;
-const SIDE: f32 = 320.;
+const CARD: f32 = 122.;
+const SIDE: f32 = 324.;
 
 impl LootView {
     pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
         cx.observe(&store, |this: &mut Self, store, cx| {
             let goods = &store.read(cx).model.goods;
-            // 用掉的东西不能还留在选择里
             this.extra.retain(|id| goods.stock(id) > 0);
             if this.selected.as_ref().is_some_and(|id| goods.stock(id) == 0) {
                 this.selected = None;
                 this.rerolling = false;
                 this.extra.clear();
             }
-            // 右边不留空：默认看第一件
             if this.selected.is_none() && *goods.load(Section::Loot) == Load::Ready {
                 let first = goods.loot.iter().find(|l| l.kind != "CURRENCY").map(|l| l.loot_id.clone());
                 if let Some(id) = first {
@@ -102,7 +101,6 @@ impl LootView {
         self.selected.as_ref().and_then(|id| goods.recipes.get(id)).map_or(&[], |r| r)
     }
 
-    /// 重铸选料：同类碎片点一下加入，再点移除。返回这次点击是不是用来选料的。
     fn pick_extra(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
         let Some(recipe) = self.recipes(cx).iter().find(|r| r.kind == "REROLL") else { return false };
         let fits = recipe.slots.iter().all(|s| s.loot_ids.iter().any(|l| l == id));
@@ -137,51 +135,73 @@ impl LootView {
             "CHAMPION_NOT_OWNED" => Some(("缺英雄", warn())),
             _ => None,
         };
-        let side = px(width - 12.);
+        let thumb_h = (width * 0.84).clamp(96., 126.);
         col()
             .id(SharedString::from(l.loot_id.clone()))
             .w(px(width))
-            .p(px(4.))
-            .gap(px(6.))
-            .rounded(px(6.))
-            .border_2()
-            .border_color(alpha(gold(), if picked { 1. } else { 0. }))
+            .rounded(RADIUS_S)
+            .overflow_hidden()
+            .bg(if picked { alpha(ink3(), 0.95) } else { alpha(ink2(), 0.88) })
+            .border_1()
+            .border_color(if picked { gold_hi().into() } else { soft_line() })
             .cursor_pointer()
-            .hover(|s| s.bg(ink2()))
+            .when(!picked, |d| d.hover(|s| s.bg(ink3()).border_color(brass_line_mid())))
             .child(
-                pic(store.thumb(&loot_image(goods, &l.loot_id)), &letter(l, &name), side, RADIUS_S)
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(thumb_h))
+                    .bg(ink1())
+                    .overflow_hidden()
+                    .map(|d| match store.thumb(&loot_image(goods, &l.loot_id)) {
+                        crate::store::Look::Ready(i) if is_shard(l) => d.child(cover(i)),
+                        look => d
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(pic(look, &letter(l, &name), px(64.), RADIUS_S).bg(gpui::transparent_black())),
+                    })
+                    .child(fade_up(ink1(), 0., 0.45))
+                    .children(state.map(|(text, tint)| div().absolute().left(px(6.)).top(px(6.)).child(hex_badge(text, tint))))
                     .when(l.count > 1, |d| {
                         d.child(
-                            div()
+                            row()
                                 .absolute()
-                                .right(px(5.))
-                                .bottom(px(5.))
-                                .px(px(7.))
-                                .rounded(px(4.))
-                                .bg(alpha(ink0(), 0.85))
-                                .child(bold(grouped(l.count), px(15.))),
+                                .right(px(6.))
+                                .bottom(px(6.))
+                                .min_w(px(20.))
+                                .h(px(19.))
+                                .px(px(5.))
+                                .justify_center()
+                                .rounded(RADIUS_S)
+                                .bg(alpha(ink0(), 0.88))
+                                .border_1()
+                                .border_color(brass_line())
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(gold_hi())
+                                .child(grouped(l.count)),
                         )
                     })
-                    .children(state.map(|(text, tint)| {
-                        div()
-                            .absolute()
-                            .left(px(5.))
-                            .top(px(5.))
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .bg(alpha(ink0(), 0.85))
-                            .text_size(px(11.))
-                            .text_color(tint)
-                            .child(text)
-                    })),
+                    .when(picked, |d| {
+                        d.child(div().absolute().right(px(7.)).top(px(7.)).child(diamond(px(6.), alpha(gold_hi(), 1.))))
+                    }),
             )
-            .child(div().w(side).truncate().text_size(px(13.)).text_color(if picked { snow_hi() } else { fog() }).child(name))
+            .child(
+                div()
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(7.))
+                    .truncate()
+                    .text_size(px(12.))
+                    .font_weight(if picked { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                    .text_color(if picked { gold_hi() } else { snow() })
+                    .child(name),
+            )
             .on_click(cx.listener(move |this, _, _, cx| this.select(id.clone(), cx)))
             .into_any_element()
     }
 
-    /// 一个配方一行：做什么、花什么、按钮。
     fn action(&self, r: &LootRecipe, from: &Loot, cx: &Context<Self>) -> Option<AnyElement> {
         let goods = &self.store.read(cx).model.goods;
         let reroll = r.kind == "REROLL";
@@ -194,15 +214,14 @@ impl LootView {
         };
         let label = [&r.context_menu_text, &r.description].into_iter().map(|t| clean(t)).find(|t| !t.is_empty());
         let label = label.or_else(|| r.outputs.first().map(|o| loot_name(goods, &o.loot_name)));
-        let (title, verb) = match r.kind.as_str() {
-            "OPEN" => ("打开".to_string(), "打开"),
-            "DISENCHANT" => ("分解".into(), "分解"),
-            "UPGRADE" => ("合成".into(), "合成"),
-            "REROLL" => ("重铸".into(), "重铸"),
-            "FORGE" => (format!("合成 {}", label.unwrap_or_default()), "合成"),
+        let (title, verb, primary) = match r.kind.as_str() {
+            "OPEN" => ("打开".to_string(), "打开", true),
+            "DISENCHANT" => ("分解".into(), "分解", false),
+            "UPGRADE" => ("合成永久".into(), "合成", true),
+            "REROLL" => ("重铸".into(), "重铸", false),
+            "FORGE" => (format!("合成 {}", label.unwrap_or_default()), "合成", true),
             _ => return None,
         };
-        // 除了自己以外还要什么
         let costs: Vec<(String, i64, i64)> = if reroll {
             vec![]
         } else {
@@ -216,19 +235,21 @@ impl LootView {
         let short = costs.iter().any(|(_, need, have)| have < need);
         let gain = r.outputs.iter().find(|_| r.kind == "DISENCHANT").map(|o| (loot_name(goods, &o.loot_name), o.quantity));
         let ready = picks.filter(|_| !short);
-        let button = if reroll && !self.rerolling {
-            button(
+        let btn = if reroll && !self.rerolling {
+            hex_outline(
                 "reroll-start",
                 "选碎片",
-                Tone::Outline,
                 Some(Box::new(cx.listener(|this, _, _, cx| {
                     this.rerolling = true;
                     cx.notify();
                 }))),
             )
+            .into_any_element()
         } else {
             let click = ready.map(|picks| self.act(Intent::Prepare(DealKind::Craft { recipe: r.recipe_name.clone(), picks })));
-            button(SharedString::from(r.recipe_name.clone()), format!("{verb}…"), Tone::Outline, click)
+            let id = SharedString::from(r.recipe_name.clone());
+            let txt = format!("{verb}…");
+            if primary { hex_cta_sm(id, txt, click).into_any_element() } else { hex_outline(id, txt, click).into_any_element() }
         };
         let detail = match (&gain, reroll && self.rerolling) {
             (Some((name, n)), _) => Some((format!("+{} {name}", grouped(*n)), ally())),
@@ -238,22 +259,22 @@ impl LootView {
         Some(
             row()
                 .gap(px(12.))
-                .py(px(12.))
-                .border_t_1()
-                .border_color(ink2())
+                .py(px(13.))
+                .border_b_1()
+                .border_color(soft_line())
                 .child(
                     col()
                         .flex_1()
                         .min_w_0()
                         .gap(px(3.))
-                        .child(bold(title, px(17.)))
+                        .child(bold(title, px(14.5)).text_color(snow_hi()))
                         .children(detail.map(|(t, tint)| note(t).text_color(tint)))
                         .children(costs.into_iter().map(|(name, need, have)| {
-                            let text = format!("−{} {name}，现有 {}", grouped(need), grouped(have));
+                            let text = format!("−{} {name} · 现有 {}", grouped(need), grouped(have));
                             note(text).text_color(if have < need { foe_hi() } else { fog() })
                         })),
                 )
-                .child(button)
+                .child(btn)
                 .into_any_element(),
         )
     }
@@ -261,7 +282,17 @@ impl LootView {
     fn side(&self, cx: &Context<Self>) -> Div {
         let store = self.store.read(cx);
         let goods = &store.model.goods;
-        let base = panel().w(px(SIDE)).flex_none().h_full().overflow_hidden();
+        let base = col()
+            .relative()
+            .w(px(SIDE))
+            .flex_none()
+            .h_full()
+            .overflow_hidden()
+            .rounded(RADIUS_S)
+            .bg(linear_gradient(180., linear_color_stop(alpha(ink2(), 0.94), 0.), linear_color_stop(alpha(ink1(), 0.98), 1.)))
+            .border_1()
+            .border_color(brass_line_mid())
+            .child(top_gold_trim(px(24.)));
         let Some(l) = self.selected.as_ref().and_then(|id| goods.loot(id)) else {
             return base;
         };
@@ -270,44 +301,68 @@ impl LootView {
         let actions: Vec<AnyElement> = recipes.into_iter().flatten().filter_map(|r| self.action(r, l, cx)).collect();
         let loading = recipes.is_none().then(|| note("正在读取…"));
         let sub = match l.kind.as_str() {
-            _ if is_shard(l) && l.redeemable_status == "ALREADY_OWNED" => "碎片，已拥有",
+            _ if is_shard(l) && l.redeemable_status == "ALREADY_OWNED" => "碎片 · 已拥有",
+            _ if is_shard(l) && l.redeemable_status == "CHAMPION_NOT_OWNED" => "碎片 · 缺英雄",
             _ if is_shard(l) => "碎片",
             "CHEST" => "宝箱",
             "MATERIAL" | "CURRENCY" => "材料",
             _ => "",
         };
-        base.flex()
-            .flex_col()
-            .child(
-                div()
-                    .relative()
-                    .h(px(240.))
-                    .flex_none()
-                    .bg(ink2())
-                    .rounded_t(RADIUS)
-                    .overflow_hidden()
-                    .map(|d| match store.thumb(&loot_image(goods, &l.loot_id)) {
-                        // 立绘铺满，物品图标完整居中
-                        crate::store::Look::Ready(i) if is_shard(l) => d.child(cover(i).rounded_t(RADIUS)),
-                        look => d.flex().items_center().justify_center().child(pic(look, &letter(l, &name), px(132.), RADIUS)),
-                    })
-                    .child(fade_up(ink1(), 0.0, 0.5)),
-            )
-            .child(
-                col()
-                    .id("loot-actions")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(20.))
-                    .pb(px(16.))
-                    .gap(px(4.))
-                    .child(bold(name, px(24.)).text_color(snow_hi()))
-                    .child(row().justify_between().child(note(sub)).child(note(format!("数量 {}", grouped(l.count)))))
-                    .child(div().h(px(8.)))
-                    .children(actions)
-                    .children(loading),
-            )
+        base.child(
+            div()
+                .relative()
+                .h(px(224.))
+                .flex_none()
+                .bg(ink1())
+                .overflow_hidden()
+                .map(|d| match store.thumb(&loot_image(goods, &l.loot_id)) {
+                    crate::store::Look::Ready(i) if is_shard(l) => d.child(cover(i)),
+                    look => d
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(pic(look, &letter(l, &name), px(120.), RADIUS).bg(gpui::transparent_black())),
+                })
+                .child(fade_up(ink1(), 0., 0.52))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(8.))
+                        .left(px(8.))
+                        .w(px(10.))
+                        .h(px(10.))
+                        .border_t_1()
+                        .border_l_1()
+                        .border_color(brass_line_mid()),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(8.))
+                        .right(px(8.))
+                        .w(px(10.))
+                        .h(px(10.))
+                        .border_t_1()
+                        .border_r_1()
+                        .border_color(brass_line_mid()),
+                ),
+        )
+        .child(
+            col()
+                .id("loot-actions")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(px(20.))
+                .pt(px(4.))
+                .pb(px(18.))
+                .gap(px(4.))
+                .child(bold(name, px(21.)).text_color(snow_hi()))
+                .child(row().justify_between().child(note(sub)).child(note(format!("数量 {}", grouped(l.count)))))
+                .child(div().py(px(6.)).child(brass_rule()))
+                .children(actions)
+                .children(loading),
+        )
     }
 }
 
@@ -323,28 +378,30 @@ impl Render for LootView {
             .cloned()
             .collect();
         let total = shown.len();
-        let wealth = ["CURRENCY_champion", "CURRENCY_cosmetic", "CURRENCY_mythic", "MATERIAL_key"].map(|id| {
+
+        let chest_count: i64 = goods.loot.iter().filter(|l| kind(l) == Kind::Chest).map(|l| l.count).sum();
+        let wealth_specs: [(&str, &str, gpui::Rgba, Option<i64>); 5] = [
+            ("CURRENCY_champion", "蓝", essence(), None),
+            ("CURRENCY_cosmetic", "橙", warn(), None),
+            ("CURRENCY_mythic", "神", mythic(), None),
+            ("MATERIAL_key", "匙", gold_hi(), None),
+            ("CHEST_generic", "箱", gold(), Some(chest_count)),
+        ];
+        let wealth = wealth_specs.into_iter().enumerate().map(|(idx, (id, fallback, tint, override_qty))| {
+            let qty = override_qty.unwrap_or_else(|| goods.stock(id));
+            let label = if override_qty.is_some() { "宝箱".to_string() } else { loot_name(goods, id) };
             row()
                 .gap(px(10.))
+                .when(idx > 0, |d| d.pl(px(18.)).border_l_1().border_color(brass_line()))
+                .child(pic(store.thumb(&loot_image(goods, id)), fallback, px(26.), RADIUS_S).bg(gpui::transparent_black()))
                 .child(
-                    pic(
-                        store.thumb(&loot_image(goods, id)),
-                        if id == "MATERIAL_key" {
-                            "匙"
-                        } else {
-                            ["蓝", "橙", "神"][match id {
-                                "CURRENCY_champion" => 0,
-                                "CURRENCY_cosmetic" => 1,
-                                _ => 2,
-                            }]
-                        },
-                        px(38.),
-                        RADIUS_S,
-                    )
-                    .bg(alpha(ink0(), 0.)),
+                    col()
+                        .gap(px(1.))
+                        .child(note(label).text_size(px(10.5)).text_color(mist()))
+                        .child(bold(grouped(qty), px(16.)).text_color(tint)),
                 )
-                .child(col().child(note(loot_name(goods, id))).child(bold(grouped(goods.stock(id)), px(24.))))
         });
+
         let (columns, width) = grid(window, SIDE, CARD);
         let body = match goods.load(Section::Loot) {
             Load::Idle | Load::Loading => note("正在读取战利品…").into_any_element(),
@@ -357,7 +414,7 @@ impl Render for LootView {
                     range
                         .map(|r| {
                             let line = shown.iter().skip(r * columns).take(columns);
-                            row().items_start().gap(px(8.)).pb(px(8.)).children(line.map(|l| this.card(l, width, cx)))
+                            row().items_start().gap(px(10.)).pb(px(10.)).children(line.map(|l| this.card(l, width, cx)))
                         })
                         .collect::<Vec<_>>()
                 }),
@@ -366,7 +423,7 @@ impl Render for LootView {
             .into_any_element(),
         };
         let filters = KINDS.map(|(k, label)| {
-            chip(
+            hex_tab(
                 label,
                 label,
                 self.filter == k,
@@ -376,8 +433,51 @@ impl Render for LootView {
                 })),
             )
         });
-        page().child(row().gap(px(44.)).children(wealth)).child(row().gap(px(4.)).children(filters)).child(
-            div().flex().flex_1().min_h_0().gap(PAD).child(div().flex_1().min_w_0().h_full().child(body)).child(self.side(cx)),
-        )
+
+        col()
+            .size_full()
+            .bg(alpha(ink0(), 0.94))
+            // 顶部 54px 精粹与钥匙资产条
+            .child(
+                row()
+                    .h(px(54.))
+                    .flex_none()
+                    .px(EDGE)
+                    .gap(px(18.))
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(alpha(ink2(), 0.92), 0.),
+                        linear_color_stop(alpha(ink1(), 0.96), 1.),
+                    ))
+                    .border_b_1()
+                    .border_color(brass_line())
+                    .children(wealth),
+            )
+            // 42px 下划线分类筛选栏
+            .child(
+                row()
+                    .h(px(42.))
+                    .flex_none()
+                    .px(EDGE)
+                    .gap(px(2.))
+                    .bg(alpha(ink1(), 0.72))
+                    .border_b_1()
+                    .border_color(soft_line())
+                    .children(filters)
+                    .child(div().flex_1())
+                    .child(note(format!("{total} 件")).text_color(mist())),
+            )
+            // 主体：左碎片网格 + 右双层暗金详情面板
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .px(EDGE)
+                    .py(px(18.))
+                    .gap(px(20.))
+                    .child(div().flex_1().min_w_0().h_full().child(body))
+                    .child(self.side(cx)),
+            )
     }
 }

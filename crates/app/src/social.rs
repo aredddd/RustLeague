@@ -1,9 +1,12 @@
-//! 右侧好友栏：邀请、好友列表、私聊。
+//! 右侧好友栏：邀请、好友列表、私聊（方案 A+ 暗金侧栏）。
 
 use std::time::Duration;
 
 use flow::{Intent, OpKey};
-use gpui::{AnyElement, Context, Entity, Focusable, IntoElement, Render, Task, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, Entity, Focusable, IntoElement, Render, Task, Window, div, linear_color_stop, linear_gradient,
+    prelude::*, px, rgb,
+};
 use lcu::types::Friend;
 
 use crate::{
@@ -16,7 +19,7 @@ use crate::{
     widgets::*,
 };
 
-pub const WIDTH: f32 = 284.;
+pub const WIDTH: f32 = 264.;
 
 pub struct Social {
     store: Entity<Store>,
@@ -97,16 +100,18 @@ impl Social {
     fn friend(&self, f: &Friend, cx: &Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
         let model = &store.model;
-        let (state, free) = text::presence(&f.availability, f.lol("gameStatus"));
+        let (base_state, free) = text::presence(&f.availability, f.lol("gameStatus"));
         let offline = f.availability == "offline" || f.availability == "mobile";
+        let away = f.availability == "away" || f.availability == "dnd";
+        let in_match = matches!(base_state, "游戏中" | "选人中" | "排队中");
         let unread = model.unread.get(&f.id).copied().unwrap_or(0);
         let champion_id: i64 = f.lol("championId").parse().unwrap_or(0);
-        let elapsed = (state == "游戏中")
+        let elapsed = (base_state == "游戏中")
             .then(|| f.game_started_ms().and_then(|ts| text::elapsed_minutes(ts, Store::epoch_ms() as i64)))
             .flatten();
         let tft = f.lol("gameQueueType").contains("TFT");
-        let state = if state == "游戏中" {
-            let mut parts: Vec<String> = vec![if tft { "云顶之弈".into() } else { state.to_string() }];
+        let state = if base_state == "游戏中" {
+            let mut parts: Vec<String> = vec![if tft { "云顶之弈".into() } else { base_state.to_string() }];
             let champ = model.champion_name(champion_id);
             if !tft && !champ.is_empty() {
                 parts.push(champ.to_string());
@@ -116,7 +121,14 @@ impl Social {
             }
             parts.join(" · ")
         } else {
-            state.to_string()
+            base_state.to_string()
+        };
+        let dot_color = if in_match {
+            ally()
+        } else if away {
+            warn()
+        } else {
+            emerald()
         };
         let invited = model.lobby.as_ref().is_some_and(|l| {
             l.members.iter().any(|m| m.summoner_id == f.summoner_id)
@@ -133,35 +145,43 @@ impl Social {
             .px(px(8.))
             .gap(px(10.))
             .rounded(RADIUS_S)
+            .border_1()
+            .border_color(alpha(gold(), 0.))
             .cursor_pointer()
-            .hover(|s| s.bg(ink2()))
-            .when(offline, |d| d.opacity(0.45))
-            .child(div().relative().child(pic(store.profile_icon(f.icon), f.display_name(), px(32.), px(16.))).when(
-                !offline,
-                |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .right_0()
-                            .bottom_0()
-                            .size(px(10.))
-                            .rounded_full()
-                            .border_2()
-                            .border_color(ink1())
-                            .bg(if free { ally() } else { warn() }),
-                    )
-                },
-            ))
+            .hover(|s| s.bg(alpha(ink3(), 0.72)).border_color(alpha(gold(), 0.14)))
+            .when(offline, |d| d.opacity(0.42))
+            .child(
+                div()
+                    .relative()
+                    .p(px(1.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(alpha(gold(), 0.3))
+                    .child(pic(store.profile_icon(f.icon), f.display_name(), px(30.), px(15.)))
+                    .when(!offline, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .right(px(-1.))
+                                .bottom(px(-1.))
+                                .size(px(9.))
+                                .rounded_full()
+                                .border_2()
+                                .border_color(ink1())
+                                .bg(dot_color),
+                        )
+                    }),
+            )
             .child(
                 col()
                     .flex_1()
                     .min_w_0()
-                    .child(div().truncate().text_size(px(13.)).child(if f.note.is_empty() {
+                    .child(div().truncate().text_size(px(13.)).text_color(snow_hi()).child(if f.note.is_empty() {
                         f.display_name().to_string()
                     } else {
                         format!("{}（{}）", f.display_name(), f.note)
                     }))
-                    .child(note(state).text_size(px(11.)).truncate()),
+                    .child(note(state).text_size(px(11.)).text_color(if in_match { ally() } else { fog() }).truncate()),
             )
             .when(unread > 0, |d| {
                 d.child(
@@ -179,9 +199,12 @@ impl Social {
             })
             .when(can_invite, |d| {
                 let click = (!model.ops.busy(OpKey::Invite(summoner))).then(|| self.act(Intent::InviteFriend(summoner)));
-                d.child(div().invisible().group_hover("friend", |s| s.visible()).child(
-                    button(("invite", summoner as u64), "邀请", Tone::Gold, click).h(px(24.)).px(px(9.)).text_size(size::TINY),
-                ))
+                d.child(
+                    div()
+                        .invisible()
+                        .group_hover("friend", |s| s.visible())
+                        .child(hex_outline(("invite", summoner as u64), "邀请", click).h(px(22.)).px(px(8.)).text_size(px(11.))),
+                )
             })
             .on_click(cx.listener(move |this, _, _, cx| this.open(id.clone(), cx)))
     }
@@ -205,17 +228,19 @@ impl Social {
                 enter(
                     gpui::SharedString::from(format!("invite-{}", i.invitation_id)),
                     col()
-                        .p(px(14.))
+                        .mx(px(10.))
+                        .mt(px(10.))
+                        .p(px(12.))
                         .gap(px(10.))
                         .rounded(RADIUS)
                         .bg(ink2())
                         .border_1()
-                        .border_color(alpha(warn(), 0.6))
+                        .border_color(alpha(warn(), 0.55))
                         .child(
                             col()
                                 .gap(px(2.))
-                                .child(bold(name, px(18.)).truncate())
-                                .child(note(format!("邀请你玩{}", text::queue(i.game_config.queue_id)))),
+                                .child(bold(name, px(15.)).text_color(snow_hi()).truncate())
+                                .child(note(text::queue(i.game_config.queue_id))),
                         )
                         .child(
                             row()
@@ -226,7 +251,7 @@ impl Social {
                                         Icon::Yes,
                                         "加入",
                                         Tone::Gold,
-                                        px(44.),
+                                        px(40.),
                                         answer(true).filter(|_| i.can_accept_invitation),
                                     )
                                     .flex_1(),
@@ -237,7 +262,7 @@ impl Social {
                                         Icon::No,
                                         "拒绝",
                                         Tone::Outline,
-                                        px(44.),
+                                        px(40.),
                                         answer(false),
                                     )
                                     .flex_1(),
@@ -283,14 +308,18 @@ impl Render for Social {
             let name = model.friends.iter().find(|f| f.id == *id).map_or("好友".to_string(), |f| f.display_name().to_string());
             // 放在好友栏内部：不遮住大厅，也不会跟着列表滚走
             col()
-                .h(px((f32::from(window.viewport_size().height) * 0.42).clamp(240., 420.)))
+                .h(px((f32::from(window.viewport_size().height) * 0.4).clamp(230., 390.)))
                 .flex_none()
+                .mx(px(8.))
+                .mb(px(8.))
                 .p(px(12.))
                 .gap(px(8.))
                 .rounded(RADIUS)
                 .bg(ink0())
+                .border_1()
+                .border_color(brass_line())
                 .child(
-                    row().child(bold(name, px(18.)).flex_1().truncate()).child(
+                    row().child(bold(name, px(15.)).text_color(snow_hi()).flex_1().truncate()).child(
                         button("close-chat", "收起", Tone::Quiet, Some(Box::new(cx.listener(|this, _, _, cx| this.close(cx)))))
                             .h(px(24.))
                             .px(px(8.))
@@ -303,39 +332,58 @@ impl Render for Social {
             .w(px(WIDTH))
             .h_full()
             .flex_none()
-            .bg(glass())
+            .bg(linear_gradient(180., linear_color_stop(ink1(), 0.), linear_color_stop(rgb(0x070b12), 1.)))
             .border_l_1()
-            .border_color(alpha(snow(), 0.08))
-            .p(px(12.))
-            .gap(px(10.))
+            .border_color(brass_line())
             .children(self.invites(cx))
-            .child(row().px(px(8.)).pt(px(4.)).child(bold("好友", px(19.)).flex_1()).child(note(format!("{online_count} 在线"))))
             .child(
                 row()
-                    .h(px(32.))
+                    .h(px(44.))
                     .flex_none()
-                    .px(px(10.))
-                    .rounded(RADIUS_S)
-                    .bg(ink2())
-                    .text_size(px(13.))
-                    .child(self.filter.clone()),
+                    .px(px(16.))
+                    .gap(px(8.))
+                    .border_b_1()
+                    .border_color(soft_line())
+                    .child(diamond(px(4.), alpha(gold(), 0.9)))
+                    .child(bold("好友", px(13.)).text_color(snow_hi()).flex_1())
+                    .child(note(format!("{online_count} 在线")).text_color(gold())),
             )
-            .child(col().id("friends").flex_1().min_h_0().overflow_y_scroll().children(online).when(hidden > 0, |d| {
-                d.child(
-                    div()
-                        .id("offline")
-                        .px(px(8.))
-                        .py(px(10.))
-                        .cursor_pointer()
-                        .hover(|s| s.opacity(0.7))
-                        .child(note(format!("{} 离线 {hidden}", if show_offline { "▾" } else { "▸" })))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_offline = !this.show_offline;
-                            cx.notify();
-                        })),
-                )
-                .children(offline)
-            }))
+            .child(
+                div().px(px(12.)).pt(px(10.)).pb(px(6.)).flex_none().child(
+                    row()
+                        .h(px(30.))
+                        .px(px(10.))
+                        .rounded(RADIUS_S)
+                        .bg(alpha(ink0(), 0.85))
+                        .border_1()
+                        .border_color(soft_line())
+                        .text_size(px(12.))
+                        .child(self.filter.clone()),
+                ),
+            )
+            .child(col().id("friends").flex_1().min_h_0().px(px(8.)).pb(px(8.)).overflow_y_scroll().children(online).when(
+                hidden > 0,
+                |d| {
+                    d.child(
+                        div()
+                            .id("offline")
+                            .mt(px(6.))
+                            .pt(px(9.))
+                            .px(px(8.))
+                            .pb(px(4.))
+                            .border_t_1()
+                            .border_color(soft_line())
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.8))
+                            .child(note(format!("{} 离线 {hidden}", if show_offline { "▾" } else { "▸" })).text_color(mist()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_offline = !this.show_offline;
+                                cx.notify();
+                            })),
+                    )
+                    .children(offline)
+                },
+            ))
             .children(chat)
     }
 }

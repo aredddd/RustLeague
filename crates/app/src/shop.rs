@@ -1,11 +1,14 @@
-//! 商城：浏览、搜索、筛选、购买。充值、礼包等一律回官方界面。
+//! 商城：英雄与皮肤展示、搜索、筛选、购买（方案 A+ 暗金精雕风格）。
 
 use flow::{
     DealKind, Intent, Section,
     deal::money,
     goods::{Load, moment, offer_image, price},
 };
-use gpui::{AnyElement, Context, Div, Entity, IntoElement, Render, SharedString, Window, div, prelude::*, px, uniform_list};
+use gpui::{
+    AnyElement, Context, Div, Entity, FontWeight, IntoElement, Render, SharedString, Window, div, linear_color_stop,
+    linear_gradient, prelude::*, px, uniform_list,
+};
 use lcu::types::{CatalogItem, Champion};
 
 use crate::{
@@ -43,9 +46,8 @@ enum Sort {
     Dearest,
 }
 
-const SORTS: [(Sort, &str); 3] = [(Sort::Newest, "最新"), (Sort::Cheapest, "便宜在前"), (Sort::Dearest, "贵的在前")];
+const SORTS: [(Sort, &str); 3] = [(Sort::Newest, "最新"), (Sort::Cheapest, "低价"), (Sort::Dearest, "高价")];
 
-/// 筛选条件，和目录、拥有情况一起决定列表；有变化才重算。
 #[derive(Clone, PartialEq)]
 struct Filter {
     shelf: Shelf,
@@ -65,9 +67,8 @@ pub struct ShopView {
     pub selected: Option<(String, i64)>,
 }
 
-/// 卡片最窄多少
-const CARD: f32 = 140.;
-const SIDE: f32 = 320.;
+const CARD: f32 = 142.;
+const SIDE: f32 = 344.;
 
 impl ShopView {
     pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
@@ -114,7 +115,6 @@ impl ShopView {
             .filter(|(_, c)| !f.sale || prices(c, epoch).iter().any(|p| p.1 < p.2))
             .filter(|(_, c)| {
                 f.query.is_empty() || {
-                    // 英雄能用称号和英文名搜；其他只有一个名字
                     let known = (f.shelf == Shelf::Champion).then(|| model.champions.get(&c.item_id)).flatten();
                     let plain = Champion { name: c.name.clone(), ..Default::default() };
                     search::matches(known.unwrap_or(&plain), &f.query)
@@ -129,7 +129,6 @@ impl ShopView {
         }
         self.shown = list.into_iter().map(|x| x.0).collect();
         self.done = Some(f);
-        // 右边不留空：默认看第一件
         if self.selected.is_none() {
             self.selected = self.shown.first().map(|&i| (goods.catalog[i].inventory_type.clone(), goods.catalog[i].item_id));
         }
@@ -138,7 +137,6 @@ impl ShopView {
     fn picture(&self, c: &CatalogItem, cx: &Context<Self>) -> Look {
         let store = self.store.read(cx);
         let look = store.thumb(&offer_image(&store.model, &c.inventory_type, c.item_id));
-        // 炫彩没有单独的图时，用所属皮肤的立绘
         match look {
             Look::Missing if shelf(c) == Some(Shelf::Chroma) => {
                 let base = c.item_requirements.iter().find(|r| r.inventory_type == "CHAMPION_SKIN").map_or(0, |r| r.item_id);
@@ -154,44 +152,107 @@ impl ShopView {
         let picked = self.selected.as_ref() == Some(&key);
         let prices = prices(c, Store::epoch_ms());
         let sale = prices.iter().any(|p| p.1 < p.2);
-        let side = px(width - 12.);
-        col()
+        let portrait = matches!(shelf(c), Some(Shelf::Skin | Shelf::Champion | Shelf::Chroma));
+        let card_h = if portrait { (width * 1.18).clamp(158., 196.) } else { (width * 0.96).clamp(132., 160.) };
+        let tier = (shelf(c) == Some(Shelf::Skin)).then(|| skin_rarity(&prices)).flatten();
+
+        div()
             .id(SharedString::from(format!("{}{}", key.0, key.1)))
+            .relative()
             .w(px(width))
-            .p(px(4.))
-            .gap(px(5.))
-            .rounded(px(6.))
-            .border_2()
-            .border_color(alpha(gold(), if picked { 1. } else { 0. }))
+            .h(px(card_h))
+            .rounded(RADIUS_S)
+            .overflow_hidden()
+            .bg(ink2())
+            .border_1()
+            .border_color(if picked { gold_hi().into() } else { soft_line() })
             .cursor_pointer()
-            .hover(|s| s.bg(ink2()))
+            .when(!picked, |d| d.hover(|s| s.border_color(brass_line_mid())))
+            // 原画底图或居中物品图
+            .map(|d| match self.picture(c, cx) {
+                Look::Ready(i) if portrait => d.child(cover(i)),
+                look => d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .pb(px(38.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(pic(look, &c.name, px(76.), RADIUS_S).bg(gpui::transparent_black())),
+                ),
+            })
+            .when(owned, |d| d.child(div().absolute().inset_0().bg(alpha(ink0(), 0.48))))
+            // 统一深海暗幕，保证文字和价格清晰耐看
+            .child(div().absolute().inset_0().bg(linear_gradient(
+                180.,
+                linear_color_stop(alpha(ink0(), 0.08), 0.),
+                linear_color_stop(alpha(ink0(), 0.95), 0.94),
+            )))
+            // 品质色标（皮肤货架）
+            .children(tier.map(|(label, color)| {
+                row()
+                    .absolute()
+                    .left(px(8.))
+                    .top(px(8.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .gap(px(5.))
+                    .rounded(RADIUS_S)
+                    .bg(alpha(ink0(), 0.82))
+                    .border_1()
+                    .border_color(soft_line())
+                    .child(diamond(px(5.), alpha(color, 1.)))
+                    .child(bold(label, px(10.)).text_color(snow()))
+            }))
+            .when(sale && !owned, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .right(px(8.))
+                        .top(px(8.))
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(RADIUS_S)
+                        .bg(warn())
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(gold_ink())
+                        .child("限时折扣"),
+                )
+            })
+            .when(picked && !(sale && !owned), |d| {
+                d.child(div().absolute().right(px(8.)).top(px(8.)).child(diamond(px(6.), alpha(gold_hi(), 1.))))
+            })
+            // 底部名称与极简菱形币种价
             .child(
-                pic(self.picture(c, cx), &c.name, side, RADIUS_S)
-                    .when(owned, |d| d.child(div().absolute().inset_0().rounded(RADIUS_S).bg(alpha(ink0(), 0.45))))
-                    .when(sale && !owned, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .left(px(5.))
-                                .top(px(5.))
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(warn())
-                                .text_size(px(11.))
-                                .text_color(ink0())
-                                .child("限时折扣"),
-                        )
+                col()
+                    .absolute()
+                    .left(px(10.))
+                    .right(px(10.))
+                    .bottom(px(9.))
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if picked {
+                                gold_hi()
+                            } else if owned {
+                                fog()
+                            } else {
+                                snow_hi()
+                            })
+                            .child(c.name.clone()),
+                    )
+                    .child(if owned {
+                        note("已拥有").text_color(ally())
+                    } else {
+                        row().gap(px(8.)).children(prices.iter().map(|(currency, now, full)| compact_cost(currency, *now, *full)))
                     }),
             )
-            .child(
-                div().w(side).truncate().text_size(px(13.)).text_color(if owned { mist() } else { snow() }).child(c.name.clone()),
-            )
-            .child(if owned {
-                note("已拥有").text_color(ally())
-            } else {
-                row().gap(px(8.)).children(prices.iter().map(|(currency, now, full)| cost(currency, *now, *full, 15.)))
-            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.selected = Some(key.clone());
                 cx.notify();
@@ -201,14 +262,26 @@ impl ShopView {
 
     fn side(&self, cx: &Context<Self>) -> Div {
         let model = &self.store.read(cx).model;
-        let base = panel().w(px(SIDE)).flex_none().h_full().overflow_hidden().flex().flex_col();
+        let base = col()
+            .relative()
+            .w(px(SIDE))
+            .flex_none()
+            .h_full()
+            .overflow_hidden()
+            .rounded(RADIUS_S)
+            .bg(linear_gradient(180., linear_color_stop(alpha(ink2(), 0.94), 0.), linear_color_stop(alpha(ink1(), 0.98), 1.)))
+            .border_1()
+            .border_color(brass_line_mid())
+            .child(top_gold_trim(px(24.)));
         let Some(c) = self.selected.as_ref().and_then(|(kind, id)| model.goods.offer(kind, *id)) else {
             return base;
         };
         let owned = model.goods.has(&c.inventory_type, c.item_id);
         let need = c.item_requirements.iter().find(|r| !model.goods.has(&r.inventory_type, r.item_id));
         let need = need.map(|r| format!("需要 {}", flow::goods::offer_name(model, &r.inventory_type, r.item_id)));
-        let offers = prices(c, Store::epoch_ms()).into_iter().map(|(currency, now, full)| {
+        let list_prices = prices(c, Store::epoch_ms());
+        let tier = (shelf(c) == Some(Shelf::Skin)).then(|| skin_rarity(&list_prices)).flatten();
+        let offers = list_prices.into_iter().enumerate().map(|(idx, (currency, now, full))| {
             let have = model.goods.balance(currency);
             let short = have.is_some_and(|h| h < now);
             let kind = DealKind::Buy { kind: c.inventory_type.clone(), id: c.item_id, currency: currency.into() };
@@ -218,42 +291,88 @@ impl ShopView {
                 Some(h) if h < now => note(format!("还差 {} {}", grouped(now - h), money(currency))).text_color(foe_hi()),
                 Some(h) => note(format!("买后剩 {}", grouped(h - now))),
             };
+            let btn = if idx == 0 {
+                hex_cta_sm(currency, "购买…", click).into_any_element()
+            } else {
+                hex_outline(currency, "购买…", click).into_any_element()
+            };
             row()
                 .gap(px(12.))
-                .py(px(12.))
-                .border_t_1()
-                .border_color(ink2())
-                .child(col().flex_1().gap(px(2.)).child(cost(currency, now, full, 21.)).when(!owned, |d| d.child(left)))
-                .child(button(currency, "购买…", Tone::Outline, click))
+                .py(px(13.))
+                .border_b_1()
+                .border_color(soft_line())
+                .child(col().flex_1().gap(px(2.)).child(cost(currency, now, full, 19.)).when(!owned, |d| d.child(left)))
+                .child(btn)
         });
+        let portrait = matches!(shelf(c), Some(Shelf::Skin | Shelf::Champion | Shelf::Chroma));
         base.child(
             div()
                 .relative()
-                .h(px(320.))
+                .h(px(282.))
                 .flex_none()
-                .bg(ink2())
-                .rounded_t(RADIUS)
+                .bg(ink1())
                 .overflow_hidden()
                 .map(|d| match self.picture(c, cx) {
-                    Look::Ready(i) if matches!(shelf(c), Some(Shelf::Skin | Shelf::Champion | Shelf::Chroma)) => {
-                        d.child(cover(i).rounded_t(RADIUS))
-                    }
-                    look => d.flex().items_center().justify_center().child(pic(look, &c.name, px(150.), RADIUS)),
+                    Look::Ready(i) if portrait => d.child(cover(i)),
+                    look => d
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(pic(look, &c.name, px(140.), RADIUS).bg(gpui::transparent_black())),
                 })
-                .child(fade_up(ink1(), 0.0, 0.5)),
+                .child(fade_up(ink1(), 0., 0.5))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(8.))
+                        .left(px(8.))
+                        .w(px(10.))
+                        .h(px(10.))
+                        .border_t_1()
+                        .border_l_1()
+                        .border_color(brass_line_mid()),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(8.))
+                        .right(px(8.))
+                        .w(px(10.))
+                        .h(px(10.))
+                        .border_t_1()
+                        .border_r_1()
+                        .border_color(brass_line_mid()),
+                )
+                .children(tier.map(|(label, color)| {
+                    row()
+                        .absolute()
+                        .left(px(16.))
+                        .top(px(16.))
+                        .px(px(7.))
+                        .py(px(2.))
+                        .gap(px(5.))
+                        .rounded(RADIUS_S)
+                        .bg(alpha(ink0(), 0.84))
+                        .border_1()
+                        .border_color(soft_line())
+                        .child(diamond(px(5.), alpha(color, 1.)))
+                        .child(bold(label, px(11.)).text_color(snow()))
+                })),
         )
         .child(
             col()
                 .flex_1()
                 .px(px(20.))
-                .gap(px(6.))
-                .child(bold(c.name.clone(), px(24.)).text_color(snow_hi()))
+                .pt(px(4.))
+                .pb(px(18.))
+                .gap(px(5.))
+                .child(bold(c.name.clone(), px(21.)).text_color(snow_hi()))
                 .children(match (&need, owned) {
                     (_, true) => Some(note("已拥有").text_color(ally())),
                     (Some(need), _) => Some(note(need.clone()).text_color(warn())),
                     _ => None,
                 })
-                .child(div().h(px(6.)))
+                .child(div().py(px(6.)).child(brass_rule()))
                 .children(offers),
         )
     }
@@ -266,18 +385,38 @@ fn shelf(c: &CatalogItem) -> Option<Shelf> {
     SHELVES.iter().find(|s| s.2 == c.inventory_type).map(|s| s.0)
 }
 
-/// (币种, 现价, 原价)
 fn prices(c: &CatalogItem, epoch: f64) -> Vec<(&'static str, i64, i64)> {
     ["IP", "RP"].into_iter().filter_map(|k| price(c, k, epoch).map(|(now, full)| (k, now, full))).collect()
 }
 
+/// 按点券原价给出皮肤品质色标（零额外说明，仅色标 + 级名）。
+fn skin_rarity(prices: &[(&'static str, i64, i64)]) -> Option<(&'static str, gpui::Rgba)> {
+    let full = prices.iter().find(|(k, _, _)| *k == "RP").map(|(_, _, f)| *f)?;
+    match full {
+        2775.. => Some(("终极", warn())),
+        1820..2775 => Some(("传说", foe_hi())),
+        1350..1820 => Some(("史诗", ally())),
+        _ => None,
+    }
+}
+
+fn compact_cost(currency: &str, now: i64, full: i64) -> Div {
+    let tint = if currency == "IP" { essence() } else { warn() };
+    row()
+        .gap(px(4.))
+        .child(diamond(px(5.), alpha(tint, 1.)))
+        .child(bold(grouped(now), px(12.)).text_color(tint))
+        .when(now < full, |d| d.child(note(grouped(full)).text_size(px(10.5)).line_through().text_color(mist())))
+}
+
 fn cost(currency: &str, now: i64, full: i64, size: f32) -> Div {
+    let tint = if currency == "IP" { essence() } else { warn() };
     row()
         .gap(px(5.))
         .items_baseline()
-        .child(bold(grouped(now), px(size)).text_color(if currency == "IP" { essence() } else { warn() }))
+        .child(bold(grouped(now), px(size)).text_color(tint))
         .when(now < full, |d| d.child(note(grouped(full)).line_through().text_color(mist())))
-        .child(note(if currency == "IP" { "蓝萃" } else { "点券" }).text_color(mist()))
+        .child(note(if currency == "IP" { "蓝色精粹" } else { "点券" }).text_color(fog()))
 }
 
 impl Render for ShopView {
@@ -285,15 +424,25 @@ impl Render for ShopView {
         self.refilter(cx);
         let store = self.store.read(cx);
         let goods = &store.model.goods;
-        let wealth = ["IP", "RP"].map(|c| {
+        let wealth = ["IP", "RP"].into_iter().enumerate().map(|(idx, c)| {
             let text = goods.balance(c).map_or("—".to_string(), grouped);
-            col().child(note(money(c))).child(bold(text, px(24.)).text_color(if c == "IP" { essence() } else { warn() }))
+            let tint = if c == "IP" { essence() } else { warn() };
+            row()
+                .gap(px(9.))
+                .when(idx > 0, |d| d.pl(px(20.)).border_l_1().border_color(brass_line()))
+                .child(diamond(px(9.), alpha(tint, 0.95)))
+                .child(
+                    col()
+                        .gap(px(1.))
+                        .child(note(money(c)).text_size(px(10.5)).text_color(mist()))
+                        .child(bold(text, px(16.)).text_color(tint)),
+                )
         });
         let shelves = SHELVES.map(|(s, label, _)| {
-            chip(label, label, self.filter.shelf == s, Box::new(cx.listener(move |this, _, _, cx| this.open(s, cx))))
+            hex_tab(label, label, self.filter.shelf == s, Box::new(cx.listener(move |this, _, _, cx| this.open(s, cx))))
         });
         let sorts = SORTS.map(|(s, label)| {
-            chip(
+            hex_pill(
                 label,
                 label,
                 self.filter.sort == s,
@@ -304,7 +453,7 @@ impl Render for ShopView {
             )
         });
         let toggles = [
-            chip(
+            hex_pill(
                 "missing",
                 "未拥有",
                 self.filter.missing,
@@ -313,7 +462,7 @@ impl Render for ShopView {
                     cx.notify();
                 })),
             ),
-            chip(
+            hex_pill(
                 "sale",
                 "限时折扣",
                 self.filter.sale,
@@ -338,7 +487,7 @@ impl Render for ShopView {
                     range
                         .map(|r| {
                             let line = this.shown.iter().skip(r * columns).take(columns).filter_map(|&i| catalog.get(i));
-                            row().items_start().gap(px(8.)).pb(px(10.)).children(line.map(|c| this.card(c, width, cx)))
+                            row().items_start().gap(px(12.)).pb(px(12.)).children(line.map(|c| this.card(c, width, cx)))
                         })
                         .collect::<Vec<_>>()
                 }),
@@ -346,39 +495,66 @@ impl Render for ShopView {
             .size_full()
             .into_any_element(),
         };
-        let line = || div().w(px(1.)).h(px(18.)).mx(px(8.)).bg(ink3());
-        page()
-            .child(
-                row().gap(px(44.)).children(wealth).child(div().flex_1()).child(
-                    row()
-                        .w(px(250.))
-                        .h(px(36.))
-                        .px(px(12.))
-                        .rounded(RADIUS_S)
-                        .bg(ink1())
-                        .border_1()
-                        .border_color(ink3())
-                        .child(self.search.clone()),
-                ),
-            )
+        let sep = || div().w(px(1.)).h(px(14.)).mx(px(8.)).bg(soft_line());
+
+        col()
+            .size_full()
+            .bg(alpha(ink0(), 0.94))
+            // 顶部 54px 资产与搜索通栏
             .child(
                 row()
-                    .flex_wrap()
-                    .gap(px(4.))
-                    .children(shelves)
-                    .child(line())
-                    .children(toggles)
-                    .child(line())
-                    .children(sorts)
+                    .h(px(54.))
+                    .flex_none()
+                    .px(EDGE)
+                    .gap(px(20.))
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(alpha(ink2(), 0.92), 0.),
+                        linear_color_stop(alpha(ink1(), 0.96), 1.),
+                    ))
+                    .border_b_1()
+                    .border_color(brass_line())
+                    .children(wealth)
                     .child(div().flex_1())
-                    .child(note(format!("{total} 件"))),
+                    .child(
+                        row()
+                            .w(px(210.))
+                            .h(px(30.))
+                            .px(px(10.))
+                            .rounded(RADIUS_S)
+                            .bg(alpha(ink0(), 0.88))
+                            .border_1()
+                            .border_color(soft_line())
+                            .text_size(px(12.))
+                            .child(self.search.clone()),
+                    )
+                    .child(note(format!("{} 件", grouped(total as i64))).text_color(mist())),
             )
+            // 42px 货架与筛选条
+            .child(
+                row()
+                    .h(px(42.))
+                    .flex_none()
+                    .px(EDGE)
+                    .gap(px(4.))
+                    .bg(alpha(ink1(), 0.72))
+                    .border_b_1()
+                    .border_color(soft_line())
+                    .children(shelves)
+                    .child(sep())
+                    .children(toggles)
+                    .child(div().flex_1())
+                    .children(sorts),
+            )
+            // 主体：左竖幅皮肤/英雄画廊 + 右双层暗金详情购买面板
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .gap(PAD)
+                    .px(EDGE)
+                    .py(px(18.))
+                    .gap(px(20.))
                     .child(div().flex_1().min_w_0().h_full().child(body))
                     .child(self.side(cx)),
             )

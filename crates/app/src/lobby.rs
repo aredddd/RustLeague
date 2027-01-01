@@ -1,4 +1,4 @@
-//! 大厅：选模式、组队、选位置、排队。
+//! 大厅：左轨分域选模式、居中双层暗金组队大厅、分路与云顶装扮、排队。
 
 use std::{
     collections::BTreeSet,
@@ -8,8 +8,9 @@ use std::{
 
 use flow::{Hall, Intent, OpKey, Phase, TftSlot};
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, Div, Entity, IntoElement, Render, Stateful, Styled, Window, div,
-    ease_out_quint, linear_color_stop, linear_gradient, prelude::*, px, relative,
+    Animation, AnimationExt, AnyElement, Context, Div, Entity, FontWeight, IntoElement, PathBuilder, Pixels, Render,
+    SharedString, Stateful, Styled, Window, canvas, div, ease_out_quint, linear_color_stop, linear_gradient, point, prelude::*,
+    px, relative, rgb,
 };
 use lcu::types::{Lobby, LobbyMember, Queue};
 
@@ -25,16 +26,63 @@ use crate::{
 };
 
 /// 常玩的排前面，其余按编号。
-const FAVOURITES: [i64; 11] = [420, 440, 400, 450, 2400, 480, 1100, 1090, 1160, 1130, 1700];
+const FAVOURITES: [i64; 12] = [420, 440, 400, 430, 480, 490, 450, 2400, 1100, 1090, 1160, 1130];
 const POSITIONS: [&str; 6] = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY", "FILL"];
 /// 自定义 / 训练模式添加电脑时轮换使用的常见英雄编号
 const BOT_CHAMPIONS: [i64; 10] = [1, 22, 86, 18, 99, 11, 54, 12, 17, 21];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Realm {
+    Rift,
+    Aram,
+    Tft,
+    Other,
+}
+
+impl Realm {
+    fn of(q: &Queue) -> Self {
+        if q.map_id == 22 || q.game_mode == "TFT" || matches!(q.id, 1090 | 1100 | 1130 | 1160 | 1220) {
+            Self::Tft
+        } else if q.map_id == 12 || matches!(q.id, 450 | 2400) || matches!(q.game_mode.as_str(), "ARAM" | "KIWI") {
+            Self::Aram
+        } else if q.map_id == 11
+            || matches!(q.id, 420 | 440 | 400 | 430 | 480 | 490)
+            || matches!(q.game_mode.as_str(), "CLASSIC" | "SWIFTPLAY")
+        {
+            Self::Rift
+        } else {
+            Self::Other
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Rift => "召唤师峡谷",
+            Self::Aram => "嚎哭深渊",
+            Self::Tft => "云顶之弈",
+            Self::Other => "限时模式",
+        }
+    }
+
+    fn kicker(self, q: &Queue) -> &'static str {
+        match self {
+            Self::Rift => "5V5 召唤师峡谷",
+            Self::Aram => "5V5 嚎哭深渊",
+            Self::Tft if q.id == 1160 => "4×2 云顶之弈",
+            Self::Tft => "8人 云顶之弈",
+            Self::Other if q.map_id == 30 || q.game_mode == "CHERRY" => "2V2 斗魂竞技场",
+            Self::Other => "限时轮换",
+        }
+    }
+}
 
 pub struct LobbyView {
     store: Entity<Store>,
     insight: Entity<Insight>,
     /// 两个开关上次画出来的样子
     switches: [bool; 2],
+    /// 左侧模式目录当前选中的队列编号
+    selected_mode: Option<i64>,
     /// 用户在大厅手动隐藏的模式编号
     hidden: BTreeSet<i64>,
     /// 是否展开已隐藏模式列表
@@ -69,18 +117,34 @@ impl LobbyView {
             Ticker::new(store.clone(), cx, |s| {
                 (s.model.phase == Phase::Matchmaking).then(|| {
                     let seconds = s.model.queued_ms(s.now()) / 1000;
-                    loud(text::clock(seconds), px(64.)).text_color(snow_hi()).into_any_element()
+                    bold(text::clock(seconds), px(38.)).text_color(gold_hi()).into_any_element()
                 })
             })
         });
         let penalty = cx.new(|cx| {
             Ticker::new(store.clone(), cx, |s| {
                 let (why, left) = s.model.penalty(s.now()).filter(|p| p.1 > 0)?;
-                Some(row().gap(px(14.)).child(bold(text::clock(left), px(34.)).text_color(warn())).child(why).into_any_element())
+                Some(
+                    row()
+                        .gap(px(10.))
+                        .child(bold(text::clock(left), px(22.)).text_color(warn()))
+                        .child(note(why))
+                        .into_any_element(),
+                )
             })
         });
         let hidden = load_hidden();
-        Self { store, insight, switches: known, hidden, show_hidden: false, tft_picker: None, timer, penalty }
+        Self {
+            store,
+            insight,
+            switches: known,
+            selected_mode: None,
+            hidden,
+            show_hidden: false,
+            tft_picker: None,
+            timer,
+            penalty,
+        }
     }
 
     /// 展开云顶之弈装扮选择抽屉（截图与测试共用）。
@@ -91,6 +155,9 @@ impl LobbyView {
 
     fn hide_mode(&mut self, queue_id: i64, cx: &mut Context<Self>) {
         if self.hidden.insert(queue_id) {
+            if self.selected_mode == Some(queue_id) {
+                self.selected_mode = None;
+            }
             save_hidden(&self.hidden);
             cx.notify();
         }
@@ -118,33 +185,16 @@ impl LobbyView {
         Box::new(move |_, _, cx| store.update(cx, |s, cx| s.act(intent.clone(), cx)))
     }
 
-    /// 自动接受和自动再来一局。选模式和房间里都在，开没开一眼看得见。
+    /// 自动接受和自动再来一局开关组。
     fn toggles(&self) -> Div {
-        row().flex_none().gap(px(8.)).children(Switch::ALL.into_iter().zip(self.switches).map(|(which, on)| {
+        row().flex_none().gap(px(14.)).children(Switch::ALL.into_iter().zip(self.switches).map(|(which, on)| {
             let insight = self.insight.clone();
-            row()
-                .id(which.label())
-                .h(px(40.))
-                .px(px(12.))
-                .gap(px(9.))
-                .rounded(RADIUS_S)
-                .cursor_pointer()
-                .hover(|s| s.bg(ink2()))
-                .text_size(px(14.))
-                .whitespace_nowrap()
-                .text_color(if on { snow_hi() } else { fog() })
-                .child(
-                    row()
-                        .w(px(34.))
-                        .h(px(18.))
-                        .p(px(2.))
-                        .rounded_full()
-                        .bg(if on { gold() } else { ink3() })
-                        .when(on, |d| d.justify_end())
-                        .child(div().size(px(14.)).rounded_full().bg(if on { gold_ink() } else { fog() })),
-                )
-                .child(which.label())
-                .on_click(move |_, _, cx| insight.update(cx, |i, cx| i.toggle(which, cx)))
+            hex_switch(
+                which.label(),
+                which.label(),
+                on,
+                Box::new(move |_, _, cx| insight.update(cx, |i, cx| i.toggle(which, cx))),
+            )
         }))
     }
 
@@ -157,175 +207,393 @@ impl LobbyView {
         let hidden_queues: Vec<_> = all_queues.iter().copied().filter(|q| self.hidden.contains(&q.id)).collect();
         let queues: Vec<_> = all_queues.iter().copied().filter(|q| !self.hidden.contains(&q.id)).collect();
         let open = |intent: Intent| Some(self.act(intent));
-        let (ranked, rest): (Vec<_>, Vec<_>) = queues.into_iter().partition(|q| q.is_ranked);
-        // 模式多的时候每行最多五张
-        let per = rest.len().clamp(1, 5);
-        let empty = ranked.is_empty() && rest.is_empty();
-        let can_hide = all_queues.len().saturating_sub(hidden_queues.len()) > 1;
-        let hide_btn = |id: i64| {
-            let click = cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                cx.stop_propagation();
-                crate::sound::play(crate::sound::Sound::Click);
-                this.hide_mode(id, cx);
+
+        if queues.is_empty() {
+            let restore = (!hidden_queues.is_empty()).then(|| {
+                hex_cta("restore-empty", "恢复全部模式", Some(Box::new(cx.listener(|this, _, _, cx| this.restore_all_modes(cx)))))
             });
-            let btn = row()
-                .id(("hide-mode", id as u64))
-                .size(px(28.))
+            return col()
+                .size_full()
+                .bg(ink0())
                 .justify_center()
-                .rounded(RADIUS_S)
-                .bg(alpha(ink0(), 0.72))
-                .border_1()
-                .border_color(alpha(snow(), 0.14))
-                .cursor_pointer()
-                .hover(|s| s.bg(ink2()).border_color(fog()))
-                .child(icon(Icon::Hide, px(14.), fog()))
-                .on_click(click);
-            div()
-                .absolute()
-                .top(px(10.))
-                .right(px(10.))
-                .invisible()
-                .group_hover("poster", |s| s.visible())
-                .child(named(btn, "隐藏模式"))
-        };
-        col()
-            .id("modes")
-            .size_full()
-            .overflow_y_scroll()
-            .px(EDGE)
-            .pt(px(18.))
-            .pb(px(24.))
-            .gap(px(14.))
-            .when(empty, |d| {
-                let restore = (!hidden_queues.is_empty()).then(|| {
-                    button(
-                        "restore-empty",
-                        "恢复全部模式",
-                        Tone::Gold,
-                        Some(Box::new(cx.listener(|this, _, _, cx| this.restore_all_modes(cx)))),
-                    )
-                });
-                d.child(
-                    col()
-                        .flex_1()
-                        .justify_center()
-                        .items_center()
-                        .gap(px(14.))
-                        .child(bold(
-                            if model.queues.is_empty() {
-                                "正在读取模式…"
-                            } else if !hidden_queues.is_empty() {
-                                "模式已全部隐藏"
-                            } else {
-                                "现在没有开放的模式"
-                            },
-                            px(22.),
-                        ))
-                        .children(restore),
-                )
-            })
-            .when(!ranked.is_empty(), |d| {
-                d.child(div().flex().flex_grow(1.).flex_basis(px(280.)).min_h(px(230.)).gap(px(14.)).children(
-                    ranked.iter().enumerate().map(|(i, q)| {
-                        let kind = text::rank_queue(q.id);
-                        let card = self
-                            .ranked_poster(store, q, kind, open(Intent::CreateQueue(q.id)))
-                            .when(can_hide, |d| d.child(hide_btn(q.id)));
-                        rise("ranked", i, card)
-                    }),
+                .items_center()
+                .gap(px(16.))
+                .child(bold(
+                    if model.queues.is_empty() {
+                        "正在读取模式…"
+                    } else if !hidden_queues.is_empty() {
+                        "模式已全部隐藏"
+                    } else {
+                        "现在没有开放的模式"
+                    },
+                    px(20.),
                 ))
+                .children(restore)
+                .into_any_element();
+        }
+
+        let active = self.selected_mode.and_then(|id| queues.iter().copied().find(|q| q.id == id)).unwrap_or(queues[0]);
+        let can_hide = queues.len() > 1;
+
+        let sections: Vec<(Realm, Vec<&Queue>)> = [Realm::Rift, Realm::Aram, Realm::Tft, Realm::Other]
+            .into_iter()
+            .filter_map(|realm| {
+                let list: Vec<&Queue> = queues.iter().copied().filter(|q| Realm::of(q) == realm).collect();
+                (!list.is_empty()).then_some((realm, list))
             })
-            .children(rest.chunks(per).enumerate().map(|(n, line)| {
-                div()
-                    .flex()
-                    .flex_grow(1.)
-                    .flex_basis(px(210.))
-                    .min_h(px(165.))
-                    .gap(px(14.))
-                    .children(line.iter().enumerate().map(|(i, q)| {
-                        let card = poster(
-                            store,
-                            format!("q{}", q.id),
-                            &art::mode(q.id, &q.game_mode, q.map_id),
-                            open(Intent::CreateQueue(q.id)),
-                        )
-                        .children(art::emblem(q.id, &q.game_mode, q.map_id).and_then(|p| {
-                            match store.thumb(&p) {
-                                Look::Ready(i) => Some(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .pb(px(58.))
-                                        .flex()
-                                        .items_center()
+            .collect();
+
+        // 左侧 276px 分域模式目录：召唤师峡谷 / 嚎哭深渊 / 云顶之弈 + 底部训练与自定义
+        let rail = col()
+            .w(px(276.))
+            .h_full()
+            .flex_none()
+            .bg(linear_gradient(180., linear_color_stop(ink1(), 0.), linear_color_stop(rgb(0x070b12), 1.)))
+            .border_r_1()
+            .border_color(brass_line())
+            .child(
+                col().id("mode-rail-list").flex_1().min_h_0().overflow_y_scroll().px(px(14.)).pt(px(14.)).pb(px(10.)).children(
+                    sections.into_iter().enumerate().map(|(si, (realm, list))| {
+                        let is_tft = realm == Realm::Tft;
+                        let head_color = if is_tft { gold() } else { fog() };
+                        col()
+                            .when(si > 0, |d| {
+                                d.child(div().h(px(1.)).mx(px(8.)).my(px(9.)).bg(if is_tft {
+                                    linear_gradient(
+                                        90.,
+                                        linear_color_stop(brass_line_mid(), 0.),
+                                        linear_color_stop(alpha(gold(), 0.), 1.),
+                                    )
+                                } else {
+                                    linear_gradient(
+                                        90.,
+                                        linear_color_stop(alpha(snow_hi(), 0.), 0.),
+                                        linear_color_stop(soft_line(), 0.5),
+                                    )
+                                }))
+                            })
+                            .child(
+                                row()
+                                    .h(px(24.))
+                                    .px(px(10.))
+                                    .mb(px(4.))
+                                    .gap(px(7.))
+                                    .child(diamond(px(5.), alpha(if is_tft { gold_hi() } else { gold_soft() }, 0.9)))
+                                    .child(bold(realm.label(), px(11.)).text_color(head_color))
+                                    .child(div().flex_1().h(px(1.)).bg(linear_gradient(
+                                        90.,
+                                        linear_color_stop(brass_line(), 0.),
+                                        linear_color_stop(alpha(gold(), 0.), 1.),
+                                    ))),
+                            )
+                            .children(list.into_iter().map(|q| {
+                                let id = q.id;
+                                let picked = id == active.id;
+                                let kind = text::rank_queue(id);
+                                let rank = (!kind.is_empty())
+                                    .then(|| model.ranked.queues.iter().find(|r| r.queue_type == kind))
+                                    .flatten()
+                                    .filter(|r| !matches!(r.tier.as_str(), "" | "NONE"));
+                                let hide_btn = can_hide.then(|| {
+                                    let click = cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        crate::sound::play(crate::sound::Sound::Click);
+                                        this.hide_mode(id, cx);
+                                    });
+                                    let btn = row()
+                                        .id(("hide-mode", id as u64))
+                                        .size(px(20.))
                                         .justify_center()
-                                        .child(gpui::img(i).size(px(104.))),
-                                ),
-                                _ => None,
-                            }
-                        }))
-                        .when(can_hide, |d| d.child(hide_btn(q.id)))
+                                        .rounded(RADIUS_S)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(alpha(snow_hi(), 0.08)))
+                                        .child(icon(Icon::Hide, px(11.), mist()))
+                                        .on_click(click);
+                                    div().invisible().group_hover("mode-row", |s| s.visible()).child(named(btn, "隐藏模式"))
+                                });
+                                row()
+                                    .id(("mode-item", id as u64))
+                                    .group("mode-row")
+                                    .relative()
+                                    .h(px(38.))
+                                    .pl(px(12.))
+                                    .pr(px(8.))
+                                    .mb(px(2.))
+                                    .gap(px(8.))
+                                    .rounded(RADIUS_S)
+                                    .border_1()
+                                    .cursor_pointer()
+                                    .map(|d| {
+                                        if picked {
+                                            d.bg(linear_gradient(
+                                                90.,
+                                                linear_color_stop(alpha(gold(), 0.17), 0.),
+                                                linear_color_stop(alpha(gold(), 0.04), 1.),
+                                            ))
+                                            .border_color(brass_line_mid())
+                                        } else {
+                                            d.border_color(alpha(gold(), 0.))
+                                                .hover(|s| s.bg(alpha(ink3(), 0.68)).border_color(alpha(gold(), 0.14)))
+                                        }
+                                    })
+                                    .when(picked, |d| {
+                                        d.child(div().absolute().left_0().top(px(5.)).bottom(px(5.)).w(px(2.)).bg(gold_hi()))
+                                    })
+                                    .child(diamond(px(4.), if picked { alpha(gold_hi(), 1.) } else { alpha(mist(), 0.45) }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(13.5))
+                                            .font_weight(if picked { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                            .text_color(if picked { gold_hi() } else { snow() })
+                                            .child(title(q)),
+                                    )
+                                    .children(rank.map(|r| {
+                                        let games = r.wins + r.losses;
+                                        let wr = (games > 0).then(|| format!("{}%", r.wins * 100 / games));
+                                        row()
+                                            .flex_none()
+                                            .gap(px(5.))
+                                            .text_size(px(11.))
+                                            .child(div().text_color(tier_color(&r.tier)).child(short_rank(&r.tier, &r.division)))
+                                            .children(wr.map(|w| div().text_color(fog()).child(w)))
+                                    }))
+                                    .children(hide_btn)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        crate::sound::play(crate::sound::Sound::Click);
+                                        if this.selected_mode == Some(id) {
+                                            this.store.update(cx, |s, cx| s.act(Intent::CreateQueue(id), cx));
+                                        } else {
+                                            this.selected_mode = Some(id);
+                                            cx.notify();
+                                        }
+                                    }))
+                            }))
+                    }),
+                ),
+            )
+            // 底部快捷区：训练模式 + 自定义三段条
+            .child(
+                col()
+                    .flex_none()
+                    .px(px(16.))
+                    .pt(px(12.))
+                    .pb(px(14.))
+                    .gap(px(8.))
+                    .bg(alpha(ink0(), 0.72))
+                    .border_t_1()
+                    .border_color(brass_line())
+                    .child(
+                        hex_outline("practice", "训练模式", open(Intent::CreatePractice))
+                            .w_full()
+                            .h(px(32.))
+                            .bg(linear_gradient(
+                                180.,
+                                linear_color_stop(alpha(gold(), 0.12), 0.),
+                                linear_color_stop(alpha(gold(), 0.05), 1.),
+                            ))
+                            .text_color(gold_hi()),
+                    )
+                    .child(
+                        row().gap(px(6.)).child(note("自定义").text_color(mist()).w(px(40.)).flex_none()).child(
+                            row()
+                                .flex_1()
+                                .h(px(28.))
+                                .rounded(RADIUS_S)
+                                .bg(alpha(ink2(), 0.78))
+                                .border_1()
+                                .border_color(soft_line())
+                                .overflow_hidden()
+                                .child(custom_seg("draft", "征召", open(Intent::CreateCustom { draft: true })))
+                                .child(div().w(px(1.)).h_full().bg(soft_line()))
+                                .child(custom_seg("blind", "盲选", open(Intent::CreateCustom { draft: false })))
+                                .child(div().w(px(1.)).h_full().bg(soft_line()))
+                                .child(custom_seg("custom-aram", "大乱斗", open(Intent::CreateCustomAram))),
+                        ),
+                    ),
+            );
+
+        // 右侧大气原画舞台：统一使用场景底图（避免顶视小地图与人物海报混贴割裂）
+        let art_paths = art::mode(active.id, &active.game_mode, active.map_id);
+        let stage_paths = [art_paths[1].clone(), art_paths[0].clone()];
+        let stage_look = store.poster(&stage_paths);
+        let active_kind = text::rank_queue(active.id);
+        let active_rank = (!active_kind.is_empty())
+            .then(|| model.ranked.queues.iter().find(|r| r.queue_type == active_kind))
+            .flatten()
+            .filter(|r| !matches!(r.tier.as_str(), "" | "NONE"));
+        let active_realm = Realm::of(active);
+
+        let stats_bar = active_rank.map(|r| {
+            let games = r.wins + r.losses;
+            let wr = if games > 0 { r.wins * 100 / games } else { 0 };
+            let sep = || {
+                div().w(px(1.)).h(px(32.)).mt(px(4.)).bg(linear_gradient(
+                    180.,
+                    linear_color_stop(alpha(gold(), 0.), 0.),
+                    linear_color_stop(brass_line_mid(), 0.5),
+                ))
+            };
+            row()
+                .items_start()
+                .gap(px(28.))
+                .child(
+                    col()
+                        .gap(px(4.))
+                        .child(note("段位").text_color(mist()))
+                        .child(bold(text::rank(&r.tier, &r.division), px(20.)).text_color(tier_color(&r.tier))),
+                )
+                .child(sep())
+                .child(
+                    col()
+                        .gap(px(4.))
+                        .child(note("胜点").text_color(mist()))
+                        .child(bold(format!("{} 胜点", r.league_points), px(20.)).text_color(snow_hi())),
+                )
+                .when(games > 0, |d| {
+                    d.child(sep())
                         .child(
                             col()
-                                .absolute()
-                                .left(px(18.))
-                                .right(px(18.))
-                                .bottom(px(14.))
-                                .gap(px(1.))
-                                .child(bold(title(q), px(24.)).truncate().text_color(snow_hi())),
-                        );
-                        rise("mode", 1 + n * per + i, card)
-                    }))
-                    // 最后一行不满时补空位，海报宽度保持一致
-                    .children((line.len()..per).map(|_| div().flex_1()))
-            }))
-            .when(self.show_hidden && !hidden_queues.is_empty(), |d| {
-                d.child(
-                    row()
-                        .flex_none()
-                        .flex_wrap()
-                        .px(px(16.))
-                        .py(px(10.))
-                        .gap(px(8.))
-                        .rounded(RADIUS)
-                        .bg(glass())
-                        .border_1()
-                        .border_color(alpha(snow(), 0.08))
-                        .child(note("已隐藏").pr(px(4.)))
-                        .children(hidden_queues.iter().map(|q| {
-                            let id = q.id;
-                            button(
-                                ("unhide", id as u64),
-                                format!("+ {}", title(q)),
-                                Tone::Outline,
-                                Some(Box::new(cx.listener(move |this, _, _, cx| this.unhide_mode(id, cx)))),
-                            )
-                            .h(px(30.))
-                            .px(px(12.))
-                            .text_size(px(13.))
-                        }))
-                        .child(div().flex_1())
+                                .gap(px(4.))
+                                .child(note("胜率").text_color(mist()))
+                                .child(bold(format!("{wr}%"), px(20.)).text_color(snow_hi()))
+                                .child(div().w(px(68.)).child(hex_meter(wr as f32 / 100.))),
+                        )
+                        .child(sep())
                         .child(
-                            button(
-                                "unhide-all",
-                                "全部显示",
-                                Tone::Quiet,
-                                Some(Box::new(cx.listener(|this, _, _, cx| this.restore_all_modes(cx)))),
-                            )
-                            .h(px(30.)),
-                        ),
-                )
-            })
+                            col()
+                                .gap(px(4.))
+                                .child(note("战绩").text_color(mist()))
+                                .child(bold(format!("{} 胜 {} 负", r.wins, r.losses), px(17.)).text_color(snow())),
+                        )
+                })
+        });
+
+        let stage = col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .relative()
+            .overflow_hidden()
+            .bg(linear_gradient(180., linear_color_stop(ink2(), 0.), linear_color_stop(ink0(), 1.)))
+            .when_some(if let Look::Ready(i) = stage_look { Some(i) } else { None }, |d, i| d.child(cover(i)))
+            // 暗角与底部过渡暗幕，保证文字恒定高对比
+            .child(div().absolute().inset_0().bg(linear_gradient(
+                90.,
+                linear_color_stop(alpha(ink0(), 0.78), 0.),
+                linear_color_stop(alpha(ink0(), 0.25), 0.55),
+            )))
+            .child(div().absolute().inset_0().bg(linear_gradient(
+                180.,
+                linear_color_stop(alpha(ink0(), 0.42), 0.),
+                linear_color_stop(alpha(ink0(), 0.94), 0.9),
+            )))
+            // 顶部左右两枚克制构图角标
+            .child(
+                div()
+                    .absolute()
+                    .top(px(20.))
+                    .left(px(24.))
+                    .w(px(14.))
+                    .h(px(14.))
+                    .border_t_1()
+                    .border_l_1()
+                    .border_color(brass_line_mid()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(20.))
+                    .right(px(24.))
+                    .w(px(14.))
+                    .h(px(14.))
+                    .border_t_1()
+                    .border_r_1()
+                    .border_color(brass_line_mid()),
+            )
+            .child(
+                col()
+                    .relative()
+                    .flex_1()
+                    .justify_end()
+                    .px(px(40.))
+                    .pb(px(28.))
+                    .gap(px(18.))
+                    .child(
+                        row()
+                            .items_end()
+                            .gap(px(22.))
+                            .when(!active_kind.is_empty(), |d| {
+                                d.child(crest(store, active_rank.map_or("", |r| r.tier.as_str()), px(84.)))
+                            })
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(6.))
+                                    .child(
+                                        row()
+                                            .gap(px(8.))
+                                            .child(diamond(px(5.), alpha(gold(), 0.95)))
+                                            .child(bold(active_realm.kicker(active), px(11.5)).text_color(gold())),
+                                    )
+                                    .child(bold(title(active), px(44.)).text_color(snow_hi()).truncate()),
+                            ),
+                    )
+                    .when(stats_bar.is_some(), |d| d.child(brass_rule()))
+                    .children(stats_bar)
+                    .when(self.show_hidden && !hidden_queues.is_empty(), |d| {
+                        d.child(
+                            row()
+                                .flex_none()
+                                .flex_wrap()
+                                .px(px(14.))
+                                .py(px(10.))
+                                .gap(px(8.))
+                                .rounded(RADIUS)
+                                .bg(alpha(ink1(), 0.92))
+                                .border_1()
+                                .border_color(brass_line())
+                                .child(note("已隐藏").pr(px(4.)))
+                                .children(hidden_queues.iter().map(|q| {
+                                    let id = q.id;
+                                    hex_outline(
+                                        ("unhide", id as u64),
+                                        format!("+ {}", title(q)),
+                                        Some(Box::new(cx.listener(move |this, _, _, cx| this.unhide_mode(id, cx)))),
+                                    )
+                                    .h(px(28.))
+                                    .px(px(10.))
+                                }))
+                                .child(div().flex_1())
+                                .child(
+                                    button(
+                                        "unhide-all",
+                                        "全部显示",
+                                        Tone::Quiet,
+                                        Some(Box::new(cx.listener(|this, _, _, cx| this.restore_all_modes(cx)))),
+                                    )
+                                    .h(px(28.)),
+                                ),
+                        )
+                    }),
+            )
+            // 底部 76px 精工命令坞
             .child(
                 row()
                     .flex_none()
-                    .h(px(56.))
-                    .px(px(18.))
-                    .gap(px(10.))
-                    .rounded(RADIUS)
-                    .bg(glass())
-                    .border_1()
-                    .border_color(alpha(snow(), 0.08))
+                    .h(px(76.))
+                    .px(px(32.))
+                    .gap(px(16.))
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(alpha(ink2(), 0.94), 0.),
+                        linear_color_stop(alpha(ink0(), 0.98), 1.),
+                    ))
+                    .border_t_1()
+                    .border_color(brass_line())
                     .child(self.toggles())
                     .when(!hidden_queues.is_empty(), |d| {
                         let label = format!("已隐藏 {}", hidden_queues.len());
@@ -333,58 +601,19 @@ impl LobbyView {
                             this.show_hidden = !this.show_hidden;
                             cx.notify();
                         });
-                        d.child(chip("toggle-hidden", label, self.show_hidden, Box::new(click)).h(px(32.)))
+                        d.child(hex_pill("toggle-hidden", label, self.show_hidden, Box::new(click)))
                     })
                     .child(div().flex_1())
-                    .child(button("practice", "训练模式", Tone::Gold, open(Intent::CreatePractice)))
-                    .child(div().w(px(1.)).h(px(22.)).bg(alpha(snow(), 0.12)).mx(px(4.)))
-                    .child(note("自定义").pr(px(2.)))
-                    .child(button("draft", "征召", Tone::Outline, open(Intent::CreateCustom { draft: true })))
-                    .child(button("blind", "盲选", Tone::Outline, open(Intent::CreateCustom { draft: false })))
-                    .child(button("custom-aram", "大乱斗", Tone::Outline, open(Intent::CreateCustomAram))),
-            )
-            .into_any_element()
+                    .child(hex_cta("create-room", "创建房间", open(Intent::CreateQueue(active.id)))),
+            );
+
+        div().id("modes").flex().size_full().child(rail).child(stage).into_any_element()
     }
 
-    fn ranked_poster(&self, store: &Store, q: &Queue, kind: &str, click: Option<Click>) -> Stateful<Div> {
-        let rank = store.model.ranked.queues.iter().find(|r| r.queue_type == kind);
-        let tier = rank.map_or("", |r| r.tier.as_str());
-        let games = rank.map_or(0, |r| r.wins + r.losses);
-        poster(store, format!("q{}", q.id), &art::mode(q.id, &q.game_mode, q.map_id), click).child(
-            row()
-                .absolute()
-                .left(px(20.))
-                .right(px(20.))
-                .bottom(px(16.))
-                .items_end()
-                .gap(px(14.))
-                .child(crest(store, tier, px(84.)))
-                .child(
-                    col().flex_1().min_w_0().child(loud(title(q), px(42.)).text_color(snow_hi())).child(
-                        match rank.filter(|r| !matches!(r.tier.as_str(), "" | "NONE")) {
-                            Some(r) => row()
-                                .gap(px(10.))
-                                .child(bold(text::rank(&r.tier, &r.division), px(15.)).text_color(tier_color(&r.tier)))
-                                .child(bold(format!("{} 胜点", r.league_points), px(15.))),
-                            None => row().child(note("未定级")),
-                        },
-                    ),
-                )
-                .when(games > 0, |d| {
-                    let r = rank.expect("有场次就有段位数据");
-                    d.child(
-                        col()
-                            .items_end()
-                            .child(bold(format!("{}%", r.wins * 100 / games), px(22.)))
-                            .child(note(format!("{} 胜 {} 负", r.wins, r.losses))),
-                    )
-                }),
-        )
-    }
-
-    fn member(&self, lobby: &Lobby, m: &LobbyMember, entering: bool, cx: &Context<Self>) -> Stateful<Div> {
+    fn member(&self, lobby: &Lobby, m: &LobbyMember, entering: bool, max: usize, cx: &Context<Self>) -> Stateful<Div> {
         let store = self.store.read(cx);
         let model = &store.model;
+        let config = &lobby.game_config;
         let me = m.summoner_id == lobby.local_member.summoner_id && !m.is_bot;
         let known = model.summoners.get(&m.summoner_id);
         let name = match known.map(|s| s.name()).filter(|n| !n.is_empty()) {
@@ -401,136 +630,232 @@ impl LobbyView {
         let remove_bot = lobby.local_member.is_leader && m.is_bot && !m.summoner_internal_name.is_empty();
         let bot_name = m.summoner_internal_name.clone();
         let id = m.summoner_id;
-        // 头像铺满上半张牌，往下化进底色；自己那张底边是金的
-        let face = if m.is_bot && m.bot_champion_id > 0 {
-            store.champion_icon(m.bot_champion_id).map(|i| cover(i).rounded_t(RADIUS))
-        } else {
-            match store.profile_icon(m.summoner_icon_id) {
-                Look::Ready(i) => Some(cover(i).rounded_t(RADIUS)),
-                _ => None,
-            }
-        };
         let label = if m.is_bot {
             match model.champion_name(m.bot_champion_id) {
                 "" => name.clone(),
-                c => format!("{c}（电脑）"),
+                c => format!("{c} · 电脑"),
             }
         } else {
             name.clone()
         };
-        let tint = if me { gold() } else { ally() };
-        slot()
+        let compact = max >= 4;
+        let av_size = if compact {
+            px(72.)
+        } else if max == 3 {
+            px(86.)
+        } else {
+            px(96.)
+        };
+        let avatar = if m.is_bot && m.bot_champion_id > 0 {
+            face(store, m.bot_champion_id, av_size, av_size * 0.5)
+        } else {
+            pic(store.profile_icon(m.summoner_icon_id), &label, av_size, av_size * 0.5)
+        };
+        let kind = text::rank_queue(config.queue_id);
+        let my_rank = (me && !kind.is_empty())
+            .then(|| model.ranked.queues.iter().find(|r| r.queue_type == kind))
+            .flatten()
+            .filter(|r| !matches!(r.tier.as_str(), "" | "NONE"));
+        let tft = config.game_mode == "TFT";
+        let tft_comp = (me && tft).then(|| model.tft.equipped(TftSlot::Companion)).flatten();
+        let accent = if me { gold_hi() } else { ally() };
+
+        seat_box(max)
             .id(("member", if m.is_bot { m.bot_champion_id as u64 + 10_000 } else { id as u64 }))
             .group("member")
-            .bg(ink1())
+            .bg(linear_gradient(180., linear_color_stop(alpha(ink2(), 0.93), 0.), linear_color_stop(alpha(ink1(), 0.98), 1.)))
             .border_1()
-            .border_color(alpha(if me { gold() } else { snow() }, if me { 0.25 } else { 0.08 }))
+            .border_color(if me { brass_line_hi() } else { alpha(ally(), 0.42) })
             .shadow_lg()
+            .overflow_hidden()
+            .py(px(if compact { 18. } else { 24. }))
+            .px(px(if compact { 12. } else { 18. }))
+            .child(double_bezel())
+            .child(top_gold_trim(px(18.)))
+            .child(div().absolute().bottom_0().left(px(24.)).right(px(24.)).h(px(2.)).bg(linear_gradient(
+                90.,
+                linear_color_stop(alpha(accent, 0.), 0.),
+                linear_color_stop(alpha(accent, 0.8), 0.5),
+            )))
+            // 顶部身份标
+            .child(
+                row().gap(px(5.)).mb(px(if compact { 12. } else { 16. })).child(diamond(px(4.), alpha(accent, 0.9))).child(
+                    bold(
+                        if m.is_bot {
+                            "电脑"
+                        } else if m.is_leader {
+                            "房主"
+                        } else {
+                            "队员"
+                        },
+                        px(11.),
+                    )
+                    .text_color(if m.is_leader { gold_hi() } else { fog() }),
+                ),
+            )
+            // 双环头像与等级标
             .child(
                 div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(176.))
-                    .rounded_t(RADIUS)
-                    .overflow_hidden()
-                    .bg(ink2())
-                    .when(face.is_none(), |d| d.flex().justify_center().pt(px(24.)).child(stone(&label, px(110.), fog())))
-                    .children(face)
-                    .child(fade_up(ink1(), 0., 0.6)),
-            )
-            .child(div().absolute().left_0().right_0().bottom_0().h(px(3.)).rounded_b(RADIUS).bg(tint))
-            .child(
-                col()
-                    .absolute()
-                    .left(px(14.))
-                    .right(px(14.))
-                    .bottom(px(16.))
-                    .gap(px(1.))
-                    .child(bold(label, px(18.)).truncate().text_color(snow_hi()))
-                    .child(note(if m.is_bot {
-                        "中等电脑".into()
-                    } else {
-                        format!("{} 级{}", m.summoner_level, if m.is_leader { "，房主" } else { "" })
-                    }))
-                    .when(lobby.game_config.show_position_selector, |d| {
-                        d.child(row().h(px(26.)).pt(px(6.)).gap(px(10.)).map(|d| match places.is_empty() {
-                            true if entering => d,
-                            true => d.child(note("未选位置").text_color(warn())),
-                            false => d.children(places.iter().map(|p| {
-                                row()
-                                    .gap(px(5.))
-                                    .child(lane(p, px(18.), if me { gold() } else { snow() }))
-                                    .child(note(text::position(p)))
-                            })),
-                        }))
+                    .relative()
+                    .p(px(4.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(alpha(accent, 0.34))
+                    .mb(px(if compact { 12. } else { 16. }))
+                    .child(div().p(px(3.)).rounded_full().border_1().border_color(accent).bg(ink0()).child(avatar))
+                    .when(!m.is_bot, |d| {
+                        d.child(
+                            div().absolute().left_0().right_0().bottom(px(-8.)).flex().justify_center().child(
+                                div()
+                                    .px(px(8.))
+                                    .py(px(1.))
+                                    .rounded(RADIUS_S)
+                                    .bg(ink1())
+                                    .border_1()
+                                    .border_color(alpha(accent, 0.65))
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(gold_hi())
+                                    .child(format!("{}", m.summoner_level)),
+                            ),
+                        )
                     }),
             )
+            // 召唤师名
+            .child(bold(label, px(if compact { 15. } else { 18. })).w_full().text_center().truncate().text_color(snow_hi()))
+            // 段位或副标
+            .child(row().mt(px(4.)).gap(px(5.)).justify_center().map(|d| match my_rank {
+                Some(r) => d.child(crest(store, &r.tier, px(14.))).child(
+                    note(format!("{} · {}", text::rank(&r.tier, &r.division), r.league_points)).text_color(tier_color(&r.tier)),
+                ),
+                None if m.is_bot => d.child(note("中等")),
+                None => d.child(note(format!("{} 级", m.summoner_level))),
+            }))
+            .child(div().flex_1())
+            // 分隔线
+            .child(div().w(relative(0.68)).h(px(1.)).mb(px(12.)).bg(linear_gradient(
+                90.,
+                linear_color_stop(alpha(gold(), 0.), 0.),
+                linear_color_stop(brass_line_mid(), 0.5),
+            )))
+            // 底部：分路芯片 或 云顶小小英雄芯片
+            .when(config.show_position_selector, |d| {
+                d.child(
+                    row()
+                        .h(px(30.))
+                        .px(px(12.))
+                        .gap(px(10.))
+                        .rounded(RADIUS_S)
+                        .bg(alpha(ink0(), 0.72))
+                        .border_1()
+                        .border_color(brass_line())
+                        .map(|d| match places.is_empty() {
+                            true if entering => d,
+                            true => d.child(note("未选位置").text_color(warn())),
+                            false => d.children(places.iter().enumerate().map(|(pi, p)| {
+                                row()
+                                    .gap(px(5.))
+                                    .when(pi > 0, |d| d.pl(px(8.)).border_l_1().border_color(brass_line()))
+                                    .child(lane(p, px(15.), if pi == 0 && me { gold_hi() } else { snow() }))
+                                    .when(!compact, |d| {
+                                        d.child(note(text::position(p)).text_color(if pi == 0 && me {
+                                            gold_hi()
+                                        } else {
+                                            snow()
+                                        }))
+                                    })
+                            })),
+                        }),
+                )
+            })
+            .when_some(tft_comp, |d, c| {
+                let comp_name = if c.name.is_empty() { "默认" } else { c.name.as_str() };
+                d.child(
+                    row()
+                        .h(px(30.))
+                        .px(px(10.))
+                        .gap(px(7.))
+                        .rounded(RADIUS_S)
+                        .bg(alpha(ink0(), 0.72))
+                        .border_1()
+                        .border_color(brass_line())
+                        .child(pic(store.thumb(&c.loadouts_icon), comp_name, px(20.), RADIUS_S))
+                        .child(note(comp_name.to_string()).text_color(gold_hi()).truncate())
+                        .when(c.level > 0, |d| d.child(note(format!("★{}", c.level)).text_color(gold()))),
+                )
+            })
             .when(kick, |d| {
                 d.child(
-                    div().absolute().top(px(6.)).right(px(6.)).invisible().group_hover("member", |s| s.visible()).child(
-                        button(("kick", id as u64), "移出", Tone::Quiet, Some(self.act(Intent::Kick(id))))
-                            .h(px(26.))
+                    div().absolute().top(px(8.)).right(px(8.)).invisible().group_hover("member", |s| s.visible()).child(
+                        hex_outline(("kick", id as u64), "移出", Some(self.act(Intent::Kick(id))))
+                            .h(px(24.))
                             .px(px(8.))
-                            .text_size(size::TINY),
+                            .text_size(px(11.)),
                     ),
                 )
             })
             .when(remove_bot, |d| {
                 d.child(
-                    div().absolute().top(px(6.)).right(px(6.)).invisible().group_hover("member", |s| s.visible()).child(
-                        button(
-                            gpui::SharedString::from(format!("rm-bot-{bot_name}")),
+                    div().absolute().top(px(8.)).right(px(8.)).invisible().group_hover("member", |s| s.visible()).child(
+                        hex_outline(
+                            SharedString::from(format!("rm-bot-{bot_name}")),
                             "移除",
-                            Tone::Quiet,
                             Some(self.act(Intent::RemoveBot(bot_name))),
                         )
-                        .h(px(26.))
+                        .h(px(24.))
                         .px(px(8.))
-                        .text_size(size::TINY),
+                        .text_size(px(11.)),
                     ),
                 )
             })
     }
 
+    /// 紧凑图标式首选 / 次选分路选择器（替代两排网页表单）。
     fn positions(&self, lobby: &Lobby, locked: bool) -> impl IntoElement {
         let me = &lobby.local_member;
         let (first, second) = (me.first_position_preference.clone(), me.second_position_preference.clone());
-        let line = |label: &'static str, slot: usize| {
+        let group = |label: &'static str, slot: usize| {
             let (first, second) = (first.clone(), second.clone());
-            row().gap(px(4.)).child(note(label).w(px(34.)).flex_none()).children(POSITIONS.map(|p| {
-                let on = if slot == 0 { p == first } else { p == second };
-                // 首选补位时次选没有意义
-                let (a, b) = match slot {
-                    0 if p == second => (p.to_string(), first.clone()),
-                    0 => (p.to_string(), second.clone()),
-                    _ if p == first => (second.clone(), p.to_string()),
-                    _ => (first.clone(), p.to_string()),
-                };
+            row().gap(px(8.)).child(note(label).text_color(fog())).child(
                 row()
-                    .id((label, POSITIONS.iter().position(|x| *x == p).unwrap_or(0)))
-                    .h(px(38.))
-                    .px(px(11.))
-                    .gap(px(7.))
+                    .p(px(2.))
+                    .gap(px(2.))
                     .rounded(RADIUS_S)
-                    .text_size(px(13.))
-                    .child(lane(p, px(18.), if on { gold() } else { fog() }))
-                    .child(text::position(p))
-                    .map(|d| if on { d.bg(ink3()).text_color(snow_hi()) } else { d.text_color(fog()) })
-                    .when(!locked, |d| {
-                        d.cursor_pointer()
-                            .when(!on, |d| d.hover(|s| s.bg(ink2()).text_color(snow())))
-                            .on_click(self.act(Intent::Positions(a, b)))
-                    })
-            }))
+                    .bg(alpha(ink0(), 0.88))
+                    .border_1()
+                    .border_color(brass_line())
+                    .children(POSITIONS.map(|p| {
+                        let on = if slot == 0 { p == first } else { p == second };
+                        let (a, b) = match slot {
+                            0 if p == second => (p.to_string(), first.clone()),
+                            0 => (p.to_string(), second.clone()),
+                            _ if p == first => (second.clone(), p.to_string()),
+                            _ => (first.clone(), p.to_string()),
+                        };
+                        let btn = row()
+                            .id((label, POSITIONS.iter().position(|x| *x == p).unwrap_or(0)))
+                            .size(px(32.))
+                            .justify_center()
+                            .rounded(RADIUS_S)
+                            .border_1()
+                            .border_color(if on { brass_line_mid() } else { alpha(gold(), 0.) })
+                            .bg(if on { alpha(gold(), 0.2) } else { alpha(ink0(), 0.) })
+                            .child(lane(p, px(16.), if on { gold_hi() } else { fog() }))
+                            .when(!locked, |d| {
+                                d.cursor_pointer()
+                                    .when(!on, |d| d.hover(|s| s.bg(alpha(snow_hi(), 0.06))))
+                                    .on_click(self.act(Intent::Positions(a, b)))
+                            });
+                        named(btn, text::position(p))
+                    })),
+            )
         };
-        col()
+        row()
             .flex_none()
-            .gap(px(4.))
+            .gap(px(18.))
             .when(locked, |d| d.opacity(0.5))
-            .child(line("首选", 0))
-            .child(line("次选", 1).when(first == "FILL", |d| d.opacity(0.35)))
+            .child(group("首选", 0))
+            .child(group("次选", 1).when(first == "FILL", |d| d.opacity(0.35)))
     }
 
     fn tft_slots(&self, store: &Store, cx: &Context<Self>) -> impl IntoElement {
@@ -543,17 +868,26 @@ impl LobbyView {
             let icon_look = item.map_or(Look::Missing, |c| store.thumb(&c.loadouts_icon));
             row()
                 .id(("tft-slot", slot.index()))
-                .w(px(186.))
-                .h(px(64.))
+                .w(px(174.))
+                .h(px(52.))
                 .px(px(10.))
                 .gap(px(10.))
-                .rounded(RADIUS)
+                .rounded(RADIUS_S)
                 .cursor_pointer()
-                .bg(if open { ink2().into() } else { alpha(ink1(), 0.86) })
+                .bg(linear_gradient(
+                    180.,
+                    linear_color_stop(alpha(if open { ink3() } else { ink2() }, 0.92), 0.),
+                    linear_color_stop(alpha(ink1(), 0.96), 1.),
+                ))
                 .border_1()
-                .border_color(if open { gold().into() } else { alpha(snow(), 0.10) })
-                .hover(|s| s.bg(ink2()).border_color(if open { gold().into() } else { alpha(snow(), 0.22) }))
-                .child(pic(icon_look, name, px(44.), RADIUS_S))
+                .border_color(if open { brass_line_hi() } else { brass_line() })
+                .hover(|s| s.bg(ink3()).border_color(gold_hi()))
+                .child(div().p(px(1.)).rounded(RADIUS_S).border_1().border_color(alpha(gold(), 0.35)).child(pic(
+                    icon_look,
+                    name,
+                    px(34.),
+                    px(1.),
+                )))
                 .child(
                     col()
                         .flex_1()
@@ -562,10 +896,10 @@ impl LobbyView {
                         .child(
                             row()
                                 .gap(px(6.))
-                                .child(note(slot.label()).text_size(px(11.)))
-                                .children(stars.map(|l| div().text_size(px(11.)).text_color(gold()).child(format!("★{l}")))),
+                                .child(note(slot.label()).text_size(px(10.5)))
+                                .children(stars.map(|l| div().text_size(px(10.5)).text_color(gold_hi()).child(format!("★{l}")))),
                         )
-                        .child(bold(name.to_string(), px(14.)).truncate().text_color(snow_hi())),
+                        .child(bold(name.to_string(), px(13.)).truncate().text_color(snow_hi())),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     crate::sound::play(crate::sound::Sound::Click);
@@ -587,41 +921,41 @@ impl LobbyView {
             .absolute()
             .left(EDGE)
             .right(EDGE)
-            .bottom(px(126.))
-            .max_h(px(340.))
+            .bottom(px(88.))
+            .max_h(px(320.))
             .p(px(16.))
             .gap(px(12.))
             .rounded(RADIUS)
-            .bg(alpha(ink0(), 0.94))
+            .bg(alpha(ink1(), 0.96))
             .border_1()
-            .border_color(alpha(snow(), 0.12))
+            .border_color(brass_line_mid())
             .shadow_lg()
+            .child(top_gold_trim(px(24.)))
             .child(
                 row()
                     .flex_none()
-                    .gap(px(8.))
+                    .gap(px(6.))
                     .children(TftSlot::ALL.map(|which| {
                         let click = cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, _, cx| {
                             crate::sound::play(crate::sound::Sound::Click);
                             this.tft_picker = Some(which);
                             cx.notify();
                         });
-                        chip(("tft-tab", which.index()), which.label(), which == slot, Box::new(click)).h(px(34.))
+                        hex_pill(("tft-tab", which.index()), which.label(), which == slot, Box::new(click)).h(px(30.))
                     }))
                     .child(note(format!("{}", items.len())).pl(px(4.)))
                     .child(div().flex_1())
                     .child(
-                        button(
+                        hex_outline(
                             "tft-close",
                             "×",
-                            Tone::Quiet,
                             Some(Box::new(cx.listener(|this, _, _, cx| {
                                 this.tft_picker = None;
                                 cx.notify();
                             }))),
                         )
-                        .h(px(32.))
-                        .px(px(12.)),
+                        .h(px(28.))
+                        .px(px(10.)),
                     ),
             )
             .child(div().id("tft-grid").flex_1().min_h(px(110.)).overflow_y_scroll().child(if items.is_empty() {
@@ -641,26 +975,26 @@ impl LobbyView {
                         .p(px(6.))
                         .gap(px(6.))
                         .rounded(RADIUS_S)
-                        .bg(if on { ink2() } else { ink1() })
-                        .border(px(if on { 2. } else { 1. }))
-                        .border_color(if on { gold().into() } else { alpha(snow(), 0.08) })
+                        .bg(if on { ink3() } else { ink2() })
+                        .border_1()
+                        .border_color(if on { gold_hi().into() } else { soft_line() })
                         .when(clickable, |d| {
                             d.cursor_pointer()
-                                .hover(|s| s.bg(ink2()).border_color(snow()))
+                                .hover(|s| s.bg(ink3()).border_color(brass_line_mid()))
                                 .on_click(self.act(Intent::EquipTft { slot, item_id: id }))
                         })
                         .child(
                             div()
                                 .relative()
                                 .w_full()
-                                .h(px(74.))
-                                .rounded(px(6.))
-                                .bg(ink2())
+                                .h(px(72.))
+                                .rounded(RADIUS_S)
+                                .bg(ink1())
                                 .overflow_hidden()
                                 .when(image.is_none(), |d| {
-                                    d.flex().items_center().justify_center().child(stone(&item.name, px(36.), fog()))
+                                    d.flex().items_center().justify_center().child(stone(&item.name, px(34.), fog()))
                                 })
-                                .children(image.map(|i| cover(i).rounded(px(6.))))
+                                .children(image.map(|i| cover(i).rounded(RADIUS_S)))
                                 .when(item.level > 0, |d| {
                                     d.child(
                                         div()
@@ -669,10 +1003,10 @@ impl LobbyView {
                                             .bottom(px(5.))
                                             .px(px(5.))
                                             .py(px(1.))
-                                            .rounded(px(4.))
-                                            .bg(alpha(ink0(), 0.82))
+                                            .rounded(RADIUS_S)
+                                            .bg(alpha(ink0(), 0.85))
                                             .text_size(px(11.))
-                                            .text_color(gold())
+                                            .text_color(gold_hi())
                                             .child(format!("★{}", item.level)),
                                     )
                                 }),
@@ -682,7 +1016,7 @@ impl LobbyView {
                                 .w_full()
                                 .truncate()
                                 .text_size(px(12.))
-                                .text_color(if on { snow_hi() } else { snow() })
+                                .text_color(if on { gold_hi() } else { snow() })
                                 .child(item.name.clone()),
                         )
                 }))
@@ -739,20 +1073,20 @@ impl LobbyView {
                 _ if config.is_custom => "进入选人",
                 _ => "开始匹配",
             };
-            hero_button("start", label, Tone::Gold, ready.then(|| self.act(intent))).w(px(300.)).h(px(84.)).text_size(px(38.))
+            hex_cta("start", label, ready.then(|| self.act(intent)))
         };
         let tft = config.game_mode == "TFT";
         let drawer = self.tft_picker.filter(|_| tft && !searching && !entering);
+
         let deck = row()
             .relative()
             .flex_none()
-            .min_h(px(116.))
-            .px(EDGE)
-            .py(px(16.))
-            .gap(px(24.))
-            .bg(glass())
+            .h(px(76.))
+            .px(px(32.))
+            .gap(px(18.))
+            .bg(linear_gradient(180., linear_color_stop(alpha(ink2(), 0.94), 0.), linear_color_stop(alpha(ink0(), 0.98), 1.)))
             .border_t_1()
-            .border_color(alpha(snow(), 0.08))
+            .border_color(brass_line())
             .when(entering, |d| d.child(glide()))
             .map(|d| {
                 if searching {
@@ -762,18 +1096,18 @@ impl LobbyView {
                             col()
                                 .flex_1()
                                 .gap(px(2.))
-                                .child(bold("正在匹配", px(18.)))
+                                .child(bold("正在匹配", px(16.)).text_color(snow_hi()))
                                 .child(note(format!("预计 {}", text::clock(estimate)))),
                         )
                         .child(
-                            hero_button(
+                            hex_outline(
                                 "cancel",
                                 "取消匹配",
-                                Tone::Outline,
                                 (!model.ops.busy(OpKey::CancelSearch)).then(|| self.act(Intent::CancelSearch)),
                             )
-                            .w(px(300.))
-                            .h(px(84.)),
+                            .h(px(44.))
+                            .min_w(px(168.))
+                            .text_size(px(14.5)),
                         )
                 } else {
                     d.when(config.show_position_selector, |d| d.child(self.positions(lobby, searching || entering)))
@@ -788,24 +1122,21 @@ impl LobbyView {
                             d.child(
                                 row()
                                     .gap(px(8.))
-                                    .child(button(
+                                    .child(hex_outline(
                                         "switch-teams",
                                         "换边",
-                                        Tone::Outline,
                                         (!busy_swap).then(|| self.act(Intent::SwitchTeams)),
                                     ))
                                     .when(leader, |d| {
-                                        d.child(button(
+                                        d.child(hex_outline(
                                             "add-bot-blue",
                                             "+ 蓝队电脑",
-                                            Tone::Outline,
                                             (!busy_bot && !team1_full)
                                                 .then(|| self.act(Intent::AddBot { team: 100, champion: next_bot })),
                                         ))
-                                        .child(button(
+                                        .child(hex_outline(
                                             "add-bot-red",
                                             "+ 红队电脑",
-                                            Tone::Outline,
                                             (!busy_bot && !team2_full)
                                                 .then(|| self.act(Intent::AddBot { team: 200, champion: next_bot })),
                                         ))
@@ -814,20 +1145,33 @@ impl LobbyView {
                         })
                         .child(div().flex_1().min_w_0().flex().justify_end().text_right().map(|d| match blocked {
                             _ if punished => d.child(self.penalty.clone()),
-                            Some(why) => d.child(div().text_color(warn()).child(why)),
+                            Some(why) => d.child(note(why).text_color(warn())),
                             None => d,
                         }))
                         .child(start)
                 }
             });
+
+        // 组队席位区：居中陈列双层暗金席位卡 + 精密 L 形角标空位卡（消灭虚线上传框）
         let roster: AnyElement = if config.is_custom {
             let team_row = |label: &'static str, tint, list: &[LobbyMember]| {
                 col()
                     .flex_1()
                     .min_w_0()
+                    .p(px(16.))
                     .gap(px(8.))
+                    .rounded(RADIUS)
+                    .bg(alpha(ink1(), 0.88))
+                    .border_1()
+                    .border_color(brass_line())
                     .child(
-                        row().gap(px(8.)).child(bold(label, px(15.)).text_color(tint)).child(note(format!("{} / 5", list.len()))),
+                        row()
+                            .gap(px(8.))
+                            .pb(px(6.))
+                            .border_b_1()
+                            .border_color(soft_line())
+                            .child(bold(label, px(14.)).text_color(tint))
+                            .child(note(format!("{} / 5", list.len()))),
                     )
                     .child(
                         col()
@@ -852,23 +1196,23 @@ impl LobbyView {
                                 let sid = m.summoner_id;
                                 row()
                                     .id((label, i))
-                                    .h(px(48.))
+                                    .h(px(46.))
                                     .px(px(12.))
                                     .gap(px(10.))
-                                    .rounded(RADIUS)
-                                    .bg(alpha(ink1(), 0.9))
+                                    .rounded(RADIUS_S)
+                                    .bg(alpha(ink2(), 0.9))
                                     .border_1()
-                                    .border_color(alpha(if me { gold() } else { snow() }, if me { 0.4 } else { 0.08 }))
+                                    .border_color(if me { brass_line_mid() } else { soft_line() })
                                     .child(if m.is_bot && m.bot_champion_id > 0 {
-                                        face(store, m.bot_champion_id, px(32.), RADIUS_S)
+                                        face(store, m.bot_champion_id, px(30.), RADIUS_S)
                                     } else {
-                                        pic(store.profile_icon(m.summoner_icon_id), &who, px(32.), RADIUS_S)
+                                        pic(store.profile_icon(m.summoner_icon_id), &who, px(30.), RADIUS_S)
                                     })
                                     .child(
                                         col()
                                             .flex_1()
                                             .min_w_0()
-                                            .child(bold(who, px(14.)).truncate().text_color(if me { snow_hi() } else { snow() }))
+                                            .child(bold(who, px(13.5)).truncate().text_color(if me { gold_hi() } else { snow() }))
                                             .child(note(if m.is_bot {
                                                 "中等".into()
                                             } else if m.is_leader {
@@ -879,117 +1223,130 @@ impl LobbyView {
                                     )
                                     .when(remove_bot, |d| {
                                         d.child(
-                                            button(
-                                                gpui::SharedString::from(format!("rm-{label}-{i}")),
+                                            hex_outline(
+                                                SharedString::from(format!("rm-{label}-{i}")),
                                                 "移除",
-                                                Tone::Quiet,
                                                 Some(self.act(Intent::RemoveBot(bot_key))),
                                             )
-                                            .h(px(26.))
+                                            .h(px(24.))
                                             .px(px(8.))
-                                            .text_size(size::TINY),
+                                            .text_size(px(11.)),
                                         )
                                     })
                                     .when(kick, |d| {
                                         d.child(
-                                            button(
-                                                ("kick-c", sid as u64),
-                                                "移出",
-                                                Tone::Quiet,
-                                                Some(self.act(Intent::Kick(sid))),
-                                            )
-                                            .h(px(26.))
-                                            .px(px(8.))
-                                            .text_size(size::TINY),
+                                            hex_outline(("kick-c", sid as u64), "移出", Some(self.act(Intent::Kick(sid))))
+                                                .h(px(24.))
+                                                .px(px(8.))
+                                                .text_size(px(11.)),
                                         )
                                     })
                             }))
                             .children((list.len()..5).map(|_| {
                                 row()
-                                    .h(px(48.))
+                                    .h(px(46.))
                                     .px(px(12.))
-                                    .rounded(RADIUS)
-                                    .bg(alpha(ink0(), 0.35))
+                                    .rounded(RADIUS_S)
+                                    .bg(alpha(ink0(), 0.42))
                                     .border_1()
-                                    .border_dashed()
-                                    .border_color(alpha(fog(), 0.18))
+                                    .border_color(soft_line())
                                     .child(note("空位").text_color(mist()))
                             })),
                     )
             };
-            div()
-                .flex()
-                .px(EDGE)
-                .pb(px(20.))
+            row()
+                .flex_1()
+                .px(px(32.))
                 .gap(px(18.))
+                .items_center()
                 .child(team_row("蓝队", ally(), &config.custom_team100))
                 .child(team_row("红队", foe(), &config.custom_team200))
                 .into_any_element()
         } else {
-            div()
-                .flex()
-                .px(EDGE)
-                .pb(px(20.))
-                .gap(px(12.))
-                .children(members.iter().take(max).enumerate().map(|(i, m)| rise("seat", i, self.member(lobby, m, entering, cx))))
-                .children((members.len()..max).map(|i| {
-                    // 点空位就把光标放进好友搜索框
+            let show_slots = if tft { max.min(3).max(members.len()) } else { max };
+            let gap = if show_slots >= 4 {
+                px(14.)
+            } else if show_slots == 3 {
+                px(20.)
+            } else {
+                px(26.)
+            };
+            row()
+                .flex_1()
+                .w_full()
+                .px(px(32.))
+                .justify_center()
+                .items_center()
+                .gap(gap)
+                .children(
+                    members
+                        .iter()
+                        .take(show_slots)
+                        .enumerate()
+                        .map(|(i, m)| rise("seat", i, self.member(lobby, m, entering, show_slots, cx))),
+                )
+                .children((members.len()..show_slots).map(|i| {
                     let store = self.store.clone();
-                    let hole = slot()
+                    let hole = seat_box(show_slots)
                         .id(("empty", i))
                         .cursor_pointer()
-                        .hover(|s| s.bg(alpha(ink2(), 0.7)).border_color(fog()))
-                        .on_click(move |_, _, cx| store.update(cx, |s, cx| s.seek_friend(cx)))
                         .justify_center()
-                        .bg(alpha(ink0(), 0.45))
+                        .gap(px(14.))
+                        .bg(alpha(ink1(), 0.56))
                         .border_1()
-                        .border_dashed()
-                        .border_color(alpha(fog(), 0.3))
-                        .child(bold("+", px(48.)).text_color(alpha(fog(), 0.7)));
+                        .border_color(alpha(gold(), 0.22))
+                        .hover(|s| s.bg(alpha(ink2(), 0.78)).border_color(gold()))
+                        .on_click(move |_, _, cx| store.update(cx, |s, cx| s.seek_friend(cx)))
+                        .child(corners(px(5.), px(9.), alpha(gold(), 0.45)))
+                        .child(empty_diamond_plus(px(46.)))
+                        .child(note("邀请好友").text_color(fog()));
                     rise("hole", i, hole)
                 }))
                 .into_any_element()
         };
+
+        // 顶部 64px 单行集成大厅顶栏（消灭半空漂浮胶囊）
+        let header = row()
+            .flex_none()
+            .h(px(64.))
+            .px(px(32.))
+            .gap(px(14.))
+            .bg(alpha(ink0(), 0.68))
+            .border_b_1()
+            .border_color(brass_line())
+            .when(!kind.is_empty(), |d| d.child(crest(store, rank.map_or("", |r| &r.tier), px(28.))))
+            .child(bold(name, px(21.)).text_color(snow_hi()).truncate())
+            .when(!kind.is_empty(), |d| {
+                d.child(div().w(px(1.)).h(px(16.)).bg(brass_line())).child(
+                    match rank.filter(|r| !matches!(r.tier.as_str(), "" | "NONE")) {
+                        Some(r) => {
+                            let games = r.wins + r.losses;
+                            let rate = (games > 0).then(|| format!("{} 场 · {}%", games, r.wins * 100 / games));
+                            row()
+                                .gap(px(12.))
+                                .child(bold(text::rank(&r.tier, &r.division), px(13.)).text_color(tier_color(&r.tier)))
+                                .child(bold(format!("{} 胜点", r.league_points), px(13.)).text_color(snow_hi()))
+                                .when(games > 0, |d| d.child(note(format!("{} 胜 {} 负", r.wins, r.losses))))
+                                .children(rate.map(|t| note(t).text_color(fog())))
+                        }
+                        None => row().child(note("未定级")),
+                    },
+                )
+            })
+            .child(div().flex_1())
+            .child(self.toggles())
+            .child(hex_outline("leave", "换模式", (!searching && !entering).then(|| self.act(Intent::LeaveLobby))));
+
         col()
             .relative()
             .size_full()
-            .child(rise(
-                "title",
-                0,
-                row()
-                    .items_start()
-                    .px(EDGE)
-                    .pt(px(26.))
-                    .gap(px(18.))
-                    .when(!kind.is_empty(), |d| d.child(crest(store, rank.map_or("", |r| &r.tier), px(92.))))
-                    .child(col().flex_1().min_w_0().child(loud(name, px(68.)).truncate().text_color(snow_hi())).child(
-                        match rank.filter(|r| !matches!(r.tier.as_str(), "" | "NONE")) {
-                            Some(r) => {
-                                let games = r.wins + r.losses;
-                                let rate = (games > 0).then(|| format!("{} 场 · {}%", games, r.wins * 100 / games));
-                                row()
-                                    .gap(px(12.))
-                                    .child(bold(text::rank(&r.tier, &r.division), px(17.)).text_color(tier_color(&r.tier)))
-                                    .child(bold(format!("{} 胜点", r.league_points), px(17.)))
-                                    .when(games > 0, |d| d.child(note(format!("{} 胜 {} 负", r.wins, r.losses))))
-                                    .children(rate.map(|t| bold(t, px(15.)).text_color(snow())))
-                            }
-                            None if !kind.is_empty() => row().child(note("未定级")),
-                            None => row(),
-                        },
-                    ))
-                    .child(self.toggles().rounded(RADIUS_S).bg(glass()).border_1().border_color(alpha(snow(), 0.08)))
-                    .child(
-                        button("leave", "换模式", Tone::Outline, (!searching && !entering).then(|| self.act(Intent::LeaveLobby)))
-                            .h(px(40.))
-                            .bg(glass()),
-                    ),
-            ))
-            .child(div().flex_1())
-            .when(!waiting.is_empty(), |d| {
-                d.child(note(format!("已邀请：{}", waiting.join("、"))).px(EDGE).pb(px(10.)).text_color(warn()))
-            })
+            .child(rise("title", 0, header))
             .child(roster)
+            .when(!waiting.is_empty(), |d| {
+                d.child(
+                    row().justify_center().pb(px(10.)).child(note(format!("已邀请：{}", waiting.join("、"))).text_color(warn())),
+                )
+            })
             .child(rise("deck", 0, deck))
             .children(drawer.map(|slot| self.tft_drawer(store, slot, cx)))
             .into_any_element()
@@ -1001,55 +1358,88 @@ fn switches(insight: &Insight) -> [bool; 2] {
     Switch::ALL.map(|s| *s.of(&mut settings))
 }
 
-/// 房间里的一个位置，竖着的一张牌。
-fn slot() -> Div {
-    col().relative().w(px(192.)).min_w_0().flex_shrink(1.).h(px(262.)).gap(px(2.)).items_center().rounded(RADIUS)
+fn short_rank(tier: &str, division: &str) -> String {
+    let short = match tier {
+        "IRON" => "黑铁",
+        "BRONZE" => "黄铜",
+        "SILVER" => "白银",
+        "GOLD" => "黄金",
+        "PLATINUM" => "铂金",
+        "EMERALD" => "翡翠",
+        "DIAMOND" => "钻石",
+        "MASTER" => "大师",
+        "GRANDMASTER" => "宗师",
+        "CHALLENGER" => "王者",
+        _ => return String::new(),
+    };
+    if matches!(tier, "MASTER" | "GRANDMASTER" | "CHALLENGER") || division.is_empty() || division == "NA" {
+        short.into()
+    } else {
+        format!("{short} {division}")
+    }
 }
 
-/// 模式海报：真实画面铺满，悬停时提亮并描金边。
-fn poster(store: &Store, id: String, paths: &[String], click: Option<Click>) -> Stateful<Div> {
-    let look = store.poster(paths);
-    let missing = matches!(look, Look::Missing);
-    div()
-        .id(gpui::SharedString::from(id))
-        .group("poster")
-        .relative()
+fn custom_seg(id: &'static str, label: &'static str, click: Option<Click>) -> Stateful<Div> {
+    let base = row()
+        .id(id)
         .flex_1()
-        .min_w_0()
         .h_full()
-        .rounded(RADIUS)
-        .overflow_hidden()
-        .bg(linear_gradient(160., linear_color_stop(ink3(), 0.), linear_color_stop(ink1(), 0.8)))
-        .when_some(if let Look::Ready(i) = look { Some(i) } else { None }, |d, i| {
-            // 这张是横幅拼图，右边三分之一是黑边，只取左边
-            let wide = paths[0].ends_with("tutorial-modal-landscape.png");
-            d.child(cover(i).rounded(RADIUS).when(wide, |d| d.w(relative(1.6))))
-        })
-        // 一张图都取不到时，用放大的峡谷示意图垫底
-        .when(missing, |d| {
-            d.child(div().absolute().inset_0().pb(px(60.)).flex().items_center().justify_center().child(lane(
-                "FILL",
-                px(120.),
-                gpui::Rgba { a: 0.16, ..fog() },
-            )))
-        })
-        .child(fade_up(ink0(), 0., 0.5))
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .rounded(RADIUS)
-                .border_1()
-                .border_color(alpha(fog(), 0.22))
-                .group_hover("poster", |s| s.border_2().border_color(gold()).bg(alpha(snow_hi(), 0.06))),
-        )
-        .map(|d| match click {
-            Some(f) => d.cursor_pointer().active(|s| s.opacity(0.85)).on_click(move |e, w, cx| {
-                crate::sound::play(crate::sound::Sound::Click);
-                f(e, w, cx);
-            }),
-            None => d.opacity(0.6),
-        })
+        .justify_center()
+        .text_size(px(11.5))
+        .text_color(fog())
+        .hover(|s| s.bg(ink3()).text_color(gold_hi()));
+    match click {
+        Some(f) => base.cursor_pointer().on_click(move |e, w, cx| {
+            crate::sound::play(crate::sound::Sound::Click);
+            f(e, w, cx);
+        }),
+        None => base.opacity(0.45),
+    }
+    .child(label)
+}
+
+/// 房间席位基础容器：按席位数量自适应，确保 2 人双排仪式感与 5 人灵活排位不溢出。
+fn seat_box(max: usize) -> Div {
+    let base = col().relative().items_center().rounded(RADIUS_S);
+    if max <= 2 {
+        base.w(px(248.)).h(px(356.)).flex_none()
+    } else if max == 3 {
+        base.w(px(218.)).h(px(326.)).flex_none()
+    } else {
+        base.flex_1().max_w(px(204.)).min_w(px(136.)).h(px(306.))
+    }
+}
+
+/// 空位卡中央的暗金菱形 + 号徽标（零虚线上传框感）。
+fn empty_diamond_plus(side: Pixels) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let cx = b.left() + b.size.width * 0.5;
+            let cy = b.top() + b.size.height * 0.5;
+            let r = b.size.width * 0.46;
+            let mut box_path = PathBuilder::stroke(px(1.2));
+            box_path.move_to(point(cx, cy - r));
+            box_path.line_to(point(cx + r, cy));
+            box_path.line_to(point(cx, cy + r));
+            box_path.line_to(point(cx - r, cy));
+            box_path.close();
+            if let Ok(p) = box_path.build() {
+                window.paint_path(p, alpha(gold(), 0.42));
+            }
+            let arm = b.size.width * 0.16;
+            let mut plus = PathBuilder::stroke(px(1.6));
+            plus.move_to(point(cx - arm, cy));
+            plus.line_to(point(cx + arm, cy));
+            plus.move_to(point(cx, cy - arm));
+            plus.line_to(point(cx, cy + arm));
+            if let Ok(p) = plus.build() {
+                window.paint_path(p, gold());
+            }
+        },
+    )
+    .size(side)
+    .flex_none()
 }
 
 fn hidden_file() -> std::path::PathBuf {
@@ -1103,15 +1493,15 @@ fn title(q: &lcu::types::Queue) -> String {
 
 /// 换页时依次升上来，第 `nth` 个晚一点到。只播一次。
 fn rise<E: Styled + IntoElement + 'static>(id: &'static str, nth: usize, element: E) -> impl IntoElement {
-    let total = 260. + 45. * nth as f32;
-    let late = 45. * nth as f32 / total;
+    let total = 240. + 40. * nth as f32;
+    let late = 40. * nth as f32 / total;
     element.with_animation((id, nth), Animation::new(Duration::from_millis(total as u64)).with_max_fps(60.), move |e, t| {
         let t = ease_out_quint()(((t - late) / (1. - late)).clamp(0., 1.));
-        e.opacity(t).top(px((1. - t) * 28.))
+        e.opacity(t).top(px((1. - t) * 20.))
     })
 }
 
-/// 房间还在建：按钮上方一道来回走的金线。真房间一到就撤掉。
+/// 房间还在建：底栏上方一道来回走的金线。真房间一到就撤掉。
 fn glide() -> impl IntoElement {
     div().absolute().top_0().left_0().right_0().h(px(2.)).overflow_hidden().child(
         div()
@@ -1119,7 +1509,7 @@ fn glide() -> impl IntoElement {
             .top_0()
             .h_full()
             .w(relative(0.3))
-            .bg(linear_gradient(90., linear_color_stop(alpha(gold(), 0.), 0.), linear_color_stop(gold(), 1.)))
+            .bg(linear_gradient(90., linear_color_stop(alpha(gold(), 0.), 0.), linear_color_stop(gold_hi(), 1.)))
             .with_animation("entering", Animation::new(Duration::from_millis(1_100)).repeat().with_max_fps(30.), |d, t| {
                 d.left(relative(t * 1.3 - 0.3))
             }),

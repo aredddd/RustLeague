@@ -37,7 +37,368 @@ pub fn note(text: impl Into<SharedString>) -> Div {
 }
 
 pub fn panel() -> Div {
-    div().bg(glass()).rounded(RADIUS)
+    div()
+        .bg(linear_gradient(180., linear_color_stop(alpha(ink2(), 0.94), 0.), linear_color_stop(alpha(ink1(), 0.98), 1.)))
+        .border_1()
+        .border_color(brass_line())
+        .rounded(RADIUS)
+}
+
+/// 45 度旋转的极简暗金菱形微标。
+pub fn diamond(side: Pixels, color: gpui::Hsla) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let cx = b.left() + b.size.width * 0.5;
+            let cy = b.top() + b.size.height * 0.5;
+            let rx = b.size.width * 0.5;
+            let ry = b.size.height * 0.5;
+            let mut p = PathBuilder::fill();
+            p.move_to(point(cx, cy - ry));
+            p.line_to(point(cx + rx, cy));
+            p.line_to(point(cx, cy + ry));
+            p.line_to(point(cx - rx, cy));
+            p.close();
+            if let Ok(p) = p.build() {
+                window.paint_path(p, color);
+            }
+        },
+    )
+    .size(side)
+    .flex_none()
+}
+
+/// 带左侧菱形顶点的横向渐变暗金发丝线。
+pub fn brass_rule() -> Div {
+    row().w_full().h(px(7.)).child(diamond(px(5.), alpha(gold_hi(), 0.95))).child(div().flex_1().h(px(1.)).bg(linear_gradient(
+        90.,
+        linear_color_stop(brass_line_hi(), 0.),
+        linear_color_stop(alpha(gold(), 0.), 1.),
+    )))
+}
+
+/// 四角精密 L 形微角标（绝对定位铺满父容器）。
+pub fn corners(inset: Pixels, len: Pixels, color: gpui::Hsla) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .child(div().absolute().top(inset).left(inset).w(len).h(len).border_t_1().border_l_1().border_color(color))
+        .child(div().absolute().top(inset).right(inset).w(len).h(len).border_t_1().border_r_1().border_color(color))
+        .child(div().absolute().bottom(inset).left(inset).w(len).h(len).border_b_1().border_l_1().border_color(color))
+        .child(div().absolute().bottom(inset).right(inset).w(len).h(len).border_b_1().border_r_1().border_color(color))
+}
+
+/// 双层表圈的内缩细线框。
+pub fn double_bezel() -> Div {
+    div().absolute().inset(px(4.)).border_1().border_color(alpha(gold(), 0.16)).rounded(px(1.))
+}
+
+/// 卡片顶部居中 2px 金属高光线。
+pub fn top_gold_trim(inset: Pixels) -> Div {
+    div().absolute().top_0().left(inset).right(inset).h(px(2.)).bg(linear_gradient(
+        90.,
+        linear_color_stop(alpha(gold_hi(), 0.), 0.),
+        linear_color_stop(alpha(gold_hi(), 0.9), 0.5),
+    ))
+}
+
+/// 顶栏品牌六边形暗金徽章。
+pub fn brand_emblem(side: Pixels) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let at = |x: f32, y: f32| point(b.left() + b.size.width * x, b.top() + b.size.height * y);
+            let outer = [(0.5, 0.08), (0.86, 0.28), (0.86, 0.72), (0.5, 0.92), (0.14, 0.72), (0.14, 0.28)];
+            let inner = [(0.5, 0.27), (0.68, 0.38), (0.68, 0.62), (0.5, 0.73), (0.32, 0.62), (0.32, 0.38)];
+            let mut fill = PathBuilder::fill();
+            fill.move_to(at(inner[0].0, inner[0].1));
+            inner[1..].iter().for_each(|&(x, y)| fill.line_to(at(x, y)));
+            fill.close();
+            if let Ok(p) = fill.build() {
+                window.paint_path(p, alpha(gold(), 0.28));
+            }
+            let mut stroke = PathBuilder::stroke(px(1.35));
+            stroke.move_to(at(outer[0].0, outer[0].1));
+            outer[1..].iter().for_each(|&(x, y)| stroke.line_to(at(x, y)));
+            stroke.close();
+            if let Ok(p) = stroke.build() {
+                window.paint_path(p, gold());
+            }
+            let mut inner_stroke = PathBuilder::stroke(px(1.0));
+            inner_stroke.move_to(at(inner[0].0, inner[0].1));
+            inner[1..].iter().for_each(|&(x, y)| inner_stroke.line_to(at(x, y)));
+            inner_stroke.close();
+            if let Ok(p) = inner_stroke.build() {
+                window.paint_path(p, gold_hi());
+            }
+        },
+    )
+    .size(side)
+    .flex_none()
+}
+
+/// 方案 A+ 哑光拉丝暗金精工主按钮（创建房间 / 开始匹配），一屏唯一强焦点。
+pub fn hex_cta(id: impl Into<ElementId>, label: impl Into<SharedString>, click: Option<Click>) -> Stateful<Div> {
+    let on = click.is_some();
+    let inner = row()
+        .size_full()
+        .justify_center()
+        .gap(px(11.))
+        .rounded(px(2.))
+        .border_1()
+        .map(|d| {
+            if on {
+                d.border_color(rgb(0xf2e1b6))
+                    .bg(linear_gradient(180., linear_color_stop(rgb(0xd7bc83), 0.), linear_color_stop(rgb(0x9d7b3d), 1.)))
+                    .text_color(gold_ink())
+            } else {
+                d.border_color(soft_line()).bg(ink2()).text_color(mist())
+            }
+        })
+        .font_weight(FontWeight::BOLD)
+        .text_size(px(15.))
+        .whitespace_nowrap()
+        .child(diamond(px(4.), if on { alpha(gold_ink(), 0.65) } else { alpha(mist(), 0.4) }))
+        .child(label.into())
+        .child(diamond(px(4.), if on { alpha(gold_ink(), 0.65) } else { alpha(mist(), 0.4) }));
+    let outer = div()
+        .id(id.into())
+        .flex_none()
+        .h(px(50.))
+        .min_w(px(206.))
+        .p(px(3.))
+        .rounded(px(3.))
+        .bg(ink0())
+        .border_1()
+        .border_color(if on { alpha(gold(), 0.48) } else { soft_line() })
+        .child(inner);
+    match click {
+        Some(f) => {
+            outer.cursor_pointer().hover(|s| s.border_color(gold_hi())).active(|s| s.opacity(0.86)).on_click(move |e, w, cx| {
+                crate::sound::play(crate::sound::Sound::Click);
+                f(e, w, cx);
+            })
+        }
+        None => outer.cursor_default(),
+    }
+}
+
+/// 紧凑型 34px 精工暗金主按钮（用于详情面板合成 / 购买 / 领取）。
+pub fn hex_cta_sm(id: impl Into<ElementId>, label: impl Into<SharedString>, click: Option<Click>) -> Stateful<Div> {
+    let on = click.is_some();
+    let base = row()
+        .id(id.into())
+        .justify_center()
+        .flex_none()
+        .h(px(34.))
+        .min_w(px(88.))
+        .px(px(16.))
+        .rounded(RADIUS_S)
+        .border_1()
+        .text_size(px(13.))
+        .font_weight(FontWeight::BOLD)
+        .whitespace_nowrap()
+        .map(|d| {
+            if on {
+                d.border_color(rgb(0xf2e1b6))
+                    .bg(linear_gradient(180., linear_color_stop(rgb(0xd7bc83), 0.), linear_color_stop(rgb(0xa48142), 1.)))
+                    .text_color(gold_ink())
+                    .hover(|s| s.bg(gold_hi()))
+                    .active(|s| s.opacity(0.85))
+            } else {
+                d.border_color(soft_line()).bg(ink2()).text_color(mist())
+            }
+        })
+        .child(label.into());
+    match click {
+        Some(f) => base.cursor_pointer().on_click(move |e, w, cx| {
+            crate::sound::play(crate::sound::Sound::Click);
+            f(e, w, cx);
+        }),
+        None => base.cursor_default(),
+    }
+}
+
+/// 方案 A+ 暗金细边框次按钮（换模式 / 分解 / 网页活动 / 自定义）。
+pub fn hex_outline(id: impl Into<ElementId>, label: impl Into<SharedString>, click: Option<Click>) -> Stateful<Div> {
+    let on = click.is_some();
+    let base = row()
+        .id(id.into())
+        .justify_center()
+        .flex_none()
+        .h(px(32.))
+        .px(px(14.))
+        .rounded(RADIUS_S)
+        .border_1()
+        .text_size(px(12.5))
+        .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
+        .map(|d| {
+            if on {
+                d.bg(alpha(ink2(), 0.85))
+                    .border_color(brass_line_mid())
+                    .text_color(snow())
+                    .hover(|s| s.bg(ink3()).border_color(gold_hi()).text_color(gold_hi()))
+                    .active(|s| s.opacity(0.82))
+            } else {
+                d.bg(alpha(ink1(), 0.6)).border_color(soft_line()).text_color(mist())
+            }
+        })
+        .child(label.into());
+    match click {
+        Some(f) => base.cursor_pointer().on_click(move |e, w, cx| {
+            crate::sound::play(crate::sound::Sound::Click);
+            f(e, w, cx);
+        }),
+        None => base.cursor_default(),
+    }
+}
+
+/// 筛选下划线标签（战利品 / 商城货架）。
+pub fn hex_tab(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool, click: Click) -> Stateful<Div> {
+    row()
+        .id(id.into())
+        .relative()
+        .h(px(40.))
+        .px(px(12.))
+        .cursor_pointer()
+        .text_size(px(13.))
+        .whitespace_nowrap()
+        .map(|d| {
+            if on {
+                d.text_color(gold_hi()).font_weight(FontWeight::SEMIBOLD)
+            } else {
+                d.text_color(fog()).hover(|s| s.text_color(snow_hi()))
+            }
+        })
+        .child(label.into())
+        .when(on, |d| d.child(div().absolute().left(px(8.)).right(px(8.)).bottom_0().h(px(2.)).bg(gold())))
+        .on_click(move |e, w, cx| {
+            crate::sound::play(crate::sound::Sound::Click);
+            click(e, w, cx);
+        })
+}
+
+/// 暗金边框微切换标签（未拥有 / 限时折扣 / 排序 / 已隐藏）。
+pub fn hex_pill(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool, click: Click) -> Stateful<Div> {
+    row()
+        .id(id.into())
+        .justify_center()
+        .h(px(26.))
+        .px(px(10.))
+        .rounded(RADIUS_S)
+        .border_1()
+        .text_size(px(12.))
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .map(|d| {
+            if on {
+                d.bg(alpha(gold(), 0.16)).border_color(brass_line_mid()).text_color(gold_hi())
+            } else {
+                d.bg(alpha(ink2(), 0.65))
+                    .border_color(soft_line())
+                    .text_color(fog())
+                    .hover(|s| s.border_color(brass_line_mid()).text_color(snow_hi()))
+            }
+        })
+        .child(label.into())
+        .on_click(move |e, w, cx| {
+            crate::sound::play(crate::sound::Sound::Click);
+            click(e, w, cx);
+        })
+}
+
+/// 方案 A+ 暗金开关（自动接受 / 自动再来一局）。
+pub fn hex_switch(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool, click: Click) -> Stateful<Div> {
+    row()
+        .id(id.into())
+        .h(px(32.))
+        .px(px(6.))
+        .gap(px(9.))
+        .rounded(RADIUS_S)
+        .cursor_pointer()
+        .text_size(px(13.))
+        .whitespace_nowrap()
+        .text_color(if on { snow_hi() } else { fog() })
+        .hover(|s| s.text_color(snow_hi()))
+        .child(
+            row()
+                .w(px(32.))
+                .h(px(16.))
+                .p(px(2.))
+                .rounded_full()
+                .border_1()
+                .border_color(if on { alpha(gold(), 0.9) } else { alpha(snow_hi(), 0.18) })
+                .bg(if on { alpha(gold(), 0.24) } else { ink2().into() })
+                .when(on, |d| d.justify_end())
+                .child(div().size(px(10.)).rounded_full().bg(if on { gold_hi() } else { fog() })),
+        )
+        .child(label.into())
+        .on_click(move |e, w, cx| {
+            crate::sound::play(crate::sound::Sound::Click);
+            click(e, w, cx);
+        })
+}
+
+/// 角标状态标签（已拥有 / 缺英雄 / 限时折扣）。
+pub fn hex_badge(text: impl Into<SharedString>, tint: Rgba) -> Div {
+    div()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(RADIUS_S)
+        .bg(alpha(ink0(), 0.86))
+        .border_1()
+        .border_color(alpha(tint, 0.38))
+        .text_size(px(10.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(tint)
+        .child(text.into())
+}
+
+/// 暗金渐进进度条。
+pub fn hex_meter(value: f32) -> Div {
+    div().h(px(4.)).w_full().rounded(px(1.)).bg(alpha(snow_hi(), 0.09)).overflow_hidden().child(
+        div().h_full().w(relative(value.clamp(0., 1.))).bg(linear_gradient(
+            90.,
+            linear_color_stop(gold_soft(), 0.),
+            linear_color_stop(gold_hi(), 1.),
+        )),
+    )
+}
+
+/// 顶栏 34×34 暗金线框图标按钮。
+pub fn hex_icon_btn(
+    id: impl Into<ElementId>,
+    which: crate::icons::Icon,
+    name: impl Into<SharedString>,
+    highlight: Option<Rgba>,
+    click: Option<Click>,
+) -> Stateful<Div> {
+    let on = click.is_some();
+    let tint = highlight.unwrap_or(if on { fog() } else { mist() });
+    let base = row()
+        .id(id.into())
+        .occlude()
+        .flex_none()
+        .justify_center()
+        .size(px(34.))
+        .rounded(RADIUS_S)
+        .bg(alpha(ink2(), 0.78))
+        .border_1()
+        .border_color(highlight.map_or_else(soft_line, |c| alpha(c, 0.42)))
+        .child(crate::icons::icon(which, px(16.), tint));
+    let base = crate::icons::named(base, name);
+    match click {
+        Some(f) => {
+            base.cursor_pointer().hover(|s| s.bg(ink3()).border_color(brass_line_mid())).active(|s| s.opacity(0.82)).on_click(
+                move |e, w, cx| {
+                    crate::sound::play(crate::sound::Sound::Click);
+                    f(e, w, cx);
+                },
+            )
+        }
+        None => base.cursor_default(),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
