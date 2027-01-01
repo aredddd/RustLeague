@@ -1024,13 +1024,10 @@ impl Model {
     }
 
     /// 当前是否应启用 Windows 事件驱动毫秒级压制原生客户端窗口：
-    /// 仅在已连接、由我们接管、未让出且不在对局/游戏启动瞬间生效，绝不碰对局过程。
+    /// 接管期间一直接管窗口显示（选人末尾和进对局瞬间也不撤掉）：进对局时后台会重新拉起并显示官方界面，
+    /// 撤掉压制它就会直接弹到加载/游戏画面上。压制只做纯窗口隐藏，不关进程、不碰游戏本体。
     pub fn should_suppress_ux(&self) -> bool {
-        self.connected
-            && self.ux.mode == UxMode::Ours
-            && !self.ux.yielded
-            && !self.phase.in_game()
-            && self.zone() != Zone::HandsOff
+        self.connected && self.ux.mode == UxMode::Ours && !self.ux.yielded
     }
 
     /// 人在大厅、没有排队也没有对局，可以趁空做点不急的事。
@@ -1749,5 +1746,34 @@ mod tests {
             ..Default::default()
         });
         assert!(!m.has_runes());
+    }
+
+    #[test]
+    fn suppression_stays_on_through_champ_select_tail_and_game_entry() {
+        let mut m = super::Model::default();
+        m.connected = true;
+        m.phase_known = true;
+        m.ux.mode = super::UxMode::Ours;
+        for phase in [super::Phase::Lobby, super::Phase::ReadyCheck, super::Phase::ChampSelect] {
+            m.phase = phase;
+            assert!(m.should_suppress_ux());
+        }
+        // 选人末尾（GAME_STARTING）与进对局后后台会重新拉起官方界面，压制不能撤
+        m.phase = super::Phase::ChampSelect;
+        m.late = true;
+        assert!(m.should_suppress_ux());
+        for phase in [super::Phase::GameStart, super::Phase::InGame] {
+            m.phase = phase;
+            assert!(m.should_suppress_ux());
+        }
+        // 切回官方、让出或断线后立即停手
+        m.ux.yielded = true;
+        assert!(!m.should_suppress_ux());
+        m.ux.yielded = false;
+        m.ux.mode = super::UxMode::Official;
+        assert!(!m.should_suppress_ux());
+        m.ux.mode = super::UxMode::Ours;
+        m.connected = false;
+        assert!(!m.should_suppress_ux());
     }
 }

@@ -27,6 +27,7 @@ use crate::{
     store::Store,
     text,
     theme::*,
+    update::{State as UpdateState, Updater},
     widgets::*,
 };
 
@@ -72,6 +73,8 @@ pub struct Root {
     /// 探测到的本机免 WeGame 直接启动入口
     launcher: Option<crate::launcher::LaunchTarget>,
     launcher_probed: bool,
+    /// 自动更新器（无 Shell 上下文的测试/截图里为空）
+    updater: Option<Entity<Updater>>,
     lost: Option<gpui::Subscription>,
 }
 
@@ -107,6 +110,10 @@ impl Root {
             });
         })
         .detach();
+        let updater = crate::shell::updater(cx);
+        if let Some(u) = &updater {
+            cx.observe(u, |_this: &mut Self, _, cx| cx.notify()).detach();
+        }
         let mut root = Self {
             champ,
             crew: cx.new(|cx| Crew::new(store.clone(), insight.clone(), cx)),
@@ -126,6 +133,7 @@ impl Root {
             picking: false,
             launcher: None,
             launcher_probed: false,
+            updater,
             lost: None,
             store,
         };
@@ -362,6 +370,55 @@ impl Root {
             .into_any_element()
     }
 
+    fn update_banner(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let updater = self.updater.as_ref()?.clone();
+        let state = updater.read(cx).state().clone();
+        let (title, detail, actions) = match state {
+            UpdateState::Available(r) => (
+                format!("发现新版本 v{}", r.version),
+                format!("当前 v{}，点击“立即更新”会下载并自动重启客户端", env!("CARGO_PKG_VERSION")),
+                true,
+            ),
+            UpdateState::Downloading(v) => (format!("正在下载新版本 v{v}…"), "下载并校验需要一点时间，请稍候".to_string(), false),
+            UpdateState::Applying(v) => (format!("正在更新到 v{v}…"), "即将自动重启客户端".to_string(), false),
+            _ => return None,
+        };
+        let mut bar = row()
+            .flex_none()
+            .h(px(46.))
+            .px(EDGE)
+            .gap(px(12.))
+            .bg(alpha(ink1(), 0.92))
+            .border_b_1()
+            .border_color(alpha(gold(), 0.35))
+            .child(div().size(px(7.)).rounded_full().bg(gold()))
+            .child(bold(title, px(15.)).text_color(gold_hi()))
+            .child(div().text_size(px(13.)).text_color(fog()).truncate().child(detail))
+            .child(div().flex_1());
+        if actions {
+            let install = updater.clone();
+            let dismiss = updater;
+            bar = bar
+                .child(button(
+                    "update-install",
+                    "立即更新",
+                    Tone::Gold,
+                    Some(Box::new(move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut gpui::App| {
+                        install.update(cx, |u, cx| u.install(cx));
+                    })),
+                ))
+                .child(button(
+                    "update-dismiss",
+                    "忽略",
+                    Tone::Quiet,
+                    Some(Box::new(move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut gpui::App| {
+                        dismiss.update(cx, |u, cx| u.dismiss(cx));
+                    })),
+                ));
+        }
+        Some(bar.into_any_element())
+    }
+
     fn toasts(&self, selecting: Option<Fit>, above: f32, cx: &Context<Self>) -> impl IntoElement {
         let model = &self.store.read(cx).model;
         let place = col().absolute().gap(px(8.));
@@ -560,6 +617,7 @@ impl Render for Root {
             .text_size(size::BODY)
             .child(over(self.stage.clone()))
             .child(self.top_bar(home, window, cx))
+            .children(self.update_banner(cx))
             .child(div().flex_1().min_h_0().child(body))
             .when(live && self.store.read(cx).model.deal.is_some(), |d| d.child(self.deal.clone()))
             .when(ready, |d| d.child(self.ready.clone()))

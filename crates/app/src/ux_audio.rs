@@ -10,8 +10,8 @@ pub fn set_ux_muted(muted: bool) {
         Win32::{
             Foundation::CloseHandle,
             Media::Audio::{
-                IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
-                eConsole, eRender,
+                DEVICE_STATE_ACTIVE, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume,
+                MMDeviceEnumerator, eRender,
             },
             System::{
                 Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
@@ -49,18 +49,23 @@ pub fn set_ux_muted(muted: bool) {
         let com_init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         let result: windows::core::Result<()> = (|| {
             let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-            let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
-            let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
-            let sessions = manager.GetSessionEnumerator()?;
-            let count = sessions.GetCount()?;
-            for i in 0..count {
-                let Ok(ctrl) = sessions.GetSession(i) else { continue };
-                let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
-                let Ok(pid) = ctrl2.GetProcessId() else { continue };
-                if pids.contains(&pid)
-                    && let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>()
-                {
-                    let _ = vol.SetMute(muted, std::ptr::null());
+            // 遍历所有正在工作的播放设备，默认设备切换或输出到副设备时也不漏音
+            let devices = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+            let device_count = devices.GetCount()?;
+            for d in 0..device_count {
+                let Ok(device) = devices.Item(d) else { continue };
+                let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+                let Ok(sessions) = manager.GetSessionEnumerator() else { continue };
+                let Ok(count) = sessions.GetCount() else { continue };
+                for i in 0..count {
+                    let Ok(ctrl) = sessions.GetSession(i) else { continue };
+                    let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
+                    let Ok(pid) = ctrl2.GetProcessId() else { continue };
+                    if pids.contains(&pid)
+                        && let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>()
+                    {
+                        let _ = vol.SetMute(muted, std::ptr::null());
+                    }
                 }
             }
             Ok(())

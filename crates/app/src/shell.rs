@@ -18,6 +18,7 @@ use crate::{
     instance::SingleInstance,
     root::Root,
     store::{Store, WindowRequest},
+    update::Updater,
     ux_suppress::{RestoreMode, UxSuppressor},
     watchdog::Watchdog,
 };
@@ -25,6 +26,7 @@ use crate::{
 struct Shell {
     store: Entity<Store>,
     insight: Entity<Insight>,
+    updater: Option<Entity<Updater>>,
     dog: Watchdog,
     window: Option<WindowHandle<Root>>,
     /// 异步建窗进行中：防止短时间内多次 `Show` 打开多个窗口导致任务栏残留无法关闭的窗口
@@ -34,13 +36,16 @@ struct Shell {
     want_hidden: bool,
     /// 是否正在退出
     quitting: bool,
-    /// 上一次对原生客户端音频会话设定的静音状态，以及上一次看到的 ux_running
-    ux_audio_state: (bool, bool),
+    /// 上一次设定的原生客户端静音目标态
+    ux_audio_muted: bool,
+    /// 静音补扫任务的代次：目标态每切换一次就自增，旧任务看到代次不符即自行退出
+    ux_mute_gen: u64,
     /// Windows 事件驱动原生窗口毫秒级压制器（零 DLL 注入，100% 可逆还原）
     suppressor: UxSuppressor,
     /// 缩到托盘前的位置，回来时还在原处
     bounds: Option<WindowBounds>,
     tray: Option<TrayIcon>,
+    tray_update: Option<MenuItem>,
     instance: Option<SingleInstance>,
     _watch: Vec<Subscription>,
 }
@@ -55,6 +60,8 @@ enum QuitKind {
     OnlyRustLeague,
     /// 正常请求官方客户端后台与界面一同退出（仅对局外生效，不碰游戏本体）
     QuitAll,
+    /// 自动更新后重启：不恢复官方界面，由新进程接管
+    Restart,
 }
 
 enum TrayAction {
@@ -64,6 +71,8 @@ enum TrayAction {
     Keep(bool),
     /// 提示音开关
     Sound(bool),
+    /// 检查更新 / 安装已发现的新版本
+    UpdateClick,
     Quit(QuitKind),
 }
 
@@ -97,6 +106,7 @@ pub fn launch(source: Arc<dyn ProcessSource>, mock: Option<PathBuf>, instance: O
     });
     let store = cx.new(|cx| Store::new(engine, events, cx));
     let insight = cx.new(|cx| Insight::new(store.clone(), insights, updates, data.map(|d| d.join("auto.json")), cx));
+    let updater = cx.new(|cx| Updater::new(store.clone(), mock.is_none(), cx));
     if keep_file().exists() {
         crate::diag::line(format_args!("设置：官方界面只收起不关闭"));
         store.update(cx, |s, cx| s.act(Intent::KeepUx(true), cx));
@@ -112,7 +122,7 @@ pub fn launch(source: Arc<dyn ProcessSource>, mock: Option<PathBuf>, instance: O
                 let model = &store.read(cx).model;
                 // 对局中绝不让看门狗把官方界面拉回前台盖住游戏
                 let ours = matches!(model.ux.mode, UxMode::Ours | UxMode::GaveUp) && !model.phase.in_game();
-                let want_mute = model.connected && model.ux.mode == UxMode::Ours && !model.phase.in_game();
+                let want_mute = model.connected && model.ux.mode == UxMode::Ours && !model.ux.yielded;
                 let want_suppress = model.should_suppress_ux();
                 let restore_mode = if model.ux.mode == UxMode::Official
                     || (model.connected && !model.phase.in_game() && (model.ux.mode == UxMode::GaveUp || model.ux.yielded))
@@ -124,7 +134,7 @@ pub fn launch(source: Arc<dyn ProcessSource>, mock: Option<PathBuf>, instance: O
                 (ours, want_mute, model.ux_running, want_suppress, restore_mode)
             };
             watch_dog.set_ours(ours);
-            sync_ux_audio(want_mute, ux_running, cx);
+            sync_ux_audio(want_mute, cx);
             if cx.has_global::<Shell>() {
                 cx.global_mut::<Shell>().suppressor.sync(want_suppress, ux_running, restore_mode);
             }
@@ -141,59 +151,89 @@ pub fn launch(source: Arc<dyn ProcessSource>, mock: Option<PathBuf>, instance: O
         })
         .detach();
     }
-    let tray = tray(cx).inspect_err(|e| eprintln!("托盘图标创建失败：{e}")).ok();
+    let (tray, tray_update) = tray(cx).inspect_err(|e| eprintln!("托盘图标创建失败：{e}")).ok().unzip();
     cx.set_global(Shell {
         store,
         insight,
+        updater: Some(updater.clone()),
         dog,
         window: None,
         opening: false,
         pending_focus: false,
         want_hidden: false,
         quitting: false,
-        ux_audio_state: (false, false),
+        ux_audio_muted: false,
+        ux_mute_gen: 0,
         suppressor: UxSuppressor::spawn(),
         bounds: None,
         tray,
+        tray_update,
         instance,
         _watch: watch,
     });
+    cx.observe(&updater, |updater, cx| {
+        let (label, enabled) = (updater.read(cx).tray_label(), updater.read(cx).tray_enabled());
+        if let Some(item) = &cx.global::<Shell>().tray_update {
+            let _ = item.set_text(label);
+            item.set_enabled(enabled);
+        }
+    })
+    .detach();
     show(true, cx);
 }
 
-/// 同步原生客户端（`LeagueClientUx`）的 Windows 音量合成器静音态：
-/// 接管且原生界面进程在运行时静音（避免背景音重叠与 CEF 音调卡死循环），切回官方或退出时恢复。
-fn sync_ux_audio(want_mute: bool, ux_running: bool, cx: &mut App) {
+/// 界面层拿更新器实体（未初始化时为空）。
+pub(crate) fn updater(cx: &App) -> Option<Entity<Updater>> {
+    cx.try_global::<Shell>().and_then(|s| s.updater.clone())
+}
+
+/// 自动更新替换完 exe 后，以“重启”方式退出，让新进程接管。
+pub(crate) fn quit_for_update(cx: &mut App) {
+    if cx.has_global::<Shell>() {
+        quit(QuitKind::Restart, cx);
+    }
+}
+
+/// 同步原生客户端（`LeagueClientUx` / `LeagueClientUxRender`）的 Windows 音量合成器静音态：
+/// 接管期间（含选人、进对局和对局中）持续静音，切回官方、让出或退出时立即恢复。
+/// 官方客户端的音频会话常晚于进程启动几秒才由 CEF 创建，或被重建，所以只静音一次会漏音：
+/// 静音期间每 0.5 秒补扫一次，新出现的会话一露头就静音。
+fn sync_ux_audio(want_mute: bool, cx: &mut App) {
+    const TICK: Duration = Duration::from_millis(500);
     if !cx.has_global::<Shell>() {
         return;
     }
     let shell = cx.global_mut::<Shell>();
-    let target = (want_mute, ux_running);
-    if shell.ux_audio_state == target {
+    if shell.ux_audio_muted == want_mute {
         return;
     }
-    let prev_mute = shell.ux_audio_state.0;
-    shell.ux_audio_state = target;
-    let should_apply = (want_mute && ux_running) || (!want_mute && prev_mute);
-    if should_apply {
-        cx.background_spawn(async move {
-            crate::ux_audio::set_ux_muted(want_mute);
+    shell.ux_audio_muted = want_mute;
+    shell.ux_mute_gen = shell.ux_mute_gen.wrapping_add(1);
+    let epoch = shell.ux_mute_gen;
+    cx.background_spawn(async move {
+        crate::ux_audio::set_ux_muted(want_mute);
+    })
+    .detach();
+    if want_mute {
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                let keep = cx.update(|cx| {
+                    cx.has_global::<Shell>()
+                        && cx.global::<Shell>().ux_audio_muted
+                        && cx.global::<Shell>().ux_mute_gen == epoch
+                        && !cx.global::<Shell>().quitting
+                });
+                if !keep {
+                    break;
+                }
+                cx.background_spawn(async {
+                    crate::ux_audio::set_ux_muted(true);
+                })
+                .detach();
+            }
         })
         .detach();
-        // 冷重启时 LeagueClientUxRender.exe 的音频会话常晚于主进程 0.5~1.5 秒创建，补一次静音确保不漏音
-        if want_mute && ux_running {
-            cx.spawn(async move |cx| {
-                cx.background_executor().timer(Duration::from_millis(1_500)).await;
-                let still_muted = cx.update(|cx| cx.has_global::<Shell>() && cx.global::<Shell>().ux_audio_state == (true, true));
-                if still_muted {
-                    cx.background_spawn(async {
-                        crate::ux_audio::set_ux_muted(true);
-                    })
-                    .detach();
-                }
-            })
-            .detach();
-        }
     }
 }
 
@@ -433,6 +473,8 @@ fn quit(kind: QuitKind, cx: &mut App) {
     let shell = cx.global_mut::<Shell>();
     shell.quitting = true;
     shell.want_hidden = true;
+    shell.ux_audio_muted = false;
+    shell.ux_mute_gen = shell.ux_mute_gen.wrapping_add(1);
     shell.tray = None;
     shell.instance = None;
     let restore = match kind {
@@ -443,7 +485,7 @@ fn quit(kind: QuitKind, cx: &mut App) {
     shell.suppressor.shutdown(restore);
     let dog = shell.dog.clone();
     let store = shell.store.clone();
-    if matches!(kind, QuitKind::OnlyRustLeague | QuitKind::QuitAll) || in_game {
+    if matches!(kind, QuitKind::OnlyRustLeague | QuitKind::QuitAll | QuitKind::Restart) || in_game {
         dog.disarm();
     }
     if kind == QuitKind::QuitAll {
@@ -476,12 +518,13 @@ fn quit(kind: QuitKind, cx: &mut App) {
     }
 }
 
-fn tray(cx: &mut App) -> anyhow::Result<TrayIcon> {
+fn tray(cx: &mut App) -> anyhow::Result<(TrayIcon, MenuItem)> {
     let menu = Menu::new();
     let open = MenuItem::new("打开 RustLeague", true, None);
     let official = MenuItem::new("切回官方界面", true, None);
     let keep = CheckMenuItem::new("官方界面只收起不关闭", true, keep_file().exists(), None);
     let sound = CheckMenuItem::new("提示音", true, !crate::sound::muted(), None);
+    let update = MenuItem::new("检查更新", true, None);
     let quit_restore = MenuItem::new("退出并恢复官方界面", true, None);
     let quit_only = MenuItem::new("仅退出 RustLeague", true, None);
     let quit_all = MenuItem::new("退出全部（含官方客户端）", true, None);
@@ -491,6 +534,8 @@ fn tray(cx: &mut App) -> anyhow::Result<TrayIcon> {
         &keep,
         &sound,
         &PredefinedMenuItem::separator(),
+        &update,
+        &PredefinedMenuItem::separator(),
         &quit_restore,
         &quit_only,
         &quit_all,
@@ -498,11 +543,12 @@ fn tray(cx: &mut App) -> anyhow::Result<TrayIcon> {
 
     let (tx, rx) = async_channel::unbounded();
     let from_menu = tx.clone();
-    let (open, official, keep_id, sound_id, quit_restore, quit_only, quit_all) = (
+    let (open, official, keep_id, sound_id, update_id, quit_restore, quit_only, quit_all) = (
         open.id().clone(),
         official.id().clone(),
         keep.id().clone(),
         sound.id().clone(),
+        update.id().clone(),
         quit_restore.id().clone(),
         quit_only.id().clone(),
         quit_all.id().clone(),
@@ -514,6 +560,7 @@ fn tray(cx: &mut App) -> anyhow::Result<TrayIcon> {
             id if id == quit_restore => TrayAction::Quit(QuitKind::RestoreOfficial),
             id if id == quit_only => TrayAction::Quit(QuitKind::OnlyRustLeague),
             id if id == quit_all => TrayAction::Quit(QuitKind::QuitAll),
+            id if id == update_id => TrayAction::UpdateClick,
             // 点一下就反过来，以文件为准，不依赖菜单自己的勾选状态
             id if id == keep_id => TrayAction::Keep(!keep_file().exists()),
             id if id == sound_id => TrayAction::Sound(crate::sound::muted()),
@@ -548,17 +595,25 @@ fn tray(cx: &mut App) -> anyhow::Result<TrayIcon> {
                     let store = cx.global::<Shell>().store.clone();
                     store.update(cx, |s, cx| s.act(Intent::HandBack, cx));
                 }
+                TrayAction::UpdateClick => {
+                    if let Some(updater) = cx.global::<Shell>().updater.clone() {
+                        updater.update(cx, |u, cx| u.trigger(cx));
+                    }
+                }
                 TrayAction::Quit(kind) => quit(kind, cx),
             });
         }
     })
     .detach();
-    Ok(TrayIconBuilder::new()
-        .with_tooltip("RustLeague")
-        .with_menu(Box::new(menu))
-        .with_menu_on_left_click(false)
-        .with_icon(icon()?)
-        .build()?)
+    Ok((
+        TrayIconBuilder::new()
+            .with_tooltip("RustLeague")
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
+            .with_icon(icon()?)
+            .build()?,
+        update,
+    ))
 }
 
 /// 取 exe 里的 1 号图标，尺寸由系统按缩放比例挑。
@@ -621,16 +676,19 @@ mod tests {
             cx.set_global(Shell {
                 store,
                 insight,
+                updater: None,
                 dog: Watchdog::default(),
                 window: None,
                 opening: false,
                 pending_focus: false,
                 want_hidden: false,
                 quitting: false,
-                ux_audio_state: (false, false),
+                ux_audio_muted: false,
+                ux_mute_gen: 0,
                 suppressor: UxSuppressor::noop(),
                 bounds: None,
                 tray: None,
+                tray_update: None,
                 instance: None,
                 _watch: Vec::new(),
             });

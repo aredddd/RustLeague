@@ -36,6 +36,7 @@ pub mod text;
 pub mod theme;
 pub mod ticker;
 pub mod trace;
+pub mod update;
 pub mod ux_audio;
 pub mod ux_suppress;
 pub mod watchdog;
