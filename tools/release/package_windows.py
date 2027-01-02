@@ -115,10 +115,13 @@ def build_check_words(raw_values: list[str]) -> list[str]:
 
 def create_zip_from_root(root_dir: pathlib.Path, zip_path: pathlib.Path) -> None:
     zip_path.parent.mkdir(parents=True, exist_ok=True)
+    files = sorted(
+        (file_path for file_path in root_dir.rglob("*") if file_path.is_file()),
+        key=lambda p: p.relative_to(root_dir).as_posix(),
+    )
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for file_path in sorted(root_dir.rglob("*")):
-            if file_path.is_file():
-                zf.write(file_path, file_path.relative_to(root_dir).as_posix())
+        for file_path in files:
+            zf.write(file_path, file_path.relative_to(root_dir).as_posix())
 
 
 def sha256_file(path: pathlib.Path) -> str:
