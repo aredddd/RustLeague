@@ -298,6 +298,8 @@ mod imp {
             let _ =
                 SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
             let _ = ShowWindowAsync(hwnd, SW_HIDE);
+            // 原生客户端弹窗瞬间可能顺带拉起新音频会话，限流通过后再顺手补扫一次避免漏音
+            let _ = std::thread::Builder::new().name("ux-mute-nudge".into()).spawn(crate::ux_audio::rescan_ux_muted);
 
             // 仅当原生客户端刚从 RustLeague 手里抢走焦点时温和还回；用户在看浏览器等其他软件时不打扰
             if restore_rustleague_fg {

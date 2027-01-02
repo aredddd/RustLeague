@@ -15,7 +15,7 @@ use smallvec::smallvec;
 
 use crate::{
     diag, frames,
-    sound::{self, Sound},
+    sound::{self, BgmScene, Sound},
     trace,
 };
 
@@ -227,6 +227,18 @@ impl Store {
                     if self.model.ux.mode != ux {
                         diag::line(format_args!("界面归属 {ux:?} -> {:?}", self.model.ux.mode));
                     }
+                    let bgm_scene = if !self.model.connected
+                        || self.model.me.is_none()
+                        || self.model.phase.in_game()
+                        || self.model.phase == Phase::Reconnect
+                    {
+                        BgmScene::Off
+                    } else if self.model.board.is_some() || self.model.phase == Phase::ChampSelect {
+                        BgmScene::ChampSelect
+                    } else {
+                        BgmScene::Lobby
+                    };
+                    sound::sync_bgm(bgm_scene);
                     self.run(effects, cx);
                 }
             }
@@ -612,6 +624,7 @@ impl Store {
     }
 
     pub fn shutdown(&self) {
+        sound::sync_bgm(BgmScene::Off);
         self.engine.send(Command::Shutdown);
     }
 

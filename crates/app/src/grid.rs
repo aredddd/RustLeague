@@ -1,12 +1,16 @@
 //! 选人时的英雄格子。单独成一个视图：选人期间后台每秒推送好几次，和格子有关的内容没变就不重画它。
 //! 它必须和选人页并排放在外壳里：上层视图重画时，里面的缓存一律失效。
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use flow::{Board, Intent, Stage};
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, IntoElement, Render, UniformListScrollHandle, Window, div,
-    prelude::*, px, relative, uniform_list,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, IntoElement, MouseButton, Render, UniformListScrollHandle, Window,
+    div, prelude::*, px, relative, uniform_list,
 };
 use insights::Lane;
 
@@ -32,6 +36,10 @@ pub struct Grid {
     /// 按拼音排好的全部英雄
     index: Vec<Entry>,
     lane: Option<Lane>,
+    /// 持久化到 favorites.json 的常用英雄收藏
+    favorites: BTreeSet<i64>,
+    /// 是否只看收藏的常用英雄（可与分路筛选叠加）
+    only_favorites: bool,
     scroll: UniformListScrollHandle,
     /// 上次画的时候，和格子有关的全部内容
     seen: Vec<i64>,
@@ -45,8 +53,9 @@ impl Grid {
             if this.index.is_empty() && !model.champions.is_empty() {
                 this.index = search::index(model.champions.values());
             }
-            if model.board.is_none() && (this.lane.is_some() || !this.query.is_empty()) {
+            if model.board.is_none() && (this.lane.is_some() || this.only_favorites || !this.query.is_empty()) {
                 this.lane = None;
+                this.only_favorites = false;
                 this.search.update(cx, |s, cx| s.set_text("", cx));
             }
             let now = this.print(cx);
@@ -75,15 +84,29 @@ impl Grid {
             }
         })
         .detach();
+        let favorites = load_favorites();
         Self {
             store,
             search,
             query: String::new(),
             index: vec![],
             lane: None,
+            favorites,
+            only_favorites: false,
             scroll: UniformListScrollHandle::new(),
             seen: vec![],
         }
+    }
+
+    fn toggle_favorite(&mut self, id: i64, cx: &mut Context<Self>) {
+        if id <= 0 {
+            return;
+        }
+        if !self.favorites.remove(&id) {
+            self.favorites.insert(id);
+        }
+        save_favorites(&self.favorites);
+        cx.notify();
     }
 
     pub fn search_focus(&self, cx: &App) -> FocusHandle {
@@ -106,6 +129,8 @@ impl Grid {
             board.banning() as i64,
             board.hover_target.is_some() as i64,
             model.lanes.len() as i64,
+            self.only_favorites as i64,
+            self.favorites.len() as i64,
         ];
         out.extend(self.index.iter().map(|e| {
             let id = e.id;
@@ -125,7 +150,16 @@ impl Grid {
         let here = |id: i64| {
             self.lane.is_none_or(|l| model.lanes.get(&id).is_some_and(|all| all.iter().any(|x| Lane::parse(x) == Some(l))))
         };
-        self.index.iter().filter(|e| model.offered(e.id) && here(e.id) && e.matches(&self.query)).map(|e| e.id).collect()
+        self.index
+            .iter()
+            .filter(|e| {
+                model.offered(e.id)
+                    && (!self.only_favorites || self.favorites.contains(&e.id))
+                    && here(e.id)
+                    && e.matches(&self.query)
+            })
+            .map(|e| e.id)
+            .collect()
     }
 
     /// 和官方一样：从眼前这些能选的里随便挑一个点上，锁不锁由用户自己决定。
@@ -142,7 +176,30 @@ impl Grid {
     fn header(&self, fit: Fit, focused: bool, cx: &mut Context<Self>) -> gpui::Div {
         let known = !self.store.read(cx).model.lanes.is_empty();
         let side = fit.p(44.).max(px(40.));
-        let lanes = row().gap(fit.p(6.)).when(known, |d| {
+        let fav_on = self.only_favorites;
+        let fav_btn = named(
+            row()
+                .id("lane-favorites")
+                .h(side)
+                .px(fit.p(10.))
+                .gap(fit.p(4.))
+                .justify_center()
+                .rounded(fit.p(8.))
+                .cursor_pointer()
+                .when(fav_on, |d| d.bg(ink3()))
+                .hover(|s| s.bg(ink2()))
+                .text_size(fit.p(13.5))
+                .text_color(if fav_on { gold_hi() } else { fog() })
+                .child("★")
+                .child("常用")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.only_favorites = !this.only_favorites;
+                    this.to_top();
+                    cx.notify();
+                })),
+            "常用英雄",
+        );
+        let lanes = row().gap(fit.p(6.)).child(fav_btn).when(known, |d| {
             d.children(Lane::ALL.map(|which| {
                 let on = self.lane == Some(which);
                 let button = row()
@@ -202,13 +259,40 @@ impl Grid {
         let wanted = board.is_some_and(|b| b.wanted_by_ally(id)) && !taken;
         let can = model.can_pick(id);
         let ring = if board.is_some_and(|b| b.stage == Stage::MyBan) { foe() } else { gold() };
+        let fav = self.favorites.contains(&id);
         let click = self.store.clone();
+        let this_fav = cx.entity();
+        let this_right = cx.entity();
         base.when(can, |d| d.cursor_pointer().on_click(move |_, _, cx| click.update(cx, |s, cx| s.act(Intent::Hover(id), cx))))
+            .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                cx.stop_propagation();
+                this_right.update(cx, |this, cx| this.toggle_favorite(id, cx));
+            })
             .child(
                 frame(alpha(ring, if selected { 1. } else { 0. }))
                     .when(can && !selected, |d| d.group_hover("cell", |s| s.border_color(snow())))
                     .child(face(store, id, side, fit.p(9.)).when(!can, |d| d.opacity(0.25)))
                     .when(banned, |d| d.child(strike(side)))
+                    .child(
+                        div()
+                            .id(("fav-star", id as u64))
+                            .absolute()
+                            .top(fit.p(2.))
+                            .right(fit.p(3.))
+                            .px(fit.p(3.))
+                            .rounded(px(4.))
+                            .bg(alpha(ink0(), if fav { 0.72 } else { 0.55 }))
+                            .text_size(fit.p(12.))
+                            .line_height(fit.p(15.))
+                            .text_color(if fav { gold_hi() } else { mist() })
+                            .when(!fav, |d| d.invisible().group_hover("cell", |s| s.visible()))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                cx.stop_propagation();
+                                this_fav.update(cx, |this, cx| this.toggle_favorite(id, cx));
+                            })
+                            .child("★"),
+                    )
                     .when(wanted, |d| {
                         d.child(flat(
                             div()
@@ -275,5 +359,50 @@ impl Render for Grid {
             .into_any_element()
         };
         col().size_full().gap(fit.p(10.)).child(header).child(body)
+    }
+}
+
+fn favorites_file() -> PathBuf {
+    crate::diag::path().with_file_name(crate::diag::FAVORITES)
+}
+
+fn load_favorites() -> BTreeSet<i64> {
+    if cfg!(test) || cfg!(feature = "shots") {
+        return BTreeSet::new();
+    }
+    load_favorites_from(&favorites_file())
+}
+
+fn save_favorites(set: &BTreeSet<i64>) {
+    if cfg!(test) || cfg!(feature = "shots") {
+        return;
+    }
+    save_favorites_to(&favorites_file(), set);
+}
+
+fn load_favorites_from(path: &Path) -> BTreeSet<i64> {
+    std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<BTreeSet<i64>>(&bytes).ok()).unwrap_or_default()
+}
+
+fn save_favorites_to(path: &Path, set: &BTreeSet<i64>) {
+    if let Ok(text) = serde_json::to_string(set) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn favorites_round_trip_to_json_file() {
+        let file = std::env::temp_dir().join(format!("rustleague-fav-{}.json", std::process::id()));
+        let mut set = BTreeSet::new();
+        set.insert(157);
+        set.insert(64);
+        save_favorites_to(&file, &set);
+        let loaded = load_favorites_from(&file);
+        assert_eq!(loaded, set);
+        let _ = std::fs::remove_file(&file);
     }
 }

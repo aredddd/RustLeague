@@ -27,6 +27,18 @@ pub const KEEP: &str = "keep-official-ui";
 pub const MUTE: &str = "mute-sound";
 /// 用户开启“自动领取无多选歧义的任务与活动奖励”的标记文件。
 pub const AUTO_CLAIM: &str = "auto-claim-rewards";
+/// 用户开启“启动时自动拉起客户端”的标记文件。
+pub const AUTO_LAUNCH: &str = "auto-launch-client";
+/// 用户上次选择的快捷启动方式（wegame / tcls / riot）。
+pub const LAUNCH_PREF: &str = "launch-pref.txt";
+/// 用户开启“大厅 / 排位背景音乐”的标记文件。
+pub const BGM_ENABLED: &str = "bgm-enabled";
+/// 自定义背景音乐目录（放入 lobby.wav / champ_select.wav 等）。
+pub const BGM_DIR: &str = "bgm";
+/// 选人界面只看已拥有皮肤的偏好标记文件。
+pub const OWNED_SKINS_ONLY: &str = "owned-skins-only";
+/// 选人界面常用英雄收藏列表。
+pub const FAVORITES: &str = "favorites.json";
 /// 大厅隐藏模式清单。
 pub const HIDDEN_MODES: &str = "hidden-modes.json";
 /// 上次检测到的客户端目录，用于免 WeGame 直接启动。

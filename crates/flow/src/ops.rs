@@ -52,6 +52,10 @@ pub enum OpKey {
     SwitchTeams,
     QuitClient,
     TftCosmetic(crate::TftSlot),
+    ReplayDownload(i64),
+    ReplayWatch(i64),
+    VoiceMic,
+    VoiceSpeaker,
 }
 
 impl OpKey {
@@ -99,6 +103,10 @@ impl OpKey {
             OpKey::SwitchTeams => "更换队伍",
             OpKey::QuitClient => "退出官方客户端",
             OpKey::TftCosmetic(slot) => slot.op_label(),
+            OpKey::ReplayDownload(_) => "下载回放",
+            OpKey::ReplayWatch(_) => "观看回放",
+            OpKey::VoiceMic => "切换麦克风",
+            OpKey::VoiceSpeaker => "切换语音静音",
         }
     }
 }

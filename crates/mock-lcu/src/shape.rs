@@ -119,6 +119,8 @@ const EOG_REPORT: Shape = Object(&[
     ("categories", List(&Text)),
     ("comment", Text),
 ]);
+const REPLAY_CTX: Shape = Object(&[("componentType", Text)]);
+const VOICE_MUTE: Shape = Object(&[("isMuted", Flag), ("isTransmitMuted", Flag)]);
 const LOADOUT_SLOT: Shape = Object(&[("itemId", I32), ("inventoryType", Text), ("contentId", Text)]);
 const TFT_LOADOUT: Shape = Object(&[
     ("id", Text),
@@ -136,6 +138,8 @@ fn expected(method: &str, path: &str) -> Option<Shape> {
         ("POST", ["lol-chat", "v1", "friend-requests"]) => FRIEND_REQUEST,
         ("POST", ["lol-honor-v2", "v1", "honor-player"]) => HONOR,
         ("POST", ["lol-player-report-sender", "v1", "end-of-game-reports"]) => EOG_REPORT,
+        ("POST", ["lol-replays", "v1", "rofls", _, "download" | "watch"]) => REPLAY_CTX,
+        ("PUT", ["lol-voice", "v1", "sessions", _]) | ("PUT", ["lol-voice", "v1", "settings"]) => VOICE_MUTE,
         ("POST", ["lol-lobby", "v2", "lobby"]) => LOBBY,
         ("POST", ["lol-lobby", "v1", "lobby", "custom", "bots"]) => BOT,
         ("PUT", ["lol-lobby", "v2", "lobby", "members", "localMember", "position-preferences"]) => POSITIONS,

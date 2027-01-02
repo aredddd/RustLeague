@@ -67,11 +67,15 @@ pub mod uri {
     pub const ITEMS: &str = "/lol-game-data/assets/v1/items.json";
     pub const GAME: &str = "/lol-match-history/v1/games/";
     pub const SUMMONER: &str = "/lol-summoner/v1/summoners/";
+    pub const REPLAY_METADATA_PREFIX: &str = "/lol-replays/v1/metadata/";
+    pub const REPLAY_ROFLS_PREFIX: &str = "/lol-replays/v1/rofls/";
+    pub const VOICE_SESSIONS: &str = "/lol-voice/v1/sessions";
+    pub const VOICE_SETTINGS: &str = "/lol-voice/v1/settings";
 }
 
 /// 事件流里只解析这些前缀，其余直接丢弃。
 pub fn wanted(u: &str) -> bool {
-    const PREFIXES: [&str; 17] = [
+    const PREFIXES: [&str; 19] = [
         uri::PHASE,
         uri::ME,
         uri::LOBBY,
@@ -87,10 +91,12 @@ pub fn wanted(u: &str) -> bool {
         uri::EOG,
         uri::HONOR_STEP,
         uri::HONOR_PREFIX,
+        uri::REPLAY_METADATA_PREFIX,
+        uri::VOICE_SESSIONS,
         tft::uri::LOADOUTS_PREFIX,
         tft::uri::SELECTION_PREFIX,
     ];
-    const EXACT: [&str; 14] = [
+    const EXACT: [&str; 15] = [
         uri::SESSION,
         uri::CARDS,
         uri::UX_REQUEST,
@@ -100,6 +106,7 @@ pub fn wanted(u: &str) -> bool {
         uri::PAGES,
         uri::PERK_INVENTORY,
         uri::QUEUES,
+        uri::VOICE_SETTINGS,
         goods::uri::LOOT,
         goods::uri::MISSIONS,
         goods::uri::GRANTS_PUSH,
@@ -286,6 +293,16 @@ pub enum Intent {
         slot: TftSlot,
         item_id: i64,
     },
+    /// 查询单局回放元数据
+    LoadReplay(i64),
+    /// 下载单局回放
+    DownloadReplay(i64),
+    /// 观看已下载回放
+    WatchReplay(i64),
+    /// 切换队内语音麦克风静音
+    SetVoiceMicMuted(bool),
+    /// 切换队内语音扬声器静音
+    SetVoiceSpeakerMuted(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -408,6 +425,14 @@ pub struct Model {
     pub history: Option<Vec<Game>>,
     pub history_error: Option<String>,
     pub games: HashMap<i64, Game>,
+    pub replays: HashMap<i64, ReplayMetadata>,
+    pub voice_session_id: Option<String>,
+    pub voice_active: bool,
+    pub voice_available: bool,
+    pub voice_mic_muted: bool,
+    pub voice_speaker_muted: bool,
+    pub voice_participants: usize,
+    pending_voice: Option<(u64, bool, bool, bool)>,
     pub summoners: HashMap<i64, Summoner>,
 
     pub champions: HashMap<i64, Champion>,
@@ -498,6 +523,8 @@ impl Model {
                     uri::CUSTOM_QUEUES_NON_DEFAULT,
                     uri::EOG,
                     uri::LANES,
+                    uri::VOICE_SESSIONS,
+                    uri::VOICE_SETTINGS,
                 ] {
                     self.fetch(u, &mut fx);
                 }
@@ -678,6 +705,9 @@ impl Model {
                 self.need_summoners(&ids, fx);
                 self.ensure_tft(fx);
                 self.fetch_room(fx);
+                if self.lobby.is_some() {
+                    self.fetch(uri::VOICE_SESSIONS, fx);
+                }
             }
             uri::INVITES => {
                 let had = self.invites.len();
@@ -783,6 +813,16 @@ impl Model {
             uri::ITEMS => self.items = by_id(data, |i: &Item| i.id),
             uri::LANES => self.lanes = lanes(data),
             uri::STYLES => self.styles = self.take::<PerkStyles>(data, now).unwrap_or_default().styles,
+            uri::VOICE_SESSIONS => self.apply_voice_sessions(data.as_ref()),
+            uri::VOICE_SETTINGS => {
+                if let Some(s) = data.and_then(|d| parse::<VoiceSettings>(d).ok()) {
+                    self.voice_available = true;
+                    if !self.voice_active {
+                        self.voice_speaker_muted = s.is_muted;
+                        self.voice_mic_muted = s.is_transmit_muted;
+                    }
+                }
+            }
             _ => self.child_resource(u, data, now, fx),
         }
     }
@@ -822,6 +862,33 @@ impl Model {
         } else if u.starts_with(uri::GAME) {
             if let Some(game) = self.take::<Game>(data, now) {
                 self.games.insert(game.game_id, game);
+            }
+        } else if let Some(rest) = u.strip_prefix(uri::REPLAY_METADATA_PREFIX) {
+            if let Ok(game_id) = rest.trim_matches('/').parse::<i64>() {
+                if let Some(mut meta) = data.and_then(|d| parse::<ReplayMetadata>(d).ok()) {
+                    if meta.game_id == 0 {
+                        meta.game_id = game_id;
+                    }
+                    self.replays.insert(game_id, meta);
+                } else {
+                    self.replays.remove(&game_id);
+                }
+            }
+        } else if let Some(rest) = child(u, uri::VOICE_SESSIONS) {
+            let sid = unescape(rest.split('/').next().unwrap_or_default());
+            match data.and_then(|d| parse::<VoiceSession>(d).ok()) {
+                Some(mut s) => {
+                    if s.id.is_empty() {
+                        s.id = sid;
+                    }
+                    self.apply_voice_session(s);
+                }
+                None if self.voice_session_id.as_deref() == Some(sid.as_str()) => {
+                    self.voice_session_id = None;
+                    self.voice_active = false;
+                    self.voice_participants = 0;
+                }
+                None => {}
             }
         } else if u.starts_with(uri::SUMMONER)
             && let Some(s) = data.and_then(|d| parse::<Summoner>(d).ok())
@@ -1205,6 +1272,14 @@ impl Model {
         self.claim_claimed = 0;
         self.claim_failed.clear();
         self.claim_auto_booted = false;
+        self.replays.clear();
+        self.voice_session_id = None;
+        self.voice_active = false;
+        self.voice_available = false;
+        self.voice_mic_muted = false;
+        self.voice_speaker_muted = false;
+        self.voice_participants = 0;
+        self.pending_voice = None;
         self.ops = Ops::default();
         self.revs.clear();
         self.ux.offline();
@@ -1548,6 +1623,35 @@ impl Model {
             Intent::Commit => self.deal_commit(now, f),
             Intent::CloseDeal => self.deal_close(f),
             Intent::EquipTft { slot, item_id } => self.equip_tft(slot, item_id, now, f),
+            Intent::LoadReplay(game_id) => {
+                if self.connected && game_id > 0 {
+                    self.fetch(&format!("{}{game_id}", uri::REPLAY_METADATA_PREFIX), f);
+                }
+            }
+            Intent::DownloadReplay(game_id) => {
+                if game_id > 0 {
+                    self.post(
+                        OpKey::ReplayDownload(game_id),
+                        &format!("{}{game_id}/download", uri::REPLAY_ROFLS_PREFIX),
+                        Some(json!({ "componentType": "match-history" })),
+                        now,
+                        f,
+                    );
+                }
+            }
+            Intent::WatchReplay(game_id) => {
+                if game_id > 0 {
+                    self.post(
+                        OpKey::ReplayWatch(game_id),
+                        &format!("{}{game_id}/watch", uri::REPLAY_ROFLS_PREFIX),
+                        Some(json!({ "componentType": "match-history" })),
+                        now,
+                        f,
+                    );
+                }
+            }
+            Intent::SetVoiceMicMuted(muted) => self.send_voice_mute(true, muted, false, now, f),
+            Intent::SetVoiceSpeakerMuted(muted) => self.send_voice_mute(false, muted, false, now, f),
         }
         fx
     }
@@ -1967,6 +2071,7 @@ impl Model {
         let Some((key, state)) = self.ops.finish(op, result.as_ref().map(drop), now) else { return };
         let pending_create = self.pending_create.take_if(|p| p.op == op);
         let pending_postgame = self.pending_postgame.take_if(|(id, _)| *id == op).map(|(_, step)| step);
+        let pending_voice = self.pending_voice.take_if(|(id, ..)| *id == op);
         match state {
             OpState::Checking { .. } => {
                 self.error(format!("{}：没有收到结果，正在核对…", key.label()), now);
@@ -2027,6 +2132,15 @@ impl Model {
                     && status_code.is_some()
                     && pending_postgame.is_some()
                     && self.retry_exit_postgame(pending_postgame.unwrap(), now, fx) => {}
+            // 队内语音 PUT /sessions/{id} 在部分版本返回 404/405 时降级到 /settings
+            OpState::Failed(_)
+                if matches!(key, OpKey::VoiceMic | OpKey::VoiceSpeaker)
+                    && matches!(status_code, Some(404 | 405))
+                    && pending_voice.is_some_and(|(_, _, _, used_session)| used_session) =>
+            {
+                let (_, is_mic, target_muted, _) = pending_voice.expect("已检查存在");
+                self.send_voice_mute(is_mic, target_muted, true, now, fx);
+            }
             OpState::Failed(why) => {
                 let text = if key == OpKey::CreateLobby {
                     let is_custom = pending_create.as_ref().is_some_and(|p| !matches!(p.intent, Intent::CreateQueue(_)));
@@ -2083,6 +2197,29 @@ impl Model {
                 }
                 OpKey::TftCosmetic(_) => {
                     self.tft_sent(op, true, now, fx);
+                }
+                OpKey::ReplayDownload(game_id) => {
+                    self.replays.entry(game_id).or_insert_with(|| ReplayMetadata {
+                        game_id,
+                        state: "downloading".into(),
+                        download_progress: 0,
+                    });
+                    self.fetch(&format!("{}{game_id}", uri::REPLAY_METADATA_PREFIX), fx);
+                }
+                OpKey::ReplayWatch(_) => {
+                    self.toast(ToastKind::Info, "正在打开回放".into(), now);
+                }
+                OpKey::VoiceMic | OpKey::VoiceSpeaker => {
+                    if let Some((_, is_mic, muted, _)) = pending_voice {
+                        self.voice_available = true;
+                        if is_mic {
+                            self.voice_mic_muted = muted;
+                        } else {
+                            self.voice_speaker_muted = muted;
+                        }
+                    }
+                    self.fetch(uri::VOICE_SESSIONS, fx);
+                    self.fetch(uri::VOICE_SETTINGS, fx);
                 }
                 OpKey::ExitPostgame => match pending_postgame {
                     Some(PostgameStep::SkipPreEog | PostgameStep::CompleteHonor)
@@ -2256,6 +2393,67 @@ impl Model {
 
     pub fn current_page(&self) -> Option<&PerkPage> {
         self.pages.iter().find(|p| p.current)
+    }
+
+    fn apply_voice_sessions(&mut self, data: Option<&Value>) {
+        let Some(data) = data else {
+            self.voice_session_id = None;
+            self.voice_active = false;
+            self.voice_participants = 0;
+            return;
+        };
+        self.voice_available = true;
+        let list: Vec<VoiceSession> = if let Some(arr) = data.as_array() {
+            arr.iter().filter_map(|v| parse::<VoiceSession>(v.clone()).ok()).collect()
+        } else if let Some(map) = data.as_object() {
+            map.iter()
+                .filter_map(|(k, v)| {
+                    let mut s = parse::<VoiceSession>(v.clone()).ok()?;
+                    if s.id.is_empty() {
+                        s.id = k.clone();
+                    }
+                    Some(s)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let active = list
+            .into_iter()
+            .find(|s| matches!(s.status.as_str(), "connected" | "active" | "onHold") || !s.participants.is_empty());
+        match active {
+            Some(s) => self.apply_voice_session(s),
+            None => {
+                self.voice_session_id = None;
+                self.voice_active = false;
+                self.voice_participants = 0;
+            }
+        }
+    }
+
+    fn apply_voice_session(&mut self, s: VoiceSession) {
+        self.voice_available = true;
+        let live = !matches!(s.status.as_str(), "disconnected" | "ended");
+        self.voice_session_id = live.then_some(s.id).filter(|id| !id.is_empty());
+        self.voice_active = live && self.voice_session_id.is_some();
+        self.voice_speaker_muted = s.is_muted;
+        self.voice_mic_muted = s.is_transmit_muted;
+        self.voice_participants = s.participants.len();
+    }
+
+    fn send_voice_mute(&mut self, is_mic: bool, muted: bool, force_settings: bool, now: Millis, fx: &mut Effects) {
+        let key = if is_mic { OpKey::VoiceMic } else { OpKey::VoiceSpeaker };
+        let (mic, speaker) = if is_mic { (muted, self.voice_speaker_muted) } else { (self.voice_mic_muted, muted) };
+        let body = json!({ "isMuted": speaker, "isTransmitMuted": mic });
+        let (path, used_session) = match self.voice_session_id.as_deref().filter(|_| !force_settings) {
+            Some(id) => (format!("{}/{id}", uri::VOICE_SESSIONS), true),
+            None => (uri::VOICE_SETTINGS.to_string(), false),
+        };
+        let before = fx.len();
+        self.request(key, Method::Put, &path, Some(body), now, fx);
+        if let Some(Effect::Send { op, .. }) = fx.get(before) {
+            self.pending_voice = Some((*op, is_mic, muted, used_session));
+        }
     }
 }
 

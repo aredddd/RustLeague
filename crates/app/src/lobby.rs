@@ -94,6 +94,8 @@ pub struct LobbyView {
     lobby_chat: Entity<ChatBox>,
     /// 是否展开大厅队内聊天抽屉
     chat_open: bool,
+    /// 房间内左侧模式栏是否折叠
+    rail_collapsed: bool,
     timer: Entity<Ticker>,
     penalty: Entity<Ticker>,
 }
@@ -153,6 +155,7 @@ impl LobbyView {
             tft_picker: None,
             lobby_chat,
             chat_open: false,
+            rail_collapsed: false,
             timer,
             penalty,
         }
@@ -209,9 +212,263 @@ impl LobbyView {
         }))
     }
 
-    fn modes(&self, cx: &Context<Self>) -> AnyElement {
-        let store = self.store.read(cx);
-        let model = &store.model;
+    /// 左侧分域模式目录：未进房间时选中预览（再点建房），已在房间内时 1 次点击直接切换模式。
+    #[allow(clippy::too_many_arguments)]
+    fn mode_rail(
+        &self,
+        width: Pixels,
+        queues: &[&Queue],
+        active_queue: Option<i64>,
+        active_custom: Option<&'static str>,
+        in_party: bool,
+        disabled: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let model = &self.store.read(cx).model;
+        let can_hide = !in_party && queues.len() > 1;
+        let open = |intent: Intent| (!disabled).then(|| self.act(intent));
+        let sections: Vec<(Realm, Vec<&Queue>)> = [Realm::Rift, Realm::Aram, Realm::Tft, Realm::Other]
+            .into_iter()
+            .filter_map(|realm| {
+                let list: Vec<&Queue> = queues.iter().copied().filter(|q| Realm::of(q) == realm).collect();
+                (!list.is_empty()).then_some((realm, list))
+            })
+            .collect();
+        let px_pad = if in_party { px(10.) } else { px(14.) };
+        let practice_on = active_custom == Some("practice");
+        col()
+            .w(width)
+            .h_full()
+            .flex_none()
+            .bg(linear_gradient(180., linear_color_stop(ink1(), 0.), linear_color_stop(rgb(0x070b12), 1.)))
+            .border_r_1()
+            .border_color(brass_line())
+            .when(in_party, |d| {
+                d.child(
+                    row()
+                        .flex_none()
+                        .h(px(34.))
+                        .px(px(12.))
+                        .border_b_1()
+                        .border_color(soft_line())
+                        .child(diamond(px(4.), alpha(gold(), 0.85)))
+                        .child(bold("模式切换", px(11.5)).pl(px(6.)).text_color(fog()).flex_1())
+                        .child(named(
+                            row()
+                                .id("rail-collapse")
+                                .size(px(22.))
+                                .justify_center()
+                                .rounded(RADIUS_S)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(alpha(ink3(), 0.8)))
+                                .child(icon(Icon::Before, px(12.), mist()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.rail_collapsed = true;
+                                    cx.notify();
+                                })),
+                            "收起模式",
+                        )),
+                )
+            })
+            .child(
+                col()
+                    .id(if in_party { "party-mode-rail" } else { "mode-rail-list" })
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px_pad)
+                    .pt(px(10.))
+                    .pb(px(8.))
+                    .when(disabled, |d| d.opacity(0.5))
+                    .children(sections.into_iter().enumerate().map(|(si, (realm, list))| {
+                        let is_tft = realm == Realm::Tft;
+                        let head_color = if is_tft { gold() } else { fog() };
+                        col()
+                            .when(si > 0, |d| {
+                                d.child(div().h(px(1.)).mx(px(6.)).my(px(7.)).bg(if is_tft {
+                                    linear_gradient(
+                                        90.,
+                                        linear_color_stop(brass_line_mid(), 0.),
+                                        linear_color_stop(alpha(gold(), 0.), 1.),
+                                    )
+                                } else {
+                                    linear_gradient(
+                                        90.,
+                                        linear_color_stop(alpha(snow_hi(), 0.), 0.),
+                                        linear_color_stop(soft_line(), 0.5),
+                                    )
+                                }))
+                            })
+                            .child(
+                                row()
+                                    .h(px(22.))
+                                    .px(px(8.))
+                                    .mb(px(3.))
+                                    .gap(px(6.))
+                                    .child(diamond(px(5.), alpha(if is_tft { gold_hi() } else { gold_soft() }, 0.9)))
+                                    .child(bold(realm.label(), px(11.)).text_color(head_color))
+                                    .child(div().flex_1().h(px(1.)).bg(linear_gradient(
+                                        90.,
+                                        linear_color_stop(brass_line(), 0.),
+                                        linear_color_stop(alpha(gold(), 0.), 1.),
+                                    ))),
+                            )
+                            .children(list.into_iter().map(|q| {
+                                let id = q.id;
+                                let picked = active_queue == Some(id);
+                                let kind = queue_rank_type(q);
+                                let rank = (!kind.is_empty())
+                                    .then(|| model.ranked.queues.iter().find(|r| r.queue_type == kind))
+                                    .flatten()
+                                    .filter(|r| !matches!(r.tier.as_str(), "" | "NONE"));
+                                let hide_btn = can_hide.then(|| {
+                                    let click = cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        crate::sound::play(crate::sound::Sound::Click);
+                                        this.hide_mode(id, cx);
+                                    });
+                                    let btn = row()
+                                        .id(("hide-mode", id as u64))
+                                        .size(px(20.))
+                                        .justify_center()
+                                        .rounded(RADIUS_S)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(alpha(snow_hi(), 0.08)))
+                                        .child(icon(Icon::Hide, px(11.), mist()))
+                                        .on_click(click);
+                                    div().invisible().group_hover("mode-row", |s| s.visible()).child(named(btn, "隐藏模式"))
+                                });
+                                let clickable = !disabled && (!in_party || !picked);
+                                row()
+                                    .id((if in_party { "party-mode" } else { "mode-item" }, id as u64))
+                                    .group("mode-row")
+                                    .relative()
+                                    .h(if in_party { px(34.) } else { px(38.) })
+                                    .pl(px(10.))
+                                    .pr(px(8.))
+                                    .mb(px(2.))
+                                    .gap(px(6.))
+                                    .rounded(RADIUS_S)
+                                    .border_1()
+                                    .when(clickable, |d| d.cursor_pointer())
+                                    .map(|d| {
+                                        if picked {
+                                            d.bg(linear_gradient(
+                                                90.,
+                                                linear_color_stop(alpha(gold(), 0.17), 0.),
+                                                linear_color_stop(alpha(gold(), 0.04), 1.),
+                                            ))
+                                            .border_color(brass_line_mid())
+                                        } else {
+                                            d.border_color(alpha(gold(), 0.)).when(clickable, |d| {
+                                                d.hover(|s| s.bg(alpha(ink3(), 0.68)).border_color(alpha(gold(), 0.14)))
+                                            })
+                                        }
+                                    })
+                                    .when(picked, |d| {
+                                        d.child(div().absolute().left_0().top(px(5.)).bottom(px(5.)).w(px(2.)).bg(gold_hi()))
+                                    })
+                                    .child(diamond(px(4.), if picked { alpha(gold_hi(), 1.) } else { alpha(mist(), 0.45) }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(if in_party { px(12.5) } else { px(13.5) })
+                                            .font_weight(if picked { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                            .text_color(if picked { gold_hi() } else { snow() })
+                                            .child(title(q)),
+                                    )
+                                    .children(rank.map(|r| {
+                                        let games = r.wins + r.losses;
+                                        let wr = (!in_party && games > 0).then(|| format!("{}%", r.wins * 100 / games));
+                                        row()
+                                            .flex_none()
+                                            .gap(px(4.))
+                                            .text_size(px(10.5))
+                                            .child(div().text_color(tier_color(&r.tier)).child(short_rank(&r.tier, &r.division)))
+                                            .children(wr.map(|w| div().text_color(fog()).child(w)))
+                                    }))
+                                    .children(hide_btn)
+                                    .when(clickable, |d| {
+                                        d.on_click(cx.listener(move |this, _, _, cx| {
+                                            crate::sound::play(crate::sound::Sound::Click);
+                                            if in_party || this.selected_mode == Some(id) {
+                                                this.selected_mode = Some(id);
+                                                this.store.update(cx, |s, cx| s.act(Intent::CreateQueue(id), cx));
+                                            } else {
+                                                this.selected_mode = Some(id);
+                                                cx.notify();
+                                            }
+                                        }))
+                                    })
+                            }))
+                    })),
+            )
+            // 底部快捷区：训练模式 + 自定义三段条
+            .child(
+                col()
+                    .flex_none()
+                    .px(px_pad)
+                    .pt(px(10.))
+                    .pb(px(12.))
+                    .gap(px(7.))
+                    .bg(alpha(ink0(), 0.72))
+                    .border_t_1()
+                    .border_color(brass_line())
+                    .when(disabled, |d| d.opacity(0.5))
+                    .child(
+                        hex_outline(
+                            if in_party { "party-practice" } else { "practice" },
+                            "训练模式",
+                            (!practice_on).then(|| open(Intent::CreatePractice)).flatten(),
+                        )
+                        .w_full()
+                        .h(px(30.))
+                        .bg(linear_gradient(
+                            180.,
+                            linear_color_stop(alpha(gold(), if practice_on { 0.24 } else { 0.12 }), 0.),
+                            linear_color_stop(alpha(gold(), if practice_on { 0.10 } else { 0.05 }), 1.),
+                        ))
+                        .when(practice_on, |d| d.border_color(gold_hi()))
+                        .text_color(gold_hi()),
+                    )
+                    .child(
+                        row().gap(px(6.)).child(note("自定义").text_color(mist()).w(px(36.)).flex_none()).child(
+                            row()
+                                .flex_1()
+                                .h(px(26.))
+                                .rounded(RADIUS_S)
+                                .bg(alpha(ink2(), 0.78))
+                                .border_1()
+                                .border_color(soft_line())
+                                .overflow_hidden()
+                                .child(custom_seg(
+                                    if in_party { "party-draft" } else { "draft" },
+                                    "征召",
+                                    active_custom == Some("draft"),
+                                    open(Intent::CreateCustom { draft: true }),
+                                ))
+                                .child(div().w(px(1.)).h_full().bg(soft_line()))
+                                .child(custom_seg(
+                                    if in_party { "party-blind" } else { "blind" },
+                                    "盲选",
+                                    active_custom == Some("blind"),
+                                    open(Intent::CreateCustom { draft: false }),
+                                ))
+                                .child(div().w(px(1.)).h_full().bg(soft_line()))
+                                .child(custom_seg(
+                                    if in_party { "party-custom-aram" } else { "custom-aram" },
+                                    "大乱斗",
+                                    active_custom == Some("custom-aram"),
+                                    open(Intent::CreateCustomAram),
+                                )),
+                        ),
+                    ),
+            )
+    }
+
+    fn visible_queues<'a>(&self, model: &'a flow::Model) -> (Vec<&'a Queue>, Vec<&'a Queue>) {
         let mut all_queues: Vec<_> = model.queues.iter().filter(|q| flow::room::is_lobby_selectable_queue(q)).collect();
         all_queues.sort_by_key(|q| {
             (
@@ -223,6 +480,13 @@ impl LobbyView {
         });
         let hidden_queues: Vec<_> = all_queues.iter().copied().filter(|q| self.hidden.contains(&q.id)).collect();
         let queues: Vec<_> = all_queues.iter().copied().filter(|q| !self.hidden.contains(&q.id)).collect();
+        (queues, hidden_queues)
+    }
+
+    fn modes(&self, cx: &Context<Self>) -> AnyElement {
+        let store = self.store.read(cx);
+        let model = &store.model;
+        let (queues, hidden_queues) = self.visible_queues(model);
         let open = |intent: Intent| Some(self.act(intent));
 
         if queues.is_empty() {
@@ -250,198 +514,36 @@ impl LobbyView {
         }
 
         let active = self.selected_mode.and_then(|id| queues.iter().copied().find(|q| q.id == id)).unwrap_or(queues[0]);
-        let can_hide = queues.len() > 1;
+        let rail = self.mode_rail(px(276.), &queues, Some(active.id), None, false, false, cx);
 
-        let sections: Vec<(Realm, Vec<&Queue>)> = [Realm::Rift, Realm::Aram, Realm::Tft, Realm::Other]
-            .into_iter()
-            .filter_map(|realm| {
-                let list: Vec<&Queue> = queues.iter().copied().filter(|q| Realm::of(q) == realm).collect();
-                (!list.is_empty()).then_some((realm, list))
-            })
-            .collect();
-
-        // 左侧 276px 分域模式目录：召唤师峡谷 / 嚎哭深渊 / 云顶之弈 + 底部训练与自定义
-        let rail = col()
-            .w(px(276.))
-            .h_full()
-            .flex_none()
-            .bg(linear_gradient(180., linear_color_stop(ink1(), 0.), linear_color_stop(rgb(0x070b12), 1.)))
-            .border_r_1()
-            .border_color(brass_line())
-            .child(
-                col().id("mode-rail-list").flex_1().min_h_0().overflow_y_scroll().px(px(14.)).pt(px(14.)).pb(px(10.)).children(
-                    sections.into_iter().enumerate().map(|(si, (realm, list))| {
-                        let is_tft = realm == Realm::Tft;
-                        let head_color = if is_tft { gold() } else { fog() };
-                        col()
-                            .when(si > 0, |d| {
-                                d.child(div().h(px(1.)).mx(px(8.)).my(px(9.)).bg(if is_tft {
-                                    linear_gradient(
-                                        90.,
-                                        linear_color_stop(brass_line_mid(), 0.),
-                                        linear_color_stop(alpha(gold(), 0.), 1.),
-                                    )
-                                } else {
-                                    linear_gradient(
-                                        90.,
-                                        linear_color_stop(alpha(snow_hi(), 0.), 0.),
-                                        linear_color_stop(soft_line(), 0.5),
-                                    )
-                                }))
-                            })
-                            .child(
-                                row()
-                                    .h(px(24.))
-                                    .px(px(10.))
-                                    .mb(px(4.))
-                                    .gap(px(7.))
-                                    .child(diamond(px(5.), alpha(if is_tft { gold_hi() } else { gold_soft() }, 0.9)))
-                                    .child(bold(realm.label(), px(11.)).text_color(head_color))
-                                    .child(div().flex_1().h(px(1.)).bg(linear_gradient(
-                                        90.,
-                                        linear_color_stop(brass_line(), 0.),
-                                        linear_color_stop(alpha(gold(), 0.), 1.),
-                                    ))),
-                            )
-                            .children(list.into_iter().map(|q| {
-                                let id = q.id;
-                                let picked = id == active.id;
-                                let kind = queue_rank_type(q);
-                                let rank = (!kind.is_empty())
-                                    .then(|| model.ranked.queues.iter().find(|r| r.queue_type == kind))
-                                    .flatten()
-                                    .filter(|r| !matches!(r.tier.as_str(), "" | "NONE"));
-                                let hide_btn = can_hide.then(|| {
-                                    let click = cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        crate::sound::play(crate::sound::Sound::Click);
-                                        this.hide_mode(id, cx);
-                                    });
-                                    let btn = row()
-                                        .id(("hide-mode", id as u64))
-                                        .size(px(20.))
-                                        .justify_center()
-                                        .rounded(RADIUS_S)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(alpha(snow_hi(), 0.08)))
-                                        .child(icon(Icon::Hide, px(11.), mist()))
-                                        .on_click(click);
-                                    div().invisible().group_hover("mode-row", |s| s.visible()).child(named(btn, "隐藏模式"))
-                                });
-                                row()
-                                    .id(("mode-item", id as u64))
-                                    .group("mode-row")
-                                    .relative()
-                                    .h(px(38.))
-                                    .pl(px(12.))
-                                    .pr(px(8.))
-                                    .mb(px(2.))
-                                    .gap(px(8.))
-                                    .rounded(RADIUS_S)
-                                    .border_1()
-                                    .cursor_pointer()
-                                    .map(|d| {
-                                        if picked {
-                                            d.bg(linear_gradient(
-                                                90.,
-                                                linear_color_stop(alpha(gold(), 0.17), 0.),
-                                                linear_color_stop(alpha(gold(), 0.04), 1.),
-                                            ))
-                                            .border_color(brass_line_mid())
-                                        } else {
-                                            d.border_color(alpha(gold(), 0.))
-                                                .hover(|s| s.bg(alpha(ink3(), 0.68)).border_color(alpha(gold(), 0.14)))
-                                        }
-                                    })
-                                    .when(picked, |d| {
-                                        d.child(div().absolute().left_0().top(px(5.)).bottom(px(5.)).w(px(2.)).bg(gold_hi()))
-                                    })
-                                    .child(diamond(px(4.), if picked { alpha(gold_hi(), 1.) } else { alpha(mist(), 0.45) }))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(13.5))
-                                            .font_weight(if picked { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                            .text_color(if picked { gold_hi() } else { snow() })
-                                            .child(title(q)),
-                                    )
-                                    .children(rank.map(|r| {
-                                        let games = r.wins + r.losses;
-                                        let wr = (games > 0).then(|| format!("{}%", r.wins * 100 / games));
-                                        row()
-                                            .flex_none()
-                                            .gap(px(5.))
-                                            .text_size(px(11.))
-                                            .child(div().text_color(tier_color(&r.tier)).child(short_rank(&r.tier, &r.division)))
-                                            .children(wr.map(|w| div().text_color(fog()).child(w)))
-                                    }))
-                                    .children(hide_btn)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        crate::sound::play(crate::sound::Sound::Click);
-                                        if this.selected_mode == Some(id) {
-                                            this.store.update(cx, |s, cx| s.act(Intent::CreateQueue(id), cx));
-                                        } else {
-                                            this.selected_mode = Some(id);
-                                            cx.notify();
-                                        }
-                                    }))
-                            }))
-                    }),
-                ),
-            )
-            // 底部快捷区：训练模式 + 自定义三段条
-            .child(
-                col()
-                    .flex_none()
-                    .px(px(16.))
-                    .pt(px(12.))
-                    .pb(px(14.))
-                    .gap(px(8.))
-                    .bg(alpha(ink0(), 0.72))
-                    .border_t_1()
-                    .border_color(brass_line())
-                    .child(
-                        hex_outline("practice", "训练模式", open(Intent::CreatePractice))
-                            .w_full()
-                            .h(px(32.))
-                            .bg(linear_gradient(
-                                180.,
-                                linear_color_stop(alpha(gold(), 0.12), 0.),
-                                linear_color_stop(alpha(gold(), 0.05), 1.),
-                            ))
-                            .text_color(gold_hi()),
-                    )
-                    .child(
-                        row().gap(px(6.)).child(note("自定义").text_color(mist()).w(px(40.)).flex_none()).child(
-                            row()
-                                .flex_1()
-                                .h(px(28.))
-                                .rounded(RADIUS_S)
-                                .bg(alpha(ink2(), 0.78))
-                                .border_1()
-                                .border_color(soft_line())
-                                .overflow_hidden()
-                                .child(custom_seg("draft", "征召", open(Intent::CreateCustom { draft: true })))
-                                .child(div().w(px(1.)).h_full().bg(soft_line()))
-                                .child(custom_seg("blind", "盲选", open(Intent::CreateCustom { draft: false })))
-                                .child(div().w(px(1.)).h_full().bg(soft_line()))
-                                .child(custom_seg("custom-aram", "大乱斗", open(Intent::CreateCustomAram))),
-                        ),
-                    ),
-            );
-
-        // 右侧大气原画舞台：统一使用场景底图（避免顶视小地图与人物海报混贴割裂）
+        // 右侧高清原画舞台：优先展示玩家主页皮肤原画或清晰模式主图，避免黑糊的 parties-background 剪影发闷
         let art_paths = art::mode(active.id, &active.game_mode, active.map_id);
-        let stage_paths = [art_paths[1].clone(), art_paths[0].clone()];
+        let profile_splash = art::splash(model, model.backdrop);
+        let active_realm = Realm::of(active);
+        let mut stage_paths: Vec<String> = Vec::with_capacity(3);
+        if active_realm == Realm::Rift {
+            if !profile_splash.is_empty() {
+                stage_paths.push(profile_splash);
+            }
+            stage_paths.push(art_paths[0].clone());
+            if art_paths[1] != art_paths[0] {
+                stage_paths.push(art_paths[1].clone());
+            }
+        } else {
+            if art_paths[0] != art_paths[1] {
+                stage_paths.push(art_paths[0].clone());
+            }
+            if !profile_splash.is_empty() {
+                stage_paths.push(profile_splash);
+            }
+            stage_paths.push(art_paths[1].clone());
+        }
         let stage_look = store.poster(&stage_paths);
         let active_kind = queue_rank_type(active);
         let active_rank = (!active_kind.is_empty())
             .then(|| model.ranked.queues.iter().find(|r| r.queue_type == active_kind))
             .flatten()
             .filter(|r| !matches!(r.tier.as_str(), "" | "NONE"));
-        let active_realm = Realm::of(active);
 
         let stats_bar = active_rank.map(|r| {
             let games = r.wins + r.losses;
@@ -496,16 +598,16 @@ impl LobbyView {
             .overflow_hidden()
             .bg(linear_gradient(180., linear_color_stop(ink2(), 0.), linear_color_stop(ink0(), 1.)))
             .when_some(if let Look::Ready(i) = stage_look { Some(i) } else { None }, |d, i| d.child(cover(i)))
-            // 暗角与底部过渡暗幕，保证文字恒定高对比
+            // 上部 60% 保持原画清透鲜明（仅左缘极轻暗角），只在底部标题与段位栏区域做柔和渐变托底
             .child(div().absolute().inset_0().bg(linear_gradient(
                 90.,
-                linear_color_stop(alpha(ink0(), 0.78), 0.),
-                linear_color_stop(alpha(ink0(), 0.25), 0.55),
+                linear_color_stop(alpha(ink0(), 0.24), 0.),
+                linear_color_stop(alpha(ink0(), 0.0), 0.36),
             )))
-            .child(div().absolute().inset_0().bg(linear_gradient(
+            .child(div().absolute().left_0().right_0().bottom_0().h(relative(0.46)).bg(linear_gradient(
                 180.,
-                linear_color_stop(alpha(ink0(), 0.42), 0.),
-                linear_color_stop(alpha(ink0(), 0.94), 0.9),
+                linear_color_stop(alpha(ink0(), 0.0), 0.),
+                linear_color_stop(alpha(ink0(), 0.94), 1.),
             )))
             // 顶部左右两枚克制构图角标
             .child(
@@ -658,11 +760,11 @@ impl LobbyView {
         };
         let compact = max >= 4;
         let av_size = if compact {
-            px(72.)
+            px(62.)
         } else if max == 3 {
-            px(86.)
+            px(76.)
         } else {
-            px(96.)
+            px(86.)
         };
         let avatar = if m.is_bot && m.bot_champion_id > 0 {
             face(store, m.bot_champion_id, av_size, av_size * 0.5)
@@ -899,7 +1001,7 @@ impl LobbyView {
 
     fn tft_slots(&self, store: &Store, cx: &Context<Self>) -> impl IntoElement {
         let tft = &store.model.tft;
-        row().flex_none().gap(px(10.)).children(TftSlot::ALL.map(|slot| {
+        row().flex_none().gap(px(8.)).children(TftSlot::ALL.map(|slot| {
             let open = self.tft_picker == Some(slot);
             let item = tft.equipped(slot);
             let name = item.map(|c| c.name.as_str()).filter(|n| !n.is_empty()).unwrap_or("默认");
@@ -907,10 +1009,10 @@ impl LobbyView {
             let icon_look = item.map_or(Look::Missing, |c| store.thumb(&c.loadouts_icon));
             row()
                 .id(("tft-slot", slot.index()))
-                .w(px(174.))
-                .h(px(52.))
-                .px(px(10.))
-                .gap(px(10.))
+                .w(px(148.))
+                .h(px(50.))
+                .px(px(8.))
+                .gap(px(8.))
                 .rounded(RADIUS_S)
                 .cursor_pointer()
                 .bg(linear_gradient(
@@ -924,7 +1026,7 @@ impl LobbyView {
                 .child(div().p(px(1.)).rounded(RADIUS_S).border_1().border_color(alpha(gold(), 0.35)).child(pic(
                     icon_look,
                     name,
-                    px(34.),
+                    px(32.),
                     px(1.),
                 )))
                 .child(
@@ -934,11 +1036,11 @@ impl LobbyView {
                         .gap(px(2.))
                         .child(
                             row()
-                                .gap(px(6.))
+                                .gap(px(5.))
                                 .child(note(slot.label()).text_size(px(10.5)))
                                 .children(stars.map(|l| div().text_size(px(10.5)).text_color(gold_hi()).child(format!("★{l}")))),
                         )
-                        .child(bold(name.to_string(), px(13.)).truncate().text_color(snow_hi())),
+                        .child(bold(name.to_string(), px(12.5)).truncate().text_color(snow_hi())),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     crate::sound::play(crate::sound::Sound::Click);
@@ -1121,8 +1223,8 @@ impl LobbyView {
             .relative()
             .flex_none()
             .h(px(76.))
-            .px(px(32.))
-            .gap(px(18.))
+            .px(px(20.))
+            .gap(px(14.))
             .bg(linear_gradient(180., linear_color_stop(alpha(ink2(), 0.94), 0.), linear_color_stop(alpha(ink0(), 0.98), 1.)))
             .border_t_1()
             .border_color(brass_line())
@@ -1309,8 +1411,8 @@ impl LobbyView {
             };
             row()
                 .flex_1()
-                .px(px(32.))
-                .gap(px(18.))
+                .px(px(20.))
+                .gap(px(14.))
                 .items_center()
                 .child(team_row("蓝队", ally(), &config.custom_team100))
                 .child(team_row("红队", foe(), &config.custom_team200))
@@ -1318,16 +1420,16 @@ impl LobbyView {
         } else {
             let show_slots = if tft { max.min(3).max(members.len()) } else { max };
             let gap = if show_slots >= 4 {
-                px(14.)
+                px(10.)
             } else if show_slots == 3 {
-                px(20.)
+                px(14.)
             } else {
-                px(26.)
+                px(20.)
             };
             row()
                 .flex_1()
                 .w_full()
-                .px(px(32.))
+                .px(if show_slots >= 4 { px(16.) } else { px(24.) })
                 .justify_center()
                 .items_center()
                 .gap(gap)
@@ -1401,35 +1503,57 @@ impl LobbyView {
                 .child(div().flex_1().min_h_0().child(self.lobby_chat.clone()))
         });
 
-        // 顶部 64px 单行集成大厅顶栏（消灭半空漂浮胶囊）
+        // 顶部 64px 单行集成大厅顶栏（1240px 与 1440px 均不折行不拥挤）
+        let show_voice = model.voice_available || model.voice_active;
+        let mic_muted = model.voice_mic_muted;
         let header = row()
             .flex_none()
             .h(px(64.))
-            .px(px(32.))
-            .gap(px(14.))
+            .px(px(20.))
+            .gap(px(10.))
             .bg(alpha(ink0(), 0.68))
             .border_b_1()
             .border_color(brass_line())
-            .when(!kind.is_empty(), |d| d.child(crest(store, rank.map_or("", |r| &r.tier), px(28.))))
-            .child(bold(name, px(21.)).text_color(snow_hi()).truncate())
+            .when(!kind.is_empty(), |d| d.child(crest(store, rank.map_or("", |r| &r.tier), px(26.))))
+            .child(bold(name, px(18.5)).flex_none().text_color(snow_hi()))
             .when(!kind.is_empty(), |d| {
-                d.child(div().w(px(1.)).h(px(16.)).bg(brass_line())).child(
+                d.child(div().w(px(1.)).h(px(14.)).bg(brass_line())).child(
                     match rank.filter(|r| !matches!(r.tier.as_str(), "" | "NONE")) {
-                        Some(r) => {
-                            let games = r.wins + r.losses;
-                            let rate = (games > 0).then(|| format!("{} 场 · {}%", games, r.wins * 100 / games));
-                            row()
-                                .gap(px(12.))
-                                .child(bold(text::rank(&r.tier, &r.division), px(13.)).text_color(tier_color(&r.tier)))
-                                .child(bold(format!("{} 胜点", r.league_points), px(13.)).text_color(snow_hi()))
-                                .when(games > 0, |d| d.child(note(format!("{} 胜 {} 负", r.wins, r.losses))))
-                                .children(rate.map(|t| note(t).text_color(fog())))
-                        }
+                        Some(r) => row()
+                            .flex_none()
+                            .gap(px(6.))
+                            .child(bold(short_rank(&r.tier, &r.division), px(12.5)).text_color(tier_color(&r.tier)))
+                            .child(bold(format!("{} 胜点", r.league_points), px(12.5)).text_color(snow_hi())),
                         None => row().child(note("未定级")),
                     },
                 )
             })
-            .child(div().flex_1())
+            .child(div().flex_1().min_w(px(8.)))
+            .when(show_voice, |d| {
+                let click = self.act(Intent::SetVoiceMicMuted(!mic_muted));
+                d.child(
+                    row()
+                        .id("lobby-voice-mic")
+                        .h(px(30.))
+                        .px(px(9.))
+                        .gap(px(5.))
+                        .rounded(RADIUS_S)
+                        .bg(if mic_muted { alpha(foe(), 0.16) } else { alpha(ink2(), 0.85) })
+                        .border_1()
+                        .border_color(if mic_muted { alpha(foe(), 0.5) } else { brass_line() })
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(gold()))
+                        .text_size(px(12.))
+                        .text_color(if mic_muted { foe_hi() } else { gold_hi() })
+                        .child(icon(
+                            if mic_muted { Icon::MicOff } else { Icon::MicOn },
+                            px(14.),
+                            if mic_muted { foe_hi() } else { gold_hi() },
+                        ))
+                        .child(if mic_muted { "闭麦" } else { "开麦" })
+                        .on_click(click),
+                )
+            })
             .when(chat_room.is_some(), |d| {
                 let label = if chat_count > 0 { format!("队聊 {chat_count}") } else { "队聊".into() };
                 let click = cx.listener(|this: &mut Self, _: &gpui::ClickEvent, _, cx| {
@@ -1440,11 +1564,58 @@ impl LobbyView {
                 d.child(hex_pill("lobby-chat-toggle", label, self.chat_open, Box::new(click)).h(px(30.)))
             })
             .child(self.toggles())
-            .child(hex_outline("leave", "换模式", (!searching && !entering).then(|| self.act(Intent::LeaveLobby))));
+            .child(
+                hex_outline("leave", "退房", (!searching && !entering).then(|| self.act(Intent::LeaveLobby)))
+                    .h(px(30.))
+                    .px(px(10.)),
+            );
 
-        col()
+        let (queues, _) = self.visible_queues(model);
+        let active_queue = (!config.is_custom).then_some(config.queue_id);
+        let active_custom = if config.game_mode == "PRACTICETOOL" {
+            Some("practice")
+        } else if config.is_custom && (config.map_id == 12 || config.game_mode == "ARAM") {
+            Some("custom-aram")
+        } else if config.is_custom {
+            Some("draft")
+        } else {
+            None
+        };
+        let left_rail: AnyElement = if self.rail_collapsed {
+            col()
+                .w(px(34.))
+                .h_full()
+                .flex_none()
+                .items_center()
+                .pt(px(14.))
+                .bg(alpha(ink1(), 0.92))
+                .border_r_1()
+                .border_color(brass_line())
+                .child(named(
+                    row()
+                        .id("rail-expand")
+                        .size(px(24.))
+                        .justify_center()
+                        .rounded(RADIUS_S)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(ink3()))
+                        .child(icon(Icon::After, px(13.), gold_hi()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.rail_collapsed = false;
+                            cx.notify();
+                        })),
+                    "展开模式",
+                ))
+                .into_any_element()
+        } else {
+            self.mode_rail(px(222.), &queues, active_queue, active_custom, true, searching || entering, cx).into_any_element()
+        };
+
+        let body = col()
             .relative()
-            .size_full()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .child(rise("title", 0, header))
             .child(roster)
             .when(!waiting.is_empty(), |d| {
@@ -1454,8 +1625,9 @@ impl LobbyView {
             })
             .child(rise("deck", 0, deck))
             .children(drawer.map(|slot| self.tft_drawer(store, slot, cx)))
-            .children(chat_drawer)
-            .into_any_element()
+            .children(chat_drawer);
+
+        div().id("party").flex().size_full().child(left_rail).child(body).into_any_element()
     }
 }
 
@@ -1485,34 +1657,34 @@ fn short_rank(tier: &str, division: &str) -> String {
     }
 }
 
-fn custom_seg(id: &'static str, label: &'static str, click: Option<Click>) -> Stateful<Div> {
+fn custom_seg(id: &'static str, label: &'static str, active: bool, click: Option<Click>) -> Stateful<Div> {
     let base = row()
         .id(id)
         .flex_1()
         .h_full()
         .justify_center()
         .text_size(px(11.5))
-        .text_color(fog())
-        .hover(|s| s.bg(ink3()).text_color(gold_hi()));
-    match click {
+        .when(active, |d| d.bg(alpha(gold(), 0.2)).text_color(gold_hi()))
+        .when(!active, |d| d.text_color(fog()).hover(|s| s.bg(ink3()).text_color(gold_hi())));
+    match click.filter(|_| !active) {
         Some(f) => base.cursor_pointer().on_click(move |e, w, cx| {
             crate::sound::play(crate::sound::Sound::Click);
             f(e, w, cx);
         }),
-        None => base.opacity(0.45),
+        None => base.when(!active, |d| d.opacity(0.45)),
     }
     .child(label)
 }
 
-/// 房间席位基础容器：按席位数量自适应，确保 2 人双排仪式感与 5 人灵活排位不溢出。
+/// 房间席位基础容器：按席位数量自适应，确保 1240×760 含左侧模式栏时 2/3/5 人席位均不溢出不重叠。
 fn seat_box(max: usize) -> Div {
     let base = col().relative().items_center().rounded(RADIUS_S);
     if max <= 2 {
-        base.w(px(248.)).h(px(356.)).flex_none()
+        base.flex_1().max_w(px(236.)).min_w(px(176.)).h(px(344.))
     } else if max == 3 {
-        base.w(px(218.)).h(px(326.)).flex_none()
+        base.flex_1().max_w(px(208.)).min_w(px(156.)).h(px(320.))
     } else {
-        base.flex_1().max_w(px(204.)).min_w(px(136.)).h(px(306.))
+        base.flex_1().max_w(px(196.)).min_w(px(116.)).h(px(296.))
     }
 }
 

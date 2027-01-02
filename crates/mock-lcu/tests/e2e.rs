@@ -887,3 +887,52 @@ async fn party_promote_lobby_chat_friend_groups_and_postgame_social_actions() {
     rig.until("赛后举报成功", |m| m.reported_players.contains(&9006)).await;
     assert_eq!(rig.sent("/lol-player-report-sender/v1/end-of-game-reports"), 1);
 }
+
+/// 回归：战绩对局回放（metadata -> download -> watch）、队内语音开麦/闭麦/扬声器静音，以及房间内 1 键直切模式。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replays_voice_and_one_click_party_mode_switch() {
+    let mut rig = Rig::new("replays-voice-switch", fast(6.0)).await;
+    rig.reach_lobby().await;
+
+    // 1) 队内语音会话随房间自动就绪，切换麦克风与扬声器静音经 /lol-voice/v1/sessions/{id} 生效
+    rig.until("队内语音会话就绪", |m| m.voice_active && m.voice_session_id.as_deref() == Some("party-voice-1")).await;
+    assert!(!rig.model.voice_mic_muted);
+    assert!(!rig.model.voice_speaker_muted);
+    rig.act(Intent::SetVoiceMicMuted(true));
+    rig.until("麦克风已闭麦", |m| m.voice_mic_muted).await;
+    assert_eq!(rig.sent("/lol-voice/v1/sessions/party-voice-1"), 1);
+
+    rig.act(Intent::SetVoiceSpeakerMuted(true));
+    rig.until("扬声器已静音", |m| m.voice_speaker_muted).await;
+    assert_eq!(rig.sent("/lol-voice/v1/sessions/party-voice-1"), 2);
+
+    // 2) 战绩回放：查询 metadata -> 下载回放 -> 变为 watch -> 观看回放
+    rig.act(Intent::LoadHistory);
+    rig.until("战绩加载完成", |m| m.history.as_ref().is_some_and(|h| !h.is_empty())).await;
+    let game_id = rig.model.history.as_ref().unwrap()[0].game_id;
+    rig.act(Intent::LoadReplay(game_id));
+    rig.until("回放元数据可读", |m| m.replays.get(&game_id).is_some_and(|r| r.state == "found")).await;
+
+    rig.act(Intent::DownloadReplay(game_id));
+    rig.until("回放下载完成可观看", |m| m.replays.get(&game_id).is_some_and(|r| r.state == "watch")).await;
+    assert_eq!(rig.sent(&format!("/lol-replays/v1/rofls/{game_id}/download")), 1);
+
+    rig.act(Intent::WatchReplay(game_id));
+    rig.until("触发观看回放提示", |m| m.toasts.iter().any(|t| t.text.contains("正在打开回放"))).await;
+    assert_eq!(rig.sent(&format!("/lol-replays/v1/rofls/{game_id}/watch")), 1);
+
+    // 3) 房间内左侧边栏 1 键直切模式：单双排(420) -> 极地大乱斗(450) -> 云顶排位(1100) -> 训练模式 -> 单双排(420)
+    rig.model.toasts.clear();
+    rig.act(Intent::CreateQueue(450));
+    rig.until("1 键直切大乱斗", |m| m.lobby.as_ref().is_some_and(|l| l.game_config.queue_id == 450)).await;
+
+    rig.act(Intent::CreateQueue(1100));
+    rig.until("1 键直切云顶排位", |m| m.lobby.as_ref().is_some_and(|l| l.game_config.queue_id == 1100)).await;
+
+    rig.act(Intent::CreatePractice);
+    rig.until("1 键直切训练模式", |m| m.lobby.as_ref().is_some_and(|l| l.game_config.game_mode == "PRACTICETOOL")).await;
+
+    rig.act(Intent::CreateQueue(420));
+    rig.until("1 键切回单双排", |m| m.lobby.as_ref().is_some_and(|l| l.game_config.queue_id == 420)).await;
+    assert!(rig.model.toasts.is_empty(), "房间内连续一键切换模式不应出现错误提示：{:?}", rig.model.toasts);
+}

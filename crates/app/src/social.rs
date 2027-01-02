@@ -557,8 +557,7 @@ fn group_online_friends<'a>(online: &[&'a Friend], groups: &[FriendGroup]) -> Op
         }
         let list: Vec<&'a Friend> = online.iter().copied().filter(|f| f.group_id == g.id).collect();
         if !list.is_empty() {
-            let label = if g.name.trim().is_empty() { "一般".to_string() } else { g.name.clone() };
-            sections.push((g.id, label, list));
+            sections.push((g.id, normalize_group_name(&g.name), list));
         }
     }
     let ungrouped: Vec<&'a Friend> = online.iter().copied().filter(|f| !claimed.contains(&f.group_id)).collect();
@@ -566,6 +565,17 @@ fn group_online_friends<'a>(online: &[&'a Friend], groups: &[FriendGroup]) -> Op
         sections.push((i64::MIN, "其他".into(), ungrouped));
     }
     (!sections.is_empty()).then_some(sections)
+}
+
+/// 清洗国服/外服 LCU 返回的内置特殊好友分组名（例如 `**Default` -> `默认分组`）。
+fn normalize_group_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "" | "**default" | "default" | "general" => "默认分组".into(),
+        "**mobile" | "mobile" => "手机在线".into(),
+        "**offline" | "offline" => "离线".into(),
+        _ => trimmed.strip_prefix("**").unwrap_or(trimmed).to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -629,12 +639,15 @@ mod tests {
         assert!(group_online_friends(&online, &[]).is_none());
 
         let groups = vec![
-            FriendGroup { id: 0, name: "一般".into(), priority: 0, ..Default::default() },
-            FriendGroup { id: 1, name: "开黑".into(), priority: 100, ..Default::default() },
+            FriendGroup { id: 0, name: "**Default".into(), priority: 0, ..Default::default() },
+            FriendGroup { id: 1, name: "人?".into(), priority: 100, ..Default::default() },
         ];
         let sections = group_online_friends(&online, &groups).unwrap();
         assert_eq!(sections.len(), 2);
-        assert_eq!(sections[0].1, "开黑");
-        assert_eq!(sections[1].1, "一般");
+        assert_eq!(sections[0].1, "人?");
+        assert_eq!(sections[1].1, "默认分组");
+        assert_eq!(normalize_group_name("**default"), "默认分组");
+        assert_eq!(normalize_group_name("General"), "默认分组");
+        assert_eq!(normalize_group_name("**Mobile"), "手机在线");
     }
 }

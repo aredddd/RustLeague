@@ -70,9 +70,15 @@ pub struct Root {
     tab: Tab,
     /// 格子上一帧在不在，刚出现时把光标放进搜索框
     picking: bool,
-    /// 探测到的本机免 WeGame 直接启动入口
-    launcher: Option<crate::launcher::LaunchTarget>,
+    /// 探测到的本机快捷启动方案（WeGame + TCLS / Riot Client）
+    launch_plan: crate::launcher::LaunchPlan,
     launcher_probed: bool,
+    /// 本次启动是否已触发过一次自动拉起客户端
+    auto_launched: bool,
+    /// 顶栏基础设置浮层
+    settings_open: bool,
+    /// 顶栏彻底退出浮层
+    quit_open: bool,
     /// 自动更新器（无 Shell 上下文的测试/截图里为空）
     updater: Option<Entity<Updater>>,
     lost: Option<gpui::Subscription>,
@@ -131,8 +137,11 @@ impl Root {
             deal: cx.new(|cx| DealView::new(store.clone(), cx)),
             tab: Tab::Lobby,
             picking: false,
-            launcher: None,
+            launch_plan: crate::launcher::LaunchPlan::default(),
             launcher_probed: false,
+            auto_launched: false,
+            settings_open: false,
+            quit_open: false,
             updater,
             lost: None,
             store,
@@ -143,23 +152,42 @@ impl Root {
         root
     }
 
-    /// 免 WeGame 启动入口探测涉及注册表与磁盘检查，放后台线程执行，绝不阻塞建窗与弹窗首帧。
+    /// 快捷启动入口探测涉及注册表与磁盘检查，放后台线程执行，绝不阻塞建窗与弹窗首帧。
     fn probe_launcher(&mut self, cx: &mut Context<Self>) {
         if self.launcher_probed {
             return;
         }
         self.launcher_probed = true;
-        let work = cx.background_spawn(async { crate::launcher::detect() });
+        let work = cx.background_spawn(async { crate::launcher::detect_plan() });
         cx.spawn(async move |this, cx| {
-            let found = work.await;
-            if found.is_some() {
-                let _ = this.update(cx, |this, cx| {
-                    this.launcher = found;
-                    cx.notify();
-                });
-            }
+            let plan = work.await;
+            let _ = this.update(cx, |this, cx| {
+                let should_auto = !this.auto_launched
+                    && crate::launcher::auto_launch_enabled()
+                    && !this.store.read(cx).model.client_running
+                    && !this.store.read(cx).model.ever_connected;
+                let auto_target = should_auto.then(|| plan.primary().cloned()).flatten();
+                this.launch_plan = plan;
+                if let Some(target) = auto_target {
+                    this.auto_launched = true;
+                    this.launch_target(target, cx);
+                }
+                cx.notify();
+            });
         })
         .detach();
+    }
+
+    fn launch_target(&mut self, target: crate::launcher::LaunchTarget, cx: &mut Context<Self>) {
+        self.launch_plan.preferred = Some(target.kind);
+        if let Err(e) = crate::launcher::start(&target) {
+            self.store.update(cx, |s, cx| {
+                let now = s.now();
+                s.model.toast(ToastKind::Error, format!("启动客户端失败：{e}"), now);
+                cx.notify();
+            });
+        }
+        cx.notify();
     }
 
     pub fn show(&mut self, tab: Tab, cx: &mut Context<Self>) {
@@ -252,6 +280,30 @@ impl Root {
             None,
             (model.connected && !opening).then(|| self.act(Intent::HandBack)),
         );
+        let settings_btn = hex_icon_btn(
+            "settings-toggle",
+            Icon::Settings,
+            "基础设置",
+            self.settings_open.then(gold_hi),
+            Some(Box::new(cx.listener(|this, _, _, cx| {
+                crate::sound::play(crate::sound::Sound::Click);
+                this.settings_open = !this.settings_open;
+                this.quit_open = false;
+                cx.notify();
+            }))),
+        );
+        let quit_btn = hex_icon_btn(
+            "quit-menu-toggle",
+            Icon::Power,
+            "退出",
+            self.quit_open.then(foe_hi),
+            Some(Box::new(cx.listener(|this, _, _, cx| {
+                crate::sound::play(crate::sound::Sound::Click);
+                this.quit_open = !this.quit_open;
+                this.settings_open = false;
+                cx.notify();
+            }))),
+        );
         row()
             .h(TOP_BAR)
             .flex_none()
@@ -338,9 +390,207 @@ impl Root {
                 )
             })
             .child(sound_toggle.mr(px(6.)))
-            .child(hand_back)
+            .child(hand_back.mr(px(6.)))
+            .child(settings_btn.mr(px(6.)))
+            .child(quit_btn)
             .child(div().w(px(14.)))
             .when(cfg!(target_os = "windows"), |d| d.children(window_buttons(window)))
+    }
+
+    fn settings_popover(&self, cx: &Context<Self>) -> AnyElement {
+        let model = &self.store.read(cx).model;
+        let auto_launch = crate::launcher::auto_launch_enabled();
+        let auto_claim = model.auto_claim_rewards;
+        let sound_on = !crate::sound::muted();
+        let bgm_on = crate::sound::bgm_enabled();
+        let keep_ux = crate::shell::keep_ux_enabled();
+        let mic_on = !model.voice_mic_muted;
+        let spk_on = !model.voice_speaker_muted;
+        let connected = model.connected;
+
+        let line_item = |id: &'static str, label: &'static str, on: bool, click: Click| {
+            row()
+                .h(px(34.))
+                .px(px(10.))
+                .rounded(RADIUS_S)
+                .hover(|s| s.bg(alpha(ink3(), 0.55)))
+                .child(div().flex_1().text_size(px(13.)).text_color(snow()).child(label))
+                .child(hex_switch(id, "", on, click))
+        };
+
+        let store_claim = self.store.clone();
+        let store_mic = self.store.clone();
+        let store_spk = self.store.clone();
+
+        div()
+            .id("settings-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.settings_open = false;
+                cx.notify();
+            }))
+            .child(
+                col()
+                    .id("settings-popover")
+                    .occlude()
+                    .absolute()
+                    .top(TOP_BAR + px(6.))
+                    .right(px(58.))
+                    .w(px(284.))
+                    .p(px(12.))
+                    .gap(px(4.))
+                    .rounded(RADIUS)
+                    .bg(alpha(ink1(), 0.98))
+                    .border_1()
+                    .border_color(brass_line_mid())
+                    .shadow_lg()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(top_gold_trim(px(20.)))
+                    .child(
+                        row()
+                            .px(px(8.))
+                            .pb(px(6.))
+                            .gap(px(8.))
+                            .border_b_1()
+                            .border_color(soft_line())
+                            .child(diamond(px(4.), alpha(gold(), 0.9)))
+                            .child(bold("基础设置", px(13.5)).text_color(snow_hi()).flex_1()),
+                    )
+                    .child(line_item(
+                        "set-auto-launch",
+                        "启动时自动拉起客户端",
+                        auto_launch,
+                        Box::new(cx.listener(move |_, _, _, cx| {
+                            crate::launcher::set_auto_launch(!auto_launch);
+                            cx.notify();
+                        })),
+                    ))
+                    .child(line_item(
+                        "set-auto-claim",
+                        "自动领奖",
+                        auto_claim,
+                        Box::new(move |_, _, cx| {
+                            let next = !auto_claim;
+                            if !cfg!(test) && !cfg!(feature = "shots") {
+                                let file = crate::diag::path().with_file_name(crate::diag::AUTO_CLAIM);
+                                let _ = if next { std::fs::write(file, "") } else { std::fs::remove_file(file) };
+                            }
+                            store_claim.update(cx, |s, cx| s.act(Intent::SetAutoClaimRewards(next), cx));
+                        }),
+                    ))
+                    .child(line_item(
+                        "set-sound",
+                        "提示音",
+                        sound_on,
+                        Box::new(cx.listener(move |_, _, _, cx| {
+                            crate::sound::set_muted(sound_on);
+                            if !sound_on {
+                                crate::sound::play(crate::sound::Sound::Click);
+                            }
+                            cx.notify();
+                        })),
+                    ))
+                    .child(line_item(
+                        "set-bgm",
+                        "大厅 / 排位 BGM",
+                        bgm_on,
+                        Box::new(cx.listener(move |_, _, _, cx| {
+                            crate::sound::set_bgm_enabled(!bgm_on);
+                            cx.notify();
+                        })),
+                    ))
+                    .child(line_item(
+                        "set-keep-ux",
+                        "官方界面只收起不关闭",
+                        keep_ux,
+                        Box::new(cx.listener(move |_, _, _, cx| {
+                            crate::shell::set_keep_ux(!keep_ux, cx);
+                            cx.notify();
+                        })),
+                    ))
+                    .when(connected, |d| {
+                        d.child(div().h(px(1.)).my(px(4.)).bg(soft_line()))
+                            .child(line_item(
+                                "set-voice-mic",
+                                if mic_on { "队内语音 · 开麦" } else { "队内语音 · 闭麦" },
+                                mic_on,
+                                Box::new(move |_, _, cx| {
+                                    store_mic.update(cx, |s, cx| s.act(Intent::SetVoiceMicMuted(mic_on), cx));
+                                }),
+                            ))
+                            .child(line_item(
+                                "set-voice-spk",
+                                if spk_on { "队内语音 · 扬声器" } else { "队内语音 · 静音" },
+                                spk_on,
+                                Box::new(move |_, _, cx| {
+                                    store_spk.update(cx, |s, cx| s.act(Intent::SetVoiceSpeakerMuted(spk_on), cx));
+                                }),
+                            ))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn quit_popover(&self, cx: &Context<Self>) -> AnyElement {
+        let in_game = self.store.read(cx).model.phase.in_game();
+        let item = |id: &'static str, label: &'static str, danger: bool, enabled: bool, kind: crate::shell::QuitKind| {
+            row()
+                .id(id)
+                .h(px(36.))
+                .px(px(12.))
+                .rounded(RADIUS_S)
+                .text_size(px(13.))
+                .text_color(if !enabled {
+                    mist()
+                } else if danger {
+                    foe_hi()
+                } else {
+                    snow()
+                })
+                .when(enabled, |d| {
+                    d.cursor_pointer()
+                        .hover(move |s| s.bg(if danger { alpha(foe(), 0.22) } else { alpha(ink3(), 0.85) }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.quit_open = false;
+                            crate::shell::request_quit(kind, cx);
+                        }))
+                })
+                .child(label)
+        };
+        div()
+            .id("quit-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.quit_open = false;
+                cx.notify();
+            }))
+            .child(
+                col()
+                    .id("quit-popover")
+                    .occlude()
+                    .absolute()
+                    .top(TOP_BAR + px(6.))
+                    .right(px(18.))
+                    .w(px(224.))
+                    .p(px(8.))
+                    .gap(px(2.))
+                    .rounded(RADIUS)
+                    .bg(alpha(ink1(), 0.98))
+                    .border_1()
+                    .border_color(brass_line_mid())
+                    .shadow_lg()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(top_gold_trim(px(20.)))
+                    .child(item("quit-restore", "退出并恢复官方界面", false, true, crate::shell::QuitKind::RestoreOfficial))
+                    .child(item("quit-only", "仅退出 RustLeague", false, true, crate::shell::QuitKind::OnlyRustLeague))
+                    .child(div().h(px(1.)).my(px(4.)).bg(soft_line()))
+                    .child(item("quit-all", "退出全部（含官方客户端）", true, !in_game, crate::shell::QuitKind::QuitAll)),
+            )
+            .into_any_element()
     }
 
     fn connecting(&self, cx: &Context<Self>) -> AnyElement {
@@ -363,24 +613,49 @@ impl Root {
                     .then(|| Box::new(|_: &_, _: &mut _, cx: &mut gpui::App| crate::elevate::relaunch(cx)) as Click),
             ))
         });
-        let launch_direct = (now == 0 && elevate.is_none()).then(|| self.launcher.clone()).flatten().map(|target| {
-            let store = self.store.clone();
-            let label = target.label;
-            row().pt(px(20.)).child(hero_button(
-                "launch-direct",
-                label,
-                Tone::Gold,
-                Some(Box::new(move |_: &_, _: &mut _, cx: &mut gpui::App| {
-                    if let Err(e) = crate::launcher::start(&target) {
-                        store.update(cx, |s, cx| {
-                            let now = s.now();
-                            s.model.toast(ToastKind::Error, format!("启动客户端失败：{e}"), now);
-                            cx.notify();
-                        });
-                    }
-                })),
-            ))
-        });
+        let launch_direct = (now == 0 && elevate.is_none())
+            .then(|| {
+                let primary = self.launch_plan.primary().cloned();
+                let secondary = self.launch_plan.secondary().cloned();
+                let auto_on = crate::launcher::auto_launch_enabled();
+                (primary.is_some() || secondary.is_some()).then(|| {
+                    col()
+                        .pt(px(20.))
+                        .gap(px(14.))
+                        .child(
+                            row()
+                                .gap(px(12.))
+                                .children(primary.map(|target| {
+                                    let label = target.label;
+                                    hero_button(
+                                        "launch-primary",
+                                        label,
+                                        Tone::Gold,
+                                        Some(Box::new(cx.listener(move |this, _, _, cx| this.launch_target(target.clone(), cx)))),
+                                    )
+                                }))
+                                .children(secondary.map(|target| {
+                                    let label = target.label;
+                                    hero_button(
+                                        "launch-secondary",
+                                        label,
+                                        Tone::Outline,
+                                        Some(Box::new(cx.listener(move |this, _, _, cx| this.launch_target(target.clone(), cx)))),
+                                    )
+                                })),
+                        )
+                        .child(hex_switch(
+                            "auto-launch-wait",
+                            "打开时自动拉起客户端",
+                            auto_on,
+                            Box::new(cx.listener(move |_, _, _, cx| {
+                                crate::launcher::set_auto_launch(!auto_on);
+                                cx.notify();
+                            })),
+                        ))
+                })
+            })
+            .flatten();
         col()
             .size_full()
             .relative()
@@ -669,6 +944,8 @@ impl Render for Root {
             .child(div().flex_1().min_h_0().child(body))
             .when(live && self.store.read(cx).model.deal.is_some(), |d| d.child(self.deal.clone()))
             .when(ready, |d| d.child(self.ready.clone()))
+            .when(self.settings_open, |d| d.child(self.settings_popover(cx)))
+            .when(self.quit_open, |d| d.child(self.quit_popover(cx)))
             // 不能盖住底部的开始等主操作
             .child(self.toasts(None, if home { 152. } else { 100. }, cx))
             .child(crate::frames::end())

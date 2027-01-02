@@ -211,6 +211,8 @@ impl World {
         world.res.insert("/lol-chat/v1/friend-groups".into(), Value::Array(data::friend_groups()));
         world.res.insert("/lol-chat/v1/conversations".into(), json!([]));
         world.res.insert("/lol-lobby/v2/received-invitations".into(), json!([]));
+        world.res.insert("/lol-voice/v1/sessions".into(), json!([]));
+        world.res.insert("/lol-voice/v1/settings".into(), json!({ "isMuted": false, "isTransmitMuted": false }));
         world.res.insert("/lol-ranked/v1/current-ranked-stats".into(), data::ranked(world.lp));
         world.res.insert(
             "/lol-perks/v1/inventory".into(),
@@ -1224,6 +1226,20 @@ impl World {
         self.upsert_conversation(
             json!({ "id": PARTY_ROOM, "type": if custom { "customGame" } else { "party" }, "unreadMessageCount": 0 }),
         );
+        let settings = self.res.get("/lol-voice/v1/settings").cloned().unwrap_or_else(|| json!({}));
+        let is_muted = settings["isMuted"].as_bool().unwrap_or(false);
+        let is_tx_muted = settings["isTransmitMuted"].as_bool().unwrap_or(false);
+        self.set(
+            "/lol-voice/v1/sessions",
+            json!([{
+                "id": "party-voice-1",
+                "status": "connected",
+                "isMuted": is_muted,
+                "isTransmitMuted": is_tx_muted,
+                "volume": 100,
+                "participants": [{ "summonerId": ME }]
+            }]),
+        );
         self.set("/lol-lobby/v2/lobby", lobby);
         self.set_phase("Lobby");
         (200, self.res["/lol-lobby/v2/lobby"].clone())
@@ -1286,6 +1302,7 @@ impl World {
                 self.match_at = None;
                 self.del("/lol-lobby/v2/lobby");
                 self.del("/lol-matchmaking/v1/search");
+                self.set("/lol-voice/v1/sessions", json!([]));
                 self.set_phase("None");
                 NO_CONTENT
             }
@@ -1640,6 +1657,53 @@ impl World {
                 self.finish_game();
                 NO_CONTENT
             }
+            ("POST", ["lol-replays", "v1", "rofls", gid, "download"]) => {
+                let id: i64 = gid.parse().unwrap_or(0);
+                if !self.games.iter().any(|g| g["gameId"] == id) {
+                    return fail(404, "REPLAY_NOT_FOUND");
+                }
+                let uri = format!("/lol-replays/v1/metadata/{id}");
+                self.set(&uri, json!({ "gameId": id, "state": "watch", "downloadProgress": 100 }));
+                NO_CONTENT
+            }
+            ("POST", ["lol-replays", "v1", "rofls", gid, "watch"]) => {
+                let id: i64 = gid.parse().unwrap_or(0);
+                let uri = format!("/lol-replays/v1/metadata/{id}");
+                if self.res.get(&uri).and_then(|v| v["state"].as_str()) != Some("watch") {
+                    return fail(400, "REPLAY_NOT_DOWNLOADED");
+                }
+                NO_CONTENT
+            }
+            ("PUT", ["lol-voice", "v1", "sessions", sid]) => {
+                let is_muted = body["isMuted"].as_bool().unwrap_or(false);
+                let is_tx_muted = body["isTransmitMuted"].as_bool().unwrap_or(false);
+                let mut found = false;
+                if let Some(arr) = self.res.get("/lol-voice/v1/sessions").and_then(Value::as_array).cloned() {
+                    let next: Vec<Value> = arr
+                        .into_iter()
+                        .map(|mut s| {
+                            if s["id"] == *sid {
+                                s["isMuted"] = json!(is_muted);
+                                s["isTransmitMuted"] = json!(is_tx_muted);
+                                found = true;
+                            }
+                            s
+                        })
+                        .collect();
+                    if found {
+                        self.set("/lol-voice/v1/sessions", Value::Array(next));
+                        self.set("/lol-voice/v1/settings", json!({ "isMuted": is_muted, "isTransmitMuted": is_tx_muted }));
+                        return NO_CONTENT;
+                    }
+                }
+                fail(404, "VOICE_SESSION_NOT_FOUND")
+            }
+            ("PUT", ["lol-voice", "v1", "settings"]) => {
+                let is_muted = body["isMuted"].as_bool().unwrap_or(false);
+                let is_tx_muted = body["isTransmitMuted"].as_bool().unwrap_or(false);
+                self.set("/lol-voice/v1/settings", json!({ "isMuted": is_muted, "isTransmitMuted": is_tx_muted }));
+                NO_CONTENT
+            }
             _ => fail(404, "RESOURCE_NOT_FOUND"),
         }
     }
@@ -1754,6 +1818,13 @@ impl World {
                 .iter()
                 .find(|g| g["gameId"] == id)
                 .map_or_else(|| fail(404, "GAME_NOT_FOUND"), |g| (200, g.clone()));
+        }
+        if let Some(id) = path.strip_prefix("/lol-replays/v1/metadata/").and_then(|s| s.parse::<i64>().ok()) {
+            if let Some(existing) = self.res.get(path) {
+                return (200, existing.clone());
+            }
+            let state = if self.games.iter().any(|g| g["gameId"] == id) { "found" } else { "missingOrExpired" };
+            return (200, json!({ "gameId": id, "state": state, "downloadProgress": 0 }));
         }
         if let Some(id) = path.strip_prefix("/lol-summoner/v1/summoners/").and_then(|s| s.parse::<i64>().ok()) {
             return data::friend_summoner(id).map_or_else(|| fail(404, "SUMMONER_NOT_FOUND"), |s| (200, s));

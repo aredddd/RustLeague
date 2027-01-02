@@ -262,6 +262,8 @@ impl Model {
         if let Some((intent, true)) = &self.switch.joining {
             let here = self.lobby.as_ref().is_some_and(|l| match intent {
                 Intent::CreateQueue(id) => l.game_config.queue_id == *id,
+                Intent::CreatePractice => l.game_config.is_custom && l.game_config.game_mode == "PRACTICETOOL",
+                Intent::CreateCustomAram => l.game_config.is_custom && l.game_config.map_id == 12,
                 _ => l.game_config.is_custom,
             });
             if (here && (left || !creating)) || failed(self, OpKey::CreateLobby) || late {

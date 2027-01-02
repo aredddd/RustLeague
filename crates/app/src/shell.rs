@@ -42,6 +42,8 @@ struct Shell {
     ux_mute_gen: u64,
     /// Windows 事件驱动原生窗口毫秒级压制器（零 DLL 注入，100% 可逆还原）
     suppressor: UxSuppressor,
+    /// 本次接管周期是否已温和最小化过 WeGame 主窗口
+    wegame_minimized: bool,
     /// 缩到托盘前的位置，回来时还在原处
     bounds: Option<WindowBounds>,
     tray: Option<TrayIcon>,
@@ -53,7 +55,7 @@ struct Shell {
 impl Global for Shell {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum QuitKind {
+pub(crate) enum QuitKind {
     /// 默认退出：若在局外且由我们接管，由看门狗恢复官方界面
     RestoreOfficial,
     /// 仅退出 RustLeague，不拉起官方界面
@@ -81,10 +83,36 @@ fn keep_file() -> std::path::PathBuf {
     crate::diag::path().with_file_name(crate::diag::KEEP)
 }
 
+pub(crate) fn keep_ux_enabled() -> bool {
+    if cfg!(test) || cfg!(feature = "shots") {
+        return false;
+    }
+    keep_file().exists()
+}
+
+pub(crate) fn set_keep_ux(on: bool, cx: &mut App) {
+    if !cfg!(test) && !cfg!(feature = "shots") {
+        let _ = if on { std::fs::write(keep_file(), "") } else { std::fs::remove_file(keep_file()) };
+    }
+    crate::diag::line(format_args!("设置：官方界面{}", if on { "只收起不关闭" } else { "在大厅里关闭" }));
+    if cx.has_global::<Shell>() {
+        let store = cx.global::<Shell>().store.clone();
+        store.update(cx, |s, cx| s.act(Intent::KeepUx(on), cx));
+    }
+}
+
+/// 顶栏退出菜单调用，与托盘三档退出行为完全一致。
+pub(crate) fn request_quit(kind: QuitKind, cx: &mut App) {
+    if cx.has_global::<Shell>() {
+        quit(kind, cx);
+    }
+}
+
 /// `mock` 是模拟后台的目录，真客户端为空。
 pub fn launch(source: Arc<dyn ProcessSource>, mock: Option<PathBuf>, instance: Option<SingleInstance>, cx: &mut App) {
     crate::diag::start();
     crate::sound::load_muted();
+    crate::sound::load_bgm();
     crate::init(cx);
     let dog = Watchdog::spawn();
     let teller = dog.clone();
@@ -118,7 +146,7 @@ pub fn launch(source: Arc<dyn ProcessSource>, mock: Option<PathBuf>, instance: O
             WindowRequest::Hide => hide(cx),
         }),
         cx.observe(&store, move |store, cx| {
-            let (ours, want_mute, ux_running, want_suppress, restore_mode) = {
+            let (ours, want_mute, ux_running, want_suppress, restore_mode, connected, in_game) = {
                 let model = &store.read(cx).model;
                 // 对局中绝不让看门狗把官方界面拉回前台盖住游戏
                 let ours = matches!(model.ux.mode, UxMode::Ours | UxMode::GaveUp) && !model.phase.in_game();
@@ -131,12 +159,22 @@ pub fn launch(source: Arc<dyn ProcessSource>, mock: Option<PathBuf>, instance: O
                 } else {
                     RestoreMode::None
                 };
-                (ours, want_mute, model.ux_running, want_suppress, restore_mode)
+                (ours, want_mute, model.ux_running, want_suppress, restore_mode, model.connected, model.phase.in_game())
             };
             watch_dog.set_ours(ours);
             sync_ux_audio(want_mute, ux_running, cx);
             if cx.has_global::<Shell>() {
-                cx.global_mut::<Shell>().suppressor.sync(want_suppress, ux_running, restore_mode);
+                let shell = cx.global_mut::<Shell>();
+                shell.suppressor.sync(want_suppress, ux_running, restore_mode);
+                if !connected {
+                    shell.wegame_minimized = false;
+                } else if ours && !in_game && !shell.wegame_minimized {
+                    shell.wegame_minimized = true;
+                    cx.background_spawn(async {
+                        crate::launcher::minimize_wegame_window();
+                    })
+                    .detach();
+                }
             }
         }),
     ];
@@ -165,6 +203,7 @@ pub fn launch(source: Arc<dyn ProcessSource>, mock: Option<PathBuf>, instance: O
         ux_audio_state: (false, false),
         ux_mute_gen: 0,
         suppressor: UxSuppressor::spawn(),
+        wegame_minimized: false,
         bounds: None,
         tray,
         tray_update,
@@ -495,7 +534,8 @@ fn quit(kind: QuitKind, cx: &mut App) {
     if kind == QuitKind::QuitAll {
         store.update(cx, |s, cx| s.act(Intent::QuitClient, cx));
     }
-    // 立刻恢复原生客户端音量
+    // 立刻停掉自身 BGM 并恢复原生客户端音量
+    crate::sound::sync_bgm(crate::sound::BgmScene::Off);
     crate::ux_audio::set_ux_muted(false);
     // 销毁全部窗口，防止任务栏残留僵尸图标
     cx.global_mut::<Shell>().window = None;
@@ -581,12 +621,7 @@ fn tray(cx: &mut App) -> anyhow::Result<(TrayIcon, MenuItem)> {
         while let Ok(action) = rx.recv().await {
             cx.update(|cx| match action {
                 TrayAction::Open => show(true, cx),
-                TrayAction::Keep(on) => {
-                    let _ = if on { std::fs::write(keep_file(), "") } else { std::fs::remove_file(keep_file()) };
-                    crate::diag::line(format_args!("设置：官方界面{}", if on { "只收起不关闭" } else { "在大厅里关闭" }));
-                    let store = cx.global::<Shell>().store.clone();
-                    store.update(cx, |s, cx| s.act(Intent::KeepUx(on), cx));
-                }
+                TrayAction::Keep(on) => set_keep_ux(on, cx),
                 TrayAction::Sound(enable) => {
                     crate::sound::set_muted(!enable);
                     if enable {
@@ -690,6 +725,7 @@ mod tests {
                 ux_audio_state: (false, false),
                 ux_mute_gen: 0,
                 suppressor: UxSuppressor::noop(),
+                wegame_minimized: false,
                 bounds: None,
                 tray: None,
                 tray_update: None,

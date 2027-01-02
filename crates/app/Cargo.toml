@@ -59,6 +59,7 @@ pinyin = "0.10"
 tray-icon = { version = "0.28", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
+windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Media_Audio",

@@ -132,9 +132,19 @@ impl History {
     fn select(&mut self, id: i64, cx: &mut Context<Self>) {
         self.selected = Some(id);
         let alone = self.seen.games.iter().find(|g| g.id == id).is_some_and(|g| g.players.len() < 2);
-        if alone {
+        let connected = self.store.read(cx).model.connected;
+        if alone || connected {
             let store = self.store.clone();
-            cx.defer(move |cx| store.update(cx, |s, cx| s.act(Intent::OpenGame(id), cx)));
+            cx.defer(move |cx| {
+                store.update(cx, |s, cx| {
+                    if alone {
+                        s.act(Intent::OpenGame(id), cx);
+                    }
+                    if s.model.connected {
+                        s.act(Intent::LoadReplay(id), cx);
+                    }
+                })
+            });
         }
         cx.notify();
     }
@@ -475,14 +485,89 @@ impl History {
                 })
             })
         };
-        div()
+        let replay = store.model.replays.get(&game.id);
+        let dl_busy = store.model.ops.busy(flow::OpKey::ReplayDownload(game.id));
+        let watch_busy = store.model.ops.busy(flow::OpKey::ReplayWatch(game.id));
+        let (replay_label, replay_action) = replay_button_state(replay, dl_busy, watch_busy, store.model.connected);
+        let game_id = game.id;
+        let replay_btn: AnyElement = match replay_action {
+            Some(ReplayAction::Watch) => {
+                let s = self.store.clone();
+                hex_cta_sm(
+                    ("replay-watch", game_id as u64),
+                    replay_label,
+                    Some(Box::new(move |_, _, cx| s.update(cx, |s, cx| s.act(Intent::WatchReplay(game_id), cx)))),
+                )
+                .into_any_element()
+            }
+            Some(ReplayAction::Download) => {
+                let s = self.store.clone();
+                hex_outline(
+                    ("replay-dl", game_id as u64),
+                    replay_label,
+                    Some(Box::new(move |_, _, cx| s.update(cx, |s, cx| s.act(Intent::DownloadReplay(game_id), cx)))),
+                )
+                .h(px(30.))
+                .px(px(12.))
+                .text_color(gold_hi())
+                .into_any_element()
+            }
+            None => hex_outline(("replay-na", game_id as u64), replay_label, None).h(px(30.)).px(px(12.)).into_any_element(),
+        };
+        let detail_bar = row()
+            .flex_none()
+            .pb(px(10.))
+            .mb(px(10.))
+            .gap(px(10.))
+            .border_b_1()
+            .border_color(soft_line())
+            .child(bold(text::queue(game.queue), px(14.)).text_color(snow_hi()))
+            .child(note(text::clock(game.seconds as u64)).text_color(mist()))
+            .child(div().flex_1())
+            .child(replay_btn);
+        col()
             .p(px(14.))
             .rounded(RADIUS_S)
             .bg(alpha(ink1(), 0.86))
             .border_1()
             .border_color(brass_line())
+            .child(detail_bar)
             .child(score::table(store, &sides, compact, Some(&open)))
             .into_any_element()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplayAction {
+    Download,
+    Watch,
+}
+
+fn replay_button_state(
+    meta: Option<&lcu::types::ReplayMetadata>,
+    dl_busy: bool,
+    watch_busy: bool,
+    connected: bool,
+) -> (String, Option<ReplayAction>) {
+    if !connected {
+        return ("不可用".into(), None);
+    }
+    if watch_busy {
+        return ("打开中…".into(), None);
+    }
+    if dl_busy {
+        return ("下载中…".into(), None);
+    }
+    match meta.map(|m| m.state.as_str()) {
+        Some("watch") => ("观看回放".into(), Some(ReplayAction::Watch)),
+        Some("downloading") => {
+            let pct = meta.map_or(0, |m| m.download_progress);
+            let label = if (1..=99).contains(&pct) { format!("下载中 {pct}%") } else { "下载中…".into() };
+            (label, None)
+        }
+        Some("incompatible" | "missingOrExpired" | "lost" | "unsupported" | "error") => ("不可用".into(), None),
+        Some("found" | "download" | "retryDownload" | "checking") | None => ("下载回放".into(), Some(ReplayAction::Download)),
+        Some(_) => ("不可用".into(), None),
     }
 }
 
@@ -527,5 +612,28 @@ impl Render for History {
                     .child(div().id("detail").flex_1().min_w_0().h_full().overflow_y_scroll().child(self.detail(compact, cx))),
             )
             .when(self.choosing, |d| d.child(self.regions(cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lcu::types::ReplayMetadata;
+
+    #[test]
+    fn replay_button_maps_lcu_states_cleanly() {
+        let meta = |state: &str, p: i32| ReplayMetadata { game_id: 1, state: state.into(), download_progress: p };
+        assert_eq!(replay_button_state(None, false, false, true), ("下载回放".into(), Some(ReplayAction::Download)));
+        assert_eq!(
+            replay_button_state(Some(&meta("found", 0)), false, false, true),
+            ("下载回放".into(), Some(ReplayAction::Download))
+        );
+        assert_eq!(replay_button_state(Some(&meta("downloading", 42)), false, false, true), ("下载中 42%".into(), None));
+        assert_eq!(
+            replay_button_state(Some(&meta("watch", 100)), false, false, true),
+            ("观看回放".into(), Some(ReplayAction::Watch))
+        );
+        assert_eq!(replay_button_state(Some(&meta("missingOrExpired", 0)), false, false, true), ("不可用".into(), None));
+        assert_eq!(replay_button_state(Some(&meta("watch", 100)), false, false, false), ("不可用".into(), None));
     }
 }

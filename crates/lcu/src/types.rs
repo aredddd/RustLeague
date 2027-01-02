@@ -635,6 +635,25 @@ lcu_types! {
         level: i64,
         group_name: String,
     }
+
+    // ---- 回放与队内语音 ----
+    ReplayMetadata {
+        game_id: i64,
+        state: String,
+        download_progress: i32,
+    }
+    VoiceSession {
+        id: String,
+        status: String,
+        is_muted: bool,
+        is_transmit_muted: bool,
+        volume: i32,
+        participants: Vec<Value>,
+    }
+    VoiceSettings {
+        is_muted: bool,
+        is_transmit_muted: bool,
+    }
 }
 
 impl ParticipantStats {

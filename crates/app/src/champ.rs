@@ -77,6 +77,10 @@ pub struct ChampSelect {
     pub chat: Entity<ChatBox>,
     pub runes: Option<Entity<RuneEditor>>,
     pub menu: Option<Entity<Menu>>,
+    /// 鼠标悬停在底栏当前符文页上时展示全套符文预览浮层
+    rune_hover: bool,
+    /// 皮肤条是否只显示已拥有的皮肤与炫彩
+    owned_skins_only: bool,
     /// 上次画的是什么；那时缺不缺图、图到了第几批
     seen: Scene,
     hungry: bool,
@@ -154,6 +158,7 @@ impl ChampSelect {
             if store.read(cx).model.board.is_none() {
                 this.menu = None;
                 this.runes = None;
+                this.rune_hover = false;
             }
             let store = store.read(cx);
             let now = Scene::of(store);
@@ -166,7 +171,30 @@ impl ChampSelect {
         })
         .detach();
         let chat = cx.new(|cx| ChatBox::room(store.clone(), cx));
-        Self { store, grid, cards, chat, runes: None, menu: None, seen: Scene::default(), hungry: false, icons: 0 }
+        let owned_skins_only =
+            !cfg!(test) && !cfg!(feature = "shots") && crate::diag::path().with_file_name(crate::diag::OWNED_SKINS_ONLY).exists();
+        Self {
+            store,
+            grid,
+            cards,
+            chat,
+            runes: None,
+            menu: None,
+            rune_hover: false,
+            owned_skins_only,
+            seen: Scene::default(),
+            hungry: false,
+            icons: 0,
+        }
+    }
+
+    fn toggle_owned_skins(&mut self, cx: &mut Context<Self>) {
+        self.owned_skins_only = !self.owned_skins_only;
+        if !cfg!(test) && !cfg!(feature = "shots") {
+            let file = crate::diag::path().with_file_name(crate::diag::OWNED_SKINS_ONLY);
+            let _ = if self.owned_skins_only { std::fs::write(file, "") } else { std::fs::remove_file(file) };
+        }
+        cx.notify();
     }
 
     fn act(&self, intent: Intent) -> Click {
@@ -179,6 +207,7 @@ impl ChampSelect {
             return;
         }
         self.menu = None;
+        self.rune_hover = false;
         let store = self.store.clone();
         let editor = cx.new(|cx| RuneEditor::new(store, page, cx));
         cx.subscribe(&editor, |this, _, _: &crate::runes::Closed, cx| {
@@ -194,6 +223,7 @@ impl ChampSelect {
         if which == Which::Page && !self.store.read(cx).model.has_runes() {
             return;
         }
+        self.rune_hover = false;
         let store = self.store.clone();
         let menu = cx.new(|cx| Menu::new(store, which, cx));
         cx.subscribe(&menu, |this, _, _: &MenuClosed, cx| {
@@ -526,16 +556,42 @@ impl ChampSelect {
     fn skins(&self, me: &Seat, fit: Fit, cx: &Context<Self>) -> Div {
         let store = self.store.read(cx);
         let model = &store.model;
-        let skins: &[CarouselSkin] =
+        let all_skins: &[CarouselSkin] =
             if model.skins.first().is_some_and(|s| s.champion_id == me.champion) { &model.skins } else { &[] };
-        let current = skins.iter().find(|s| s.id == me.skin || s.child_skins.iter().any(|c| c.id == me.skin)).or(skins.first());
+        let current =
+            all_skins.iter().find(|s| s.id == me.skin || s.child_skins.iter().any(|c| c.id == me.skin)).or(all_skins.first());
+        let current_id = current.map(|s| s.id);
+        let skins = visible_skins(all_skins, current_id, self.owned_skins_only);
         let active_child = current.and_then(|s| s.child_skins.iter().find(|c| c.id == me.skin));
         let title = active_child
             .map(|c| c.display_name().to_string())
             .filter(|n| !n.is_empty())
             .or_else(|| current.map(|s| s.name.clone()).filter(|n| !n.is_empty()))
             .unwrap_or_else(|| model.champion_name(me.champion).to_string());
-        let variants = current.filter(|s| !s.child_skins.is_empty()).map(|parent| self.chromas(store, parent, me.skin, fit));
+        let variants = current
+            .filter(|s| !s.child_skins.is_empty())
+            .map(|parent| self.chromas(store, parent, me.skin, self.owned_skins_only, fit));
+        let owned_toggle = (all_skins.len() > 1).then(|| {
+            let on = self.owned_skins_only;
+            row()
+                .id("skins-owned-only")
+                .occlude()
+                .h(fit.p(26.))
+                .px(fit.p(10.))
+                .rounded_full()
+                .cursor_pointer()
+                .bg(if on { alpha(gold(), 0.24) } else { alpha(ink0(), 0.62) })
+                .border_1()
+                .border_color(if on { alpha(gold(), 0.9) } else { alpha(snow(), 0.16) })
+                .hover(|s| s.border_color(gold()))
+                .text_size(fit.p(12.))
+                .text_color(if on { gold_hi() } else { fog() })
+                .child("已拥有")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    crate::sound::play(crate::sound::Sound::Click);
+                    this.toggle_owned_skins(cx);
+                }))
+        });
         // 一行八张；多了就加行，三行还放不下再缩小
         let single = skins.len() == 1;
         let columns = skins.len().div_ceil(3).max(8);
@@ -550,7 +606,14 @@ impl ChampSelect {
             .bottom(fit.p(if skins.len() > 8 { 88. } else { 196. }))
             .items_center()
             .gap(fit.p(10.))
-            .child(bold(title, fit.p(32.)).truncate().text_color(snow_hi()))
+            .child(
+                row()
+                    .max_w_full()
+                    .justify_center()
+                    .gap(fit.p(10.))
+                    .child(bold(title, fit.p(32.)).truncate().text_color(snow_hi()))
+                    .children(owned_toggle),
+            )
             .children(variants)
             .when(!skins.is_empty(), |d| {
                 d.child(
@@ -635,8 +698,8 @@ impl ChampSelect {
             })
     }
 
-    /// 当前皮肤的炫彩与臻彩选择条：原版 + 全部子皮肤。
-    fn chromas(&self, store: &Store, parent: &CarouselSkin, selected: i64, fit: Fit) -> Div {
+    /// 当前皮肤的炫彩与臻彩选择条：原版 + 子皮肤（开启“已拥有”时隐藏未拥有子皮肤）。
+    fn chromas(&self, store: &Store, parent: &CarouselSkin, selected: i64, owned_only: bool, fit: Fit) -> Div {
         let base_on = selected == parent.id || selected == 0 || !parent.child_skins.iter().any(|c| c.id == selected);
         let base_usable = parent.is_usable();
         let base = row()
@@ -665,7 +728,7 @@ impl ChampSelect {
             .border_1()
             .border_color(alpha(snow(), 0.10))
             .child(base)
-            .children(parent.child_skins.iter().map(|c| {
+            .children(parent.child_skins.iter().filter(|c| !owned_only || c.is_usable() || c.id == selected).map(|c| {
                 let on = selected == c.id;
                 let usable = c.is_usable();
                 let preview_path = if !c.tile_path.is_empty() {
@@ -796,6 +859,12 @@ impl ChampSelect {
             .child(perk(store, page.and_then(|p| p.selected_perk_ids.first().copied()).unwrap_or(0), fit.p(34.)))
             .child(bold(page.map_or("没有符文页".into(), |p| p.name.clone()), fit.p(15.)).flex_1().min_w_0().truncate())
             .child(icon(Icon::Up, fit.p(16.), fog()))
+            .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                if this.rune_hover != *over {
+                    this.rune_hover = *over;
+                    cx.notify();
+                }
+            }))
             .on_click(self.opens(Which::Page, cx));
         row()
             .absolute()
@@ -827,6 +896,95 @@ impl ChampSelect {
             }))
     }
 
+    /// 悬停底栏当前符文页时浮现的紧凑全套预览（主系 + 副系 + 3 个属性小符文），不改动底栏尺寸与位置。
+    fn rune_preview(&self, fit: Fit, cx: &Context<Self>) -> Option<Div> {
+        if !self.rune_hover || self.menu.is_some() || self.runes.is_some() {
+            return None;
+        }
+        let store = self.store.read(cx);
+        let model = &store.model;
+        if !model.has_runes() {
+            return None;
+        }
+        let page = model.current_page()?;
+        let draft = flow::runes::RuneDraft::from_page(page);
+        let style_meta = |id: i64| model.styles.iter().find(|s| s.id == id);
+        let primary = style_meta(draft.primary);
+        let sub = style_meta(draft.sub);
+        let perk_chip = |id: i64, size: f32, bright: bool| {
+            let label = model.perks.get(&id).map_or(String::new(), |p| p.name.clone());
+            row().gap(fit.p(5.)).child(perk(store, id, fit.p(size)).rounded_full()).when(!label.is_empty(), |d| {
+                d.child(
+                    div()
+                        .max_w(fit.p(84.))
+                        .truncate()
+                        .text_size(fit.p(11.5))
+                        .text_color(if bright { snow_hi() } else { fog() })
+                        .child(label),
+                )
+            })
+        };
+        let card = col()
+            .p(fit.p(12.))
+            .gap(fit.p(10.))
+            .rounded(RADIUS)
+            .bg(alpha(ink1(), 0.96))
+            .border_1()
+            .border_color(brass_line_mid())
+            .shadow_lg()
+            .child(
+                row()
+                    .gap(fit.p(10.))
+                    .pb(fit.p(6.))
+                    .border_b_1()
+                    .border_color(soft_line())
+                    .children(primary.map(|s| {
+                        row()
+                            .gap(fit.p(5.))
+                            .child(div().size(fit.p(16.)).children(store.picture(&s.icon_path).map(|i| gpui::img(i).size_full())))
+                            .child(bold(s.name.clone(), fit.p(12.5)).text_color(gold_hi()))
+                    }))
+                    .children(sub.map(|s| {
+                        row()
+                            .gap(fit.p(5.))
+                            .child(note("·").text_color(mist()))
+                            .child(div().size(fit.p(15.)).children(store.picture(&s.icon_path).map(|i| gpui::img(i).size_full())))
+                            .child(bold(s.name.clone(), fit.p(12.)).text_color(snow()))
+                    }))
+                    .child(div().flex_1())
+                    .child(note(page.name.clone()).text_size(fit.p(11.5)).text_color(mist()).max_w(fit.p(140.)).truncate()),
+            )
+            .child(
+                row().gap(fit.p(10.)).children(
+                    draft
+                        .main
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .filter(|&(_, id)| id > 0)
+                        .map(|(i, id)| perk_chip(id, if i == 0 { 28. } else { 22. }, i == 0)),
+                ),
+            )
+            .child(
+                row()
+                    .gap(fit.p(10.))
+                    .children(draft.second.iter().copied().filter(|&id| id > 0).map(|id| perk_chip(id, 20., false)))
+                    .when(draft.shards.iter().any(|&id| id > 0), |d| {
+                        d.child(div().w(px(1.)).h(fit.p(16.)).bg(soft_line())).child(
+                            row().gap(fit.p(6.)).children(
+                                draft
+                                    .shards
+                                    .iter()
+                                    .copied()
+                                    .filter(|&id| id > 0)
+                                    .map(|id| perk(store, id, fit.p(18.)).rounded_full().border_1().border_color(brass_line())),
+                            ),
+                        )
+                    }),
+            );
+        Some(row().absolute().left(fit.p(fit.side())).w(fit.p(fit.centre)).bottom(fit.p(76.)).justify_center().child(card))
+    }
+
     fn exits(&self, fit: Fit, cx: &Context<Self>) -> Div {
         let store = self.store.read(cx);
         let model = &store.model;
@@ -855,6 +1013,13 @@ impl ChampSelect {
 
 fn opening(store: &Store) -> bool {
     store.model.ops.busy(OpKey::LaunchUx) || store.model.ops.busy(OpKey::ShowUx)
+}
+
+fn visible_skins(skins: &[CarouselSkin], current_id: Option<i64>, owned_only: bool) -> Vec<&CarouselSkin> {
+    if !owned_only {
+        return skins.iter().collect();
+    }
+    skins.iter().filter(|s| s.is_usable() || current_id == Some(s.id)).collect()
 }
 
 fn parse_hex(hex: &str) -> Option<Rgba> {
@@ -938,7 +1103,7 @@ impl Render for ChampSelect {
             .children(me.map(|me| self.skins(me, fit, cx)))
             .when(!stuck, |d| d.children(self.lock(board, fit, cx)))
             // 选卡片时先不摆符文，免得抢眼
-            .when(!choosing, |d| d.child(self.kit(fit, cx)))
+            .when(!choosing, |d| d.child(self.kit(fit, cx)).children(self.rune_preview(fit, cx)))
             .child(self.exits(fit, cx));
         let hungry = store.waits() != before;
         (self.hungry, self.icons) = (hungry, icons);
@@ -1376,5 +1541,15 @@ mod tests {
             assert!(fit.side() * fit.k >= 290., "{w}x{h} 两侧太窄");
             assert!(fit.lock() > SEAT_TOP + SEAT_STEP * 5.);
         }
+    }
+
+    #[test]
+    fn owned_skins_filter_keeps_usable_and_currently_equipped() {
+        let mk = |id: i64, owned: bool| CarouselSkin { id, champion_id: 1, unlocked: owned, ..Default::default() };
+        let all = vec![mk(1000, true), mk(1001, false), mk(1002, false), mk(1003, true)];
+        let full: Vec<i64> = visible_skins(&all, Some(1001), false).into_iter().map(|s| s.id).collect();
+        assert_eq!(full, vec![1000, 1001, 1002, 1003]);
+        let owned: Vec<i64> = visible_skins(&all, Some(1001), true).into_iter().map(|s| s.id).collect();
+        assert_eq!(owned, vec![1000, 1001, 1003], "未拥有但当前已装备的皮肤应保留，其余未拥有皮肤过滤");
     }
 }
