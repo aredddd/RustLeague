@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # 说明：
+  # 1. crates/app 依赖 tray-icon (default-features = false) 与 gpui_platform，面向 Windows/macOS 目标，
+  #    在 Linux 上未启用 libappindicator/ksni 特性无法编译 workspace；在 windows-latest 上可覆盖全部 #[cfg(windows)] 代码。
+  # 2. crates/app/src/shell.rs 中的 #[gpui::test] 依赖 app/shots 特性提供的 gpui/test-support，与 README.md 检查命令保持一致。
+  check:
+    name: Format, Clippy & Test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: check
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --features app/shots -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --features app/shots
+
+      - name: Run release script unit tests
+        run: python -X utf8 -m unittest discover -s tools/release -p "test_*.py" -v
+
+  windows-build:
+    name: Windows Release Build
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-release
+
+      - name: Build RustLeague release binary
+        run: cargo build --release --locked -p app --bin RustLeague

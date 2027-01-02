@@ -1,0 +1,232 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布或补发的 Git Tag（如 v0.6.1）；dry_run 为 true 时可留空按 Cargo.toml 版本试跑"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "仅试跑构建、脱敏校验与 Release Notes 生成（上传构建产物，不创建 GitHub Release、不同步 Gitee）"
+        required: false
+        default: true
+        type: boolean
+      prerelease:
+        description: "标记为预发布版本（Tag 含 '-' 时也会自动开启）"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  issues: read
+  pull-requests: read
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.tag || 'auto' }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, Verify & Publish Windows Release
+    runs-on: windows-latest
+    outputs:
+      published: ${{ steps.publish.outputs.published || 'false' }}
+      tag_name: ${{ steps.ver.outputs.tag_name }}
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - name: Resolve release parameters
+        id: meta
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:EVENT_NAME -eq "push") {
+            $tagName = $env:GITHUB_REF_NAME
+            $checkoutRef = $env:GITHUB_REF
+            $dryRun = "false"
+          } else {
+            $dryRun = if ($env:INPUT_DRY_RUN -eq "true") { "true" } else { "false" }
+            $tagName = $env:INPUT_TAG.Trim()
+            if ($tagName) {
+              if (-not $tagName.StartsWith("v")) {
+                throw "输入 tag 必须以 v 开头（例如 v0.6.1），当前值：$tagName"
+              }
+              $checkoutRef = $tagName
+            } else {
+              if ($dryRun -ne "true") {
+                throw "非试跑模式（dry_run=false）必须提供 tag 参数（例如 v0.6.1）"
+              }
+              $checkoutRef = $env:GITHUB_REF
+            }
+          }
+          "tag_name=$tagName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "checkout_ref=$checkoutRef" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "dry_run=$dryRun" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.checkout_ref }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Finalize tag and version
+        id: ver
+        shell: pwsh
+        env:
+          TAG_INPUT: ${{ steps.meta.outputs.tag_name }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cargoVersion = python -X utf8 -c 'import pathlib, sys; sys.path.insert(0, "tools/release"); import package_windows; print(package_windows.read_workspace_version(pathlib.Path("Cargo.toml")))'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cargoVersion = $cargoVersion.Trim()
+          if ($env:TAG_INPUT) {
+            $tagName = $env:TAG_INPUT
+            $version = $tagName.TrimStart("v")
+            $gitRef = $tagName
+          } else {
+            $tagName = "v$cargoVersion"
+            $version = $cargoVersion
+            $gitRef = "HEAD"
+          }
+          $isPrerelease = if ($env:INPUT_PRERELEASE -eq "true" -or $tagName.Contains("-")) { "true" } else { "false" }
+          "tag_name=$tagName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "git_ref=$gitRef" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "is_prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows
+
+      - name: Run release script self-tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -X utf8 -m unittest discover -s tools/release -p "test_*.py" -v
+
+      - name: Build sanitized exe, package zip and generate SHA256SUMS.txt
+        id: pkg
+        shell: pwsh
+        env:
+          DRY_RUN: ${{ steps.meta.outputs.dry_run }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cmdArgs = @(
+            "-X", "utf8",
+            "tools/release/package_windows.py",
+            "--version", $env:VERSION,
+            "--dist-dir", "dist",
+            "--github-output", $env:GITHUB_OUTPUT
+          )
+          if ($env:DRY_RUN -eq "true") {
+            $cmdArgs += "--allow-version-mismatch"
+          }
+          python @cmdArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Generate Release Notes
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ steps.ver.outputs.tag_name }}
+          GIT_REF: ${{ steps.ver.outputs.git_ref }}
+          ZIP_SHA256: ${{ steps.pkg.outputs.sha256 }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -X utf8 tools/release/release_notes.py `
+            --repo "${{ github.repository }}" `
+            --tag "$env:TAG_NAME" `
+            --ref "$env:GIT_REF" `
+            --sha256 "$env:ZIP_SHA256" `
+            --output "dist/RELEASE_NOTES.md"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content -Path "dist/RELEASE_NOTES.md" -Raw -Encoding utf8 | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: RustLeague-${{ steps.ver.outputs.version }}-release
+          retention-days: 14
+          path: |
+            dist/${{ steps.pkg.outputs.zip_name }}
+            dist/SHA256SUMS.txt
+            dist/RELEASE_NOTES.md
+
+      - name: Create or update GitHub Release
+        id: publish
+        if: steps.meta.outputs.dry_run != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ steps.ver.outputs.tag_name }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          IS_PRERELEASE: ${{ steps.ver.outputs.is_prerelease }}
+          ZIP_PATH: ${{ steps.pkg.outputs.zip_path }}
+          SUMS_PATH: ${{ steps.pkg.outputs.sha256sums_path }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $title = "RustLeague $env:VERSION"
+          $ErrorActionPreference = "Continue"
+          gh release view "$env:TAG_NAME" --repo "${{ github.repository }}" 2>$null | Out-Null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = "Stop"
+
+          if ($exists) {
+            $editArgs = @(
+              "release", "edit", $env:TAG_NAME,
+              "--repo", "${{ github.repository }}",
+              "--title", $title,
+              "--notes-file", "dist/RELEASE_NOTES.md",
+              "--prerelease=$($env:IS_PRERELEASE)"
+            )
+            gh @editArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            gh release upload $env:TAG_NAME $env:ZIP_PATH $env:SUMS_PATH --repo "${{ github.repository }}" --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            $createArgs = @(
+              "release", "create", $env:TAG_NAME,
+              $env:ZIP_PATH, $env:SUMS_PATH,
+              "--repo", "${{ github.repository }}",
+              "--title", $title,
+              "--notes-file", "dist/RELEASE_NOTES.md"
+            )
+            if ($env:IS_PRERELEASE -eq "true") {
+              $createArgs += "--prerelease"
+            }
+            gh @createArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          "published=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+  # GitHub Actions 使用默认 GITHUB_TOKEN 创建 Release 时不会自动触发其他 workflow 的 on: release: published，
+  # 因此通过 workflow_call 直接复用 sync-gitee.yml，确保打 tag v* 一次自动完成 GitHub Release + Gitee 同步。
+  # 若仓库未配置 GITEE_TOKEN secret，sync-gitee.yml 会输出 notice 并温和跳过，不会导致发布失败。
+  sync-gitee:
+    name: Sync Release to Gitee
+    needs: release
+    if: needs.release.outputs.published == 'true'
+    uses: ./.github/workflows/sync-gitee.yml
+    with:
+      release_tag: ${{ needs.release.outputs.tag_name }}
+    secrets: inherit
