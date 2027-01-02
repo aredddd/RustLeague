@@ -288,6 +288,14 @@ impl Store {
                     let state = data["state"].as_str().or(data.as_str()).unwrap_or_default();
                     diag::line(format_args!("后台要求官方界面：{}", trace::word(state)));
                 }
+                uri::QUEUES => {
+                    let ids: Vec<String> = lcu::json::parse_list::<lcu::types::Queue>(data.clone())
+                        .into_iter()
+                        .filter(flow::room::is_lobby_selectable_queue)
+                        .map(|q| q.id.to_string())
+                        .collect();
+                    diag::line(format_args!("可用模式（{} 个）：{}", ids.len(), ids.join(" ")));
+                }
                 _ => {}
             }
         }

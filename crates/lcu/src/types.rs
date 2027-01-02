@@ -119,6 +119,8 @@ lcu_types! {
         short_name: String,
         description: String,
         category: String,
+        #[serde(rename = "type")]
+        queue_type: String,
         game_mode: String,
         map_id: i64,
         is_ranked: bool,
@@ -127,6 +129,8 @@ lcu_types! {
         queue_availability: String,
         show_position_selector: bool,
         maximum_participant_list_size: i64,
+        allowable_premade_sizes: Vec<i64>,
+        game_select_category: String,
         game_select_mode_group: String,
         game_select_priority: i64,
     }

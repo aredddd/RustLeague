@@ -58,10 +58,80 @@ pub enum HttpError {
     BadBody,
 }
 
-/// 给人看的拒绝原因。后台给的是中文就照用；英文原文不上界面，由日志记。
+/// 给人看的拒绝原因。后台给的是中文就照用；已知的常见 LCU 错误码翻成清晰中文；
+/// 未知英文原文不上界面，仍完整写入诊断日志。
 pub fn refusal(message: &str) -> &str {
     let chinese = message.chars().any(|c| matches!(c, '\u{4e00}'..='\u{9fff}'));
-    if chinese && !message.contains(|c: char| c.is_ascii_alphabetic()) { message } else { "客户端没有接受" }
+    if chinese && !message.contains(|c: char| c.is_ascii_alphabetic()) {
+        return message;
+    }
+    known_refusal(message).unwrap_or("客户端没有接受")
+}
+
+fn known_refusal(message: &str) -> Option<&'static str> {
+    if message.is_empty() {
+        return None;
+    }
+    let lower = message.to_ascii_lowercase();
+    const KNOWN: &[(&str, &str)] = &[
+        ("queue_disabled", "该模式暂未开放或已下线"),
+        ("queue_not_available", "该模式暂未开放或已下线"),
+        ("queue_unavailable", "该模式暂未开放或已下线"),
+        ("queue_unsupported", "该模式暂未开放或已下线"),
+        ("invalid_queue", "该模式暂未开放或已下线"),
+        ("unknown_queue", "该模式暂未开放或已下线"),
+        ("queue_not_found", "该模式暂未开放或已下线"),
+        ("queue is disabled", "该模式暂未开放或已下线"),
+        ("queue not available", "该模式暂未开放或已下线"),
+        ("queue unavailable", "该模式暂未开放或已下线"),
+        ("gamemodenotsupportedexception", "该模式暂未开放或已下线"),
+        ("player_not_eligible", "当前账号暂不满足该模式条件或受到限制"),
+        ("not_eligible", "当前账号暂不满足该模式条件或受到限制"),
+        ("doesnt_meet_requirements", "当前账号暂不满足该模式条件或受到限制"),
+        ("gatekeeper_restricted", "当前账号暂不满足该模式条件或受到限制"),
+        ("player_banned", "当前账号暂不满足该模式条件或受到限制"),
+        ("userbannedexception", "当前账号暂不满足该模式条件或受到限制"),
+        ("ranked_suspension", "当前账号排位资格受限"),
+        ("queue_restricted", "当前账号暂不满足该模式条件或受到限制"),
+        ("party_full", "当前队伍人数超出该模式上限"),
+        ("game_full", "当前队伍人数超出该模式上限"),
+        ("team_full", "当前队伍人数超出该模式上限"),
+        ("maximum_party_size", "当前队伍人数超出该模式上限"),
+        ("too_many_players", "当前队伍人数超出该模式上限"),
+        ("team_max_size", "当前队伍人数超出该模式上限"),
+        ("invalid_party_size", "当前队伍人数不符合该模式要求"),
+        ("gamefullexception", "当前队伍人数超出该模式上限"),
+        ("teamfullexception", "当前队伍人数超出该模式上限"),
+        ("toomanyplayersexception", "当前队伍人数超出该模式上限"),
+        ("not_enough_players", "当前队伍人数不足"),
+        ("team_min_size", "当前队伍人数不足"),
+        ("notenoughplayersexception", "当前队伍人数不足"),
+        ("not_leader", "只有房主可以执行该操作"),
+        ("not_party_leader", "只有房主可以执行该操作"),
+        ("must_be_leader", "只有房主可以执行该操作"),
+        ("only_leader", "只有房主可以执行该操作"),
+        ("gameflow prevented", "当前处于对局或结算流程中，请先退出当前状态"),
+        ("gameflow_locked", "当前处于对局或结算流程中，请先退出当前状态"),
+        ("gameflowlocked", "当前处于对局或结算流程中，请先退出当前状态"),
+        ("player_already_in_game", "当前处于对局或结算流程中，请先退出当前状态"),
+        ("playeralreadyingameexception", "当前处于对局或结算流程中，请先退出当前状态"),
+        ("already_in_game", "当前处于对局或结算流程中，请先退出当前状态"),
+        ("invalid_game_state", "当前处于对局或结算流程中，请先退出当前状态"),
+        ("invalidgamestateexception", "当前处于对局或结算流程中，请先退出当前状态"),
+        ("invalid_lobby", "房间状态冲突，请先离开旧房间后重试"),
+        ("already_in_lobby", "当前已在房间中，请先离开旧房间后重试"),
+        ("lobby_exists", "当前已在房间中，请先离开旧房间后重试"),
+        ("cannot_change_queue", "当前房间无法直接切换该模式，请先离开旧房间后重试"),
+        ("stalegameversionexception", "客户端正在更新或版本不一致，请稍候"),
+        ("version_mismatch", "客户端正在更新或版本不一致，请稍候"),
+        ("client_patching", "客户端正在更新中，请稍候"),
+        ("gamenamenotuniqueexception", "房间名已被占用，请重试"),
+        ("invalid_custom_game_name", "房间名不符合规范"),
+        ("invalidcustomgamenameexception", "房间名不符合规范"),
+        ("service_unavailable", "客户端组队服务暂时不可用，请稍后重试"),
+        ("party_service_unavailable", "客户端组队服务暂时不可用，请稍后重试"),
+    ];
+    KNOWN.iter().find(|(k, _)| lower.contains(k)).map(|(_, text)| *text)
 }
 
 /// 拒绝原因最多留这么多个字，超过的截掉。
@@ -190,10 +260,25 @@ fn to_json(body: Bytes) -> Result<Value, HttpError> {
 }
 
 fn error_message(body: &[u8]) -> String {
-    serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|v| v.get("message")?.as_str().map(|s| s.chars().take(REASON_MAX).collect()))
-        .unwrap_or_default()
+    let Ok(v) = serde_json::from_slice::<Value>(body) else { return String::new() };
+    let msg = v.get("message").and_then(Value::as_str).unwrap_or_default().trim();
+    let code = v.get("errorCode").and_then(Value::as_str).unwrap_or_default().trim();
+    let pure_chinese =
+        msg.chars().any(|c| matches!(c, '\u{4e00}'..='\u{9fff}')) && !msg.contains(|c: char| c.is_ascii_alphabetic());
+    if pure_chinese {
+        return msg.chars().take(REASON_MAX).collect();
+    }
+    let generic_code = code.is_empty()
+        || code.eq_ignore_ascii_case("RPC_ERROR")
+        || code.eq_ignore_ascii_case("BAD_REQUEST")
+        || code.eq_ignore_ascii_case("INTERNAL_SERVER_ERROR");
+    let combined = match (msg.is_empty(), generic_code) {
+        (false, false) if !msg.to_ascii_lowercase().contains(&code.to_ascii_lowercase()) => format!("{code}: {msg}"),
+        (false, _) => msg.to_string(),
+        (true, _) if !code.is_empty() => code.to_string(),
+        _ => String::new(),
+    };
+    combined.chars().take(REASON_MAX).collect()
 }
 
 fn basic_auth(token: &str) -> header::HeaderValue {
@@ -304,6 +389,27 @@ mod tests {
         assert_eq!(refused(""), "客户端没有接受");
         assert_eq!(refused("你已被禁言"), "你已被禁言");
         assert_eq!(refused("fromId 不对"), "客户端没有接受");
+    }
+
+    #[test]
+    fn known_lcu_lobby_errors_translate_to_clear_chinese() {
+        let refused = |message: &str| HttpError::Status { status: 400, message: message.into() }.to_string();
+        assert_eq!(refused("QUEUE_DISABLED"), "该模式暂未开放或已下线");
+        assert_eq!(refused("QUEUE_NOT_AVAILABLE"), "该模式暂未开放或已下线");
+        assert_eq!(refused("PLAYER_NOT_ELIGIBLE: level too low"), "当前账号暂不满足该模式条件或受到限制");
+        assert_eq!(refused("MAXIMUM_PARTY_SIZE"), "当前队伍人数超出该模式上限");
+        assert_eq!(refused("NOT_LEADER"), "只有房主可以执行该操作");
+        assert_eq!(refused("Gameflow prevented a lobby."), "当前处于对局或结算流程中，请先退出当前状态");
+        assert_eq!(refused("INVALID_LOBBY"), "房间状态冲突，请先离开旧房间后重试");
+        assert_eq!(
+            error_message(br#"{"errorCode":"QUEUE_DISABLED","httpStatus":400,"message":"Error creating lobby"}"#),
+            "QUEUE_DISABLED: Error creating lobby"
+        );
+        assert_eq!(error_message(br#"{"errorCode":"PLAYER_NOT_ELIGIBLE","httpStatus":403,"message":""}"#), "PLAYER_NOT_ELIGIBLE");
+        assert_eq!(
+            error_message(r#"{"errorCode":"RPC_ERROR","httpStatus":400,"message":"你已被禁言"}"#.as_bytes()),
+            "你已被禁言"
+        );
     }
 
     #[test]

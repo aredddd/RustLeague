@@ -68,7 +68,7 @@ impl Realm {
         match self {
             Self::Rift => "5V5 召唤师峡谷",
             Self::Aram => "5V5 嚎哭深渊",
-            Self::Tft if q.id == 1160 => "4×2 云顶之弈",
+            Self::Tft if q.id == 1160 || q.name.contains("双人") || q.short_name.contains("双人") => "4×2 云顶之弈",
             Self::Tft => "8人 云顶之弈",
             Self::Other if q.map_id == 30 || q.game_mode == "CHERRY" => "2V2 斗魂竞技场",
             Self::Other => "限时轮换",
@@ -202,7 +202,14 @@ impl LobbyView {
         let store = self.store.read(cx);
         let model = &store.model;
         let mut all_queues: Vec<_> = model.queues.iter().filter(|q| flow::room::is_lobby_selectable_queue(q)).collect();
-        all_queues.sort_by_key(|q| (FAVOURITES.iter().position(|&f| f == q.id).unwrap_or(99), !q.is_ranked, q.id));
+        all_queues.sort_by_key(|q| {
+            (
+                FAVOURITES.iter().position(|&f| f == q.id).unwrap_or(99),
+                !q.is_ranked,
+                std::cmp::Reverse(q.game_select_priority),
+                q.id,
+            )
+        });
         let hidden_queues: Vec<_> = all_queues.iter().copied().filter(|q| self.hidden.contains(&q.id)).collect();
         let queues: Vec<_> = all_queues.iter().copied().filter(|q| !self.hidden.contains(&q.id)).collect();
         let open = |intent: Intent| Some(self.act(intent));
@@ -1551,7 +1558,7 @@ mod tests {
             game_mode: "TFT".into(),
             map_id: 22,
             is_ranked: true,
-            is_visible: false,
+            is_visible: true,
             queue_availability: "Available".into(),
             game_select_mode_group: "kTeamfightTactics".into(),
             ..Default::default()
@@ -1560,5 +1567,9 @@ mod tests {
         assert_eq!(queue_rank_type(&s19_ranked), "RANKED_TFT");
         assert_eq!(title(&s19_ranked), "云顶S19排位");
         assert!(flow::room::is_lobby_selectable_queue(&s19_ranked));
+
+        let mut hidden_s19 = s19_ranked.clone();
+        hidden_s19.is_visible = false;
+        assert!(!flow::room::is_lobby_selectable_queue(&hidden_s19));
     }
 }

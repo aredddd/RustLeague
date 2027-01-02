@@ -1155,13 +1155,22 @@ impl World {
         }
         let queue = queue.unwrap_or(0);
         let info = self.res["/lol-game-queues/v1/queues"].as_array().into_iter().flatten().find(|q| q["id"] == queue).cloned();
-        if !custom && info.as_ref().is_none_or(|q| q["queueAvailability"] != "Available") {
+        if !custom && info.as_ref().is_none_or(|q| q["queueAvailability"] != "Available" || q["isVisible"] != true) {
             return fail(400, "QUEUE_NOT_AVAILABLE");
         }
         let info = info.unwrap_or_default();
         let cfg = &body["customGameLobby"]["configuration"];
         let game_mode = if custom { cfg["gameMode"].clone() } else { info["gameMode"].clone() };
         let map_id = if custom { cfg["mapId"].clone() } else { info["mapId"].clone() };
+        // 真实 16.x 客户端（TFT Bridge）：跨英雄联盟与云顶之弈或从自定义房间切常规房间时，必须先 DELETE 旧房
+        if let Some(prev) = self.res.get("/lol-lobby/v2/lobby") {
+            let prev_custom = prev["gameConfig"]["isCustom"] == true;
+            let prev_tft = prev["gameConfig"]["gameMode"] == "TFT" || prev["gameConfig"]["mapId"] == 22;
+            let next_tft = !custom && (game_mode == "TFT" || map_id == 22);
+            if prev_tft != next_tft || (prev_custom && !custom) {
+                return fail(400, "CANNOT_CHANGE_QUEUE");
+            }
+        }
         let me = Self::member(ME, true);
         let lobby = json!({
             "partyId": "party-1", "partyType": "open", "canStartActivity": true, "multiUserChatId": "", "invitations": [], "restrictions": null, "warnings": null,
@@ -1221,7 +1230,12 @@ impl World {
                 self.ux_visible = false;
                 NO_CONTENT
             }
-            ("POST", ["lol-lobby", "v2", "lobby"]) => self.create_lobby(body),
+            ("POST", ["lol-lobby", "v2", "lobby"]) => {
+                if matches!(self.phase, "WaitingForStats" | "PreEndOfGame" | "EndOfGame") {
+                    return fail(500, "Gameflow prevented a lobby.");
+                }
+                self.create_lobby(body)
+            }
             ("DELETE", ["lol-lobby", "v2", "lobby"]) => {
                 // 真实 LCU 在结算/等待结算/点赞阶段调用 DELETE /lol-lobby/v2/lobby 会被拒绝（404/409）
                 if matches!(self.phase, "WaitingForStats" | "PreEndOfGame" | "EndOfGame") {

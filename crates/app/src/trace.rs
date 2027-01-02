@@ -83,14 +83,25 @@ pub fn roster(data: Option<&Value>) -> String {
     }
 }
 
-/// 请求里可以原样记的部分：只有禁用、选择时的英雄编号和是否锁定，别的内容一概不记。
+/// 请求里可以原样记的部分：禁用/选择的英雄编号和是否锁定，以及建房的目标队列编号与模式（绝不记录房间名、密码或聊天内容）。
 pub fn choice(path: &str, body: Option<&Value>) -> String {
-    if !path.starts_with("/lol-champ-select/v1/session/actions/") {
-        return String::new();
-    }
     let Some(body) = body else { return String::new() };
-    let kind = body["type"].as_str().map_or("", word);
-    format!(" 英雄 {} 锁定 {} {kind}", body["championId"], body["completed"].as_bool().unwrap_or(false))
+    if path.starts_with("/lol-champ-select/v1/session/actions/") {
+        let kind = body["type"].as_str().map_or("", word);
+        return format!(" 英雄 {} 锁定 {} {kind}", body["championId"], body["completed"].as_bool().unwrap_or(false));
+    }
+    if path == "/lol-lobby/v2/lobby" {
+        let qid = body["queueId"].as_i64();
+        let mode = body["customGameLobby"]["configuration"]["gameMode"].as_str().map(word);
+        let custom = body["customGameLobby"].is_object() || body["isCustom"].as_bool().unwrap_or(false);
+        return match (qid, custom, mode) {
+            (Some(id), true, Some(m)) => format!(" 队列 {id} 自定义 {m}"),
+            (None, true, Some(m)) => format!(" 自定义 {m}"),
+            (Some(id), _, _) => format!(" 队列 {id}"),
+            _ => String::new(),
+        };
+    }
+    String::new()
 }
 
 /// 当前选人情况的一句话，有变化才写日志。
@@ -184,6 +195,21 @@ mod tests {
         let action = "/lol-champ-select/v1/session/actions/3";
         let body = json!({ "championId": 122, "completed": true, "type": "ban", "note": "张三" });
         assert_eq!(choice(action, Some(&body)), " 英雄 122 锁定 true ban");
+        assert_eq!(choice("/lol-lobby/v2/lobby", Some(&json!({ "queueId": 1100 }))), " 队列 1100");
+        assert_eq!(
+            choice(
+                "/lol-lobby/v2/lobby",
+                Some(&json!({
+                    "queueId": 3140,
+                    "customGameLobby": {
+                        "lobbyName": "张三的训练",
+                        "lobbyPassword": "1234",
+                        "configuration": { "gameMode": "PRACTICETOOL" }
+                    }
+                }))
+            ),
+            " 队列 3140 自定义 PRACTICETOOL"
+        );
         assert_eq!(choice("/lol-chat/v1/conversations/x/messages", Some(&json!({ "body": "你好" }))), "");
     }
 

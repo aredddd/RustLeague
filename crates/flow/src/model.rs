@@ -80,7 +80,7 @@ pub fn wanted(u: &str) -> bool {
         tft::uri::LOADOUTS_PREFIX,
         tft::uri::SELECTION_PREFIX,
     ];
-    const EXACT: [&str; 13] = [
+    const EXACT: [&str; 14] = [
         uri::SESSION,
         uri::CARDS,
         uri::UX_REQUEST,
@@ -89,6 +89,7 @@ pub fn wanted(u: &str) -> bool {
         uri::SKINS,
         uri::PAGES,
         uri::PERK_INVENTORY,
+        uri::QUEUES,
         goods::uri::LOOT,
         goods::uri::MISSIONS,
         goods::uri::GRANTS_PUSH,
@@ -350,7 +351,7 @@ pub struct Model {
     pub custom_queues: Option<CustomGameQueues>,
     pub custom_non_default: Option<CustomGameQueues>,
     pending_create: Option<PendingCreate>,
-    exiting_postgame: bool,
+    pub(crate) exiting_postgame: bool,
     pending_postgame: Option<(u64, PostgameStep)>,
     pub eog: Option<EndOfGame>,
     pub honor_step: Option<String>,
@@ -441,6 +442,7 @@ impl Model {
                     uri::RANKED,
                     uri::PAGES,
                     uri::PERK_INVENTORY,
+                    uri::QUEUES,
                     uri::CUSTOM_QUEUES,
                     uri::CUSTOM_QUEUES_NON_DEFAULT,
                     uri::EOG,
@@ -1508,17 +1510,27 @@ impl Model {
         });
     }
 
-    pub(crate) fn create_room(&mut self, intent: &Intent, now: Millis, fx: &mut Effects) {
+    pub(crate) fn create_room(&mut self, intent: &Intent, tried_fallback: bool, now: Millis, fx: &mut Effects) {
         match *intent {
             Intent::CreateQueue(id) => {
-                self.pending_create = None;
-                self.post(OpKey::CreateLobby, uri::LOBBY, Some(json!({ "queueId": id })), now, fx);
+                self.send_create_queue(id, tried_fallback, now, fx);
             }
             Intent::CreatePractice | Intent::CreateCustom { .. } | Intent::CreateCustomAram => {
                 let (body, legacy) = self.build_custom_lobby_body(intent, now, None);
-                self.send_create_custom(intent.clone(), body, legacy, false, now, fx);
+                self.send_create_custom(intent.clone(), body, legacy, tried_fallback, now, fx);
             }
             _ => {}
+        }
+    }
+
+    fn send_create_queue(&mut self, id: i64, tried_fallback: bool, now: Millis, fx: &mut Effects) {
+        if !self.connected {
+            self.error(format!("{}失败：没有连上客户端", OpKey::CreateLobby.label()), now);
+            return;
+        }
+        if let Some(op) = self.ops.begin(OpKey::CreateLobby, now) {
+            self.pending_create = Some(PendingCreate { op, intent: Intent::CreateQueue(id), legacy: false, tried_fallback });
+            fx.push(Effect::Send { op, method: Method::Post, path: uri::LOBBY.into(), body: Some(json!({ "queueId": id })) });
         }
     }
 
@@ -1677,7 +1689,7 @@ impl Model {
         self.custom_queues.as_ref().and_then(|c| c.game_server_regions.iter().find(|r| !r.is_empty())).map_or("", String::as_str)
     }
 
-    fn exit_postgame(&mut self, now: Millis, fx: &mut Effects) {
+    pub(crate) fn exit_postgame(&mut self, now: Millis, fx: &mut Effects) {
         match self.phase {
             Phase::PreEndOfGame => {
                 self.exiting_postgame = true;
@@ -1740,9 +1752,9 @@ impl Model {
         if op & DEAL_BIT != 0 {
             return self.deal_sent(op, result, now, fx);
         }
-        let status_code = match &result {
-            Err(HttpError::Status { status, .. }) => Some(*status),
-            _ => None,
+        let (status_code, status_message) = match &result {
+            Err(HttpError::Status { status, message }) => (Some(*status), message.as_str()),
+            _ => (None, ""),
         };
         let Some((key, state)) = self.ops.finish(op, result.as_ref().map(drop), now) else { return };
         let pending_create = self.pending_create.take_if(|p| p.op == op);
@@ -1754,6 +1766,14 @@ impl Model {
             }
             // 收不起来就让它留着，不值得打断用户；结果已经写进日志
             OpState::Failed(_) if key == OpKey::MinimizeUx => {}
+            // 离开房间时后台回 404 / LOBBY_NOT_FOUND 说明后台已无房间（对照官方 rcp-fe-lol-parties 处理：直接清本地状态并放行后续建房）
+            OpState::Failed(_)
+                if key == OpKey::LeaveLobby
+                    && (status_code == Some(404) || status_message.to_ascii_lowercase().contains("lobby_not_found")) =>
+            {
+                self.ops.forget(|k| k == OpKey::LeaveLobby);
+                self.clear_missing_lobby();
+            }
             // 仅在后台明确以 4xx 拒绝 kill-ux（常见于部分外服环境）时自动降级为只收起；瞬时超时/连接波动不锁死
             OpState::Failed(_) if key == OpKey::KillUx => {
                 if status_code.is_some_and(|s| (400..500).contains(&s)) {
@@ -1762,11 +1782,24 @@ impl Model {
                 }
             }
             OpState::Failed(_) if matches!(key, OpKey::TftCosmetic(_)) && self.tft_sent(op, false, now, fx) => {}
+            // 常规/云顶队列建房若因旧房/跨模式状态冲突被拒，自动执行一次“先退旧房再重建”恢复
+            OpState::Failed(_)
+                if key == OpKey::CreateLobby
+                    && pending_create
+                        .as_ref()
+                        .is_some_and(|p| matches!(p.intent, Intent::CreateQueue(_)) && !p.tried_fallback)
+                    && is_lobby_conflict_error(status_code, status_message, self.lobby.is_some()) =>
+            {
+                let p = pending_create.expect("已检查存在");
+                self.retry_create_after_leave(p.intent, now, fx);
+            }
             // 训练模式/自定义建房若遭服务端状态码拒绝，自动在 16.x queueId 与旧版 isCustom 协议之间降级重试一次
             OpState::Failed(_)
                 if key == OpKey::CreateLobby
                     && status_code.is_some()
-                    && pending_create.as_ref().is_some_and(|p| !p.tried_fallback) =>
+                    && pending_create
+                        .as_ref()
+                        .is_some_and(|p| !matches!(p.intent, Intent::CreateQueue(_)) && !p.tried_fallback) =>
             {
                 let p = pending_create.expect("已检查存在");
                 let (body, next_legacy) = self.build_custom_lobby_body(&p.intent, now, Some(!p.legacy));
@@ -1788,12 +1821,8 @@ impl Model {
                     && self.retry_exit_postgame(pending_postgame.unwrap(), now, fx) => {}
             OpState::Failed(why) => {
                 let text = if key == OpKey::CreateLobby {
-                    match status_code {
-                        Some(409) => "创建房间失败：房间名已被占用，请重试".into(),
-                        Some(437) => "创建房间失败：房间名不符合规范".into(),
-                        Some(423) => "创建房间失败：客户端正在更新中".into(),
-                        _ => format!("{}失败：{why}", key.label()),
-                    }
+                    let is_custom = pending_create.as_ref().is_some_and(|p| !matches!(p.intent, Intent::CreateQueue(_)));
+                    format_create_lobby_error(status_code, &why, is_custom)
                 } else {
                     format!("{}失败：{why}", key.label())
                 };
@@ -1926,6 +1955,60 @@ impl Model {
 }
 
 const HOVER_BIT: u64 = 1 << 63;
+
+/// 判断建房被拒是否由残留旧房间 / 跨模式 party 冲突引起，适合做一次“先 DELETE 再重试”。
+fn is_lobby_conflict_error(status: Option<u16>, message: &str, had_lobby: bool) -> bool {
+    let lower = message.to_ascii_lowercase();
+    let permanent = lower.contains("queue_disabled")
+        || lower.contains("queue_not_available")
+        || lower.contains("queue_unavailable")
+        || lower.contains("queue_unsupported")
+        || lower.contains("invalid_queue")
+        || lower.contains("unknown_queue")
+        || lower.contains("player_not_eligible")
+        || lower.contains("not_eligible")
+        || lower.contains("gatekeeper_restricted")
+        || lower.contains("rejected")
+        || matches!(status, Some(401 | 403 | 423 | 435 | 503));
+    if permanent {
+        return false;
+    }
+    let explicit_conflict = lower.contains("invalid_lobby")
+        || lower.contains("already_in_lobby")
+        || lower.contains("lobby_exists")
+        || lower.contains("cannot_change_queue")
+        || lower.contains("not_leader")
+        || lower.contains("not_party_leader")
+        || lower.contains("gameflow prevented")
+        || lower.contains("party_remake")
+        || lower.contains("cross_game")
+        || lower.contains("incompatible_party");
+    explicit_conflict || (had_lobby && matches!(status, Some(400 | 409 | 500)))
+}
+
+/// 将建房失败的状态码和错误说明组织为清晰中文提示；已翻译过的错误优先保留。
+fn format_create_lobby_error(status: Option<u16>, why: &str, is_custom: bool) -> String {
+    if why != "客户端没有接受" {
+        return format!("创建房间失败：{why}");
+    }
+    let detail = match status {
+        Some(401) => "当前账号受到限制，无法进入该模式",
+        Some(403) => "当前账号暂不满足该模式条件或受到限制",
+        Some(409) if is_custom => "房间名已被占用，请重试",
+        Some(409) => "房间状态冲突，请先离开旧房间后重试",
+        Some(423) => "客户端正在更新或当前阶段已锁定，请稍候",
+        Some(430 | 530) => "当前处于对局或结算流程中，请先退出当前状态",
+        Some(431 | 432 | 434) => "当前队伍人数超出该模式上限",
+        Some(433) => "当前队伍人数不足",
+        Some(435) => "该模式暂未开放或已下线",
+        Some(437) => "房间名不符合规范",
+        Some(438 | 531) => "客户端版本不一致，请稍候",
+        Some(503) => "客户端组队服务暂时不可用，请稍后重试",
+        _ => why,
+    };
+    format!("创建房间失败：{detail}")
+}
+
 /// 只保留自定义房间名允许的中文、字母和数字，去掉标点并截短，避免触发 InvalidCustomGameNameException (437)。
 fn sanitize_lobby_owner(name: &str) -> String {
     name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '\u{4e00}'..='\u{9fff}')).take(10).collect()
@@ -2174,5 +2257,135 @@ mod tests {
             fx_refuse.iter().any(|e| matches!(e, super::Effect::Send { path, .. } if path == "/riotclient/ux-minimize")),
             "明确 4xx 拒绝后应降级为收起：{fx_refuse:?}"
         );
+    }
+
+    #[test]
+    fn tft_lobby_creation_pre_leaves_cross_mode_and_exits_postgame() {
+        use lcu::{
+            EngineEvent, HttpError, Method,
+            types::{GameConfig, Lobby, LobbyMember, Queue},
+            ws::{EventKind, WsEvent},
+        };
+        let mut m = super::Model { connected: true, phase: super::Phase::Lobby, phase_known: true, ..Default::default() };
+        m.queues = vec![
+            Queue {
+                id: 420,
+                game_mode: "CLASSIC".into(),
+                map_id: 11,
+                is_visible: true,
+                queue_availability: "Available".into(),
+                ..Default::default()
+            },
+            Queue {
+                id: 1100,
+                game_mode: "TFT".into(),
+                map_id: 22,
+                is_visible: true,
+                queue_availability: "Available".into(),
+                ..Default::default()
+            },
+        ];
+        m.lobby = Some(Lobby {
+            party_id: "lol-party-1".into(),
+            local_member: LobbyMember { summoner_id: 1, is_leader: true, ..Default::default() },
+            game_config: GameConfig { queue_id: 420, game_mode: "CLASSIC".into(), map_id: 11, ..Default::default() },
+            ..Default::default()
+        });
+
+        // 1) 从峡谷房间直接切云顶：必须先 DELETE /lol-lobby/v2/lobby，完成后再发 POST { queueId: 1100 }
+        let fx = m.act(super::Intent::CreateQueue(1100), 100);
+        let Some(super::Effect::Send { op: del_op, method: Method::Delete, path, .. }) = fx.first() else {
+            panic!("跨模式切云顶必须先退出旧房间：{fx:?}");
+        };
+        assert_eq!(path, super::uri::LOBBY);
+        // 即使后台回 404 LOBBY_NOT_FOUND 也应视作已清干净，不弹报错且立刻发起云顶建房
+        let fx2 = m.on_event(
+            EngineEvent::Sent { op: *del_op, result: Err(HttpError::Status { status: 404, message: "LOBBY_NOT_FOUND".into() }) },
+            150,
+            0.0,
+        );
+        assert!(m.toasts.is_empty(), "404 LOBBY_NOT_FOUND 不应弹错误提示：{:?}", m.toasts);
+        assert!(
+            fx2.iter().any(|e| matches!(
+                e,
+                super::Effect::Send { method: Method::Post, path, body: Some(b), .. }
+                    if path == super::uri::LOBBY && b["queueId"] == 1100
+            )),
+            "离开旧房后应立即发云顶建房请求：{fx2:?}"
+        );
+
+        // 2) 处于结算页时发起云顶建房：必须先 dismiss-stats，再建云顶房
+        let mut m2 = super::Model { connected: true, phase: super::Phase::EndOfGame, phase_known: true, ..Default::default() };
+        let fx = m2.act(super::Intent::CreateQueue(1100), 200);
+        let Some(super::Effect::Send { op: dismiss_op, path, .. }) = fx.first() else {
+            panic!("结算页建房应先退结算：{fx:?}");
+        };
+        assert_eq!(path, "/lol-end-of-game/v1/state/dismiss-stats");
+        let _ = m2.on_event(EngineEvent::Sent { op: *dismiss_op, result: Ok(json!(null)) }, 250, 0.0);
+        let fx_phase = m2.on_event(
+            EngineEvent::Pushed(WsEvent { uri: super::uri::PHASE.into(), kind: EventKind::Update, data: json!("None") }),
+            260,
+            0.0,
+        );
+        assert!(
+            fx_phase.iter().any(|e| matches!(
+                e,
+                super::Effect::Send { method: Method::Post, path, body: Some(b), .. }
+                    if path == super::uri::LOBBY && b["queueId"] == 1100
+            )),
+            "退完结算后应自动建云顶房：{fx_phase:?}"
+        );
+    }
+
+    #[test]
+    fn tft_lobby_conflict_auto_remakes_once_and_permanent_errors_show_clear_chinese() {
+        use lcu::{EngineEvent, HttpError, Method};
+        // 情况 A：本地以为无房间，后台报 INVALID_LOBBY -> 自动 DELETE + 重试 POST 一次
+        let mut m = super::Model { connected: true, phase: super::Phase::None, phase_known: true, ..Default::default() };
+        let fx = m.act(super::Intent::CreateQueue(1090), 100);
+        let Some(super::Effect::Send { op: post1, method: Method::Post, .. }) = fx.first() else { panic!("应发建房") };
+        let fx_conflict = m.on_event(
+            EngineEvent::Sent { op: *post1, result: Err(HttpError::Status { status: 400, message: "INVALID_LOBBY".into() }) },
+            150,
+            0.0,
+        );
+        let Some(super::Effect::Send { op: del_op, method: Method::Delete, path, .. }) = fx_conflict.first() else {
+            panic!("遇到 INVALID_LOBBY 应自动先 DELETE 旧房：{fx_conflict:?}");
+        };
+        assert_eq!(path, super::uri::LOBBY);
+        assert!(m.toasts.is_empty(), "自动重试期间不弹报错");
+        let fx_retry = m.on_event(EngineEvent::Sent { op: *del_op, result: Ok(json!(null)) }, 200, 0.0);
+        let Some(super::Effect::Send { op: post2, method: Method::Post, body: Some(b), .. }) = fx_retry.first() else {
+            panic!("DELETE 完成后应自动重试建房：{fx_retry:?}");
+        };
+        assert_eq!(b["queueId"], 1090);
+        // 若第二次仍失败，不再死循环，直接给出清晰中文原因
+        let fx_fail2 = m.on_event(
+            EngineEvent::Sent { op: *post2, result: Err(HttpError::Status { status: 400, message: "INVALID_LOBBY".into() }) },
+            250,
+            0.0,
+        );
+        assert!(fx_fail2.iter().all(|e| !matches!(e, super::Effect::Send { .. })), "最多只自动重试一次");
+        assert_eq!(m.toasts.last().unwrap().text, "创建房间失败：房间状态冲突，请先离开旧房间后重试");
+
+        // 情况 B：队列禁用 / 无资格 / 人数超限 / 403 / 503 不做无意义重试，直接展示清晰中文原因
+        for (status, msg, want) in [
+            (400, "QUEUE_DISABLED", "创建房间失败：该模式暂未开放或已下线"),
+            (400, "PLAYER_NOT_ELIGIBLE", "创建房间失败：当前账号暂不满足该模式条件或受到限制"),
+            (400, "MAXIMUM_PARTY_SIZE", "创建房间失败：当前队伍人数超出该模式上限"),
+            (403, "FORBIDDEN", "创建房间失败：当前账号暂不满足该模式条件或受到限制"),
+            (503, "SERVICE_UNAVAILABLE", "创建房间失败：客户端组队服务暂时不可用，请稍后重试"),
+        ] {
+            let mut m = super::Model { connected: true, phase: super::Phase::None, phase_known: true, ..Default::default() };
+            let fx = m.act(super::Intent::CreateQueue(1100), 100);
+            let Some(super::Effect::Send { op, .. }) = fx.first() else { panic!("应发建房") };
+            let fx_err = m.on_event(
+                EngineEvent::Sent { op: *op, result: Err(HttpError::Status { status, message: msg.into() }) },
+                150,
+                0.0,
+            );
+            assert!(fx_err.iter().all(|e| !matches!(e, super::Effect::Send { .. })), "{msg} 不应重试");
+            assert_eq!(m.toasts.last().unwrap().text, want);
+        }
     }
 }

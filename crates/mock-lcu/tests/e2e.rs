@@ -768,3 +768,53 @@ async fn in_game_safely_kills_ux_after_settle_to_free_memory() {
     rig.act(Intent::ExitPostgame);
     rig.until("退回主页并保持原生界面关闭", |m| m.phase == Phase::None && !m.ux_running).await;
 }
+
+/// 回归 v0.6.0 观众反馈：云顶之弈建房过滤隐藏/内部队列、跨模式/自定义/结算态自动前置清理、并对禁用队列给出明确中文提示。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tft_lobby_filters_hidden_queues_handles_cross_mode_and_postgame_and_explains_refusals() {
+    let mut rig = Rig::new("tft-lobby-fix", fast(5.0)).await;
+    rig.until("模式清单就绪", |m| m.me.is_some() && !m.queues.is_empty()).await;
+
+    // 1) 隐藏/内部云顶队列（1101 单人排位、7011 个性化查看器）绝不出现在可选列表中，真正开放的云顶队列正常保留
+    let selectable: Vec<i64> =
+        rig.model.queues.iter().filter(|q| flow::room::is_lobby_selectable_queue(q)).map(|q| q.id).collect();
+    assert!(selectable.contains(&1090) && selectable.contains(&1100) && selectable.contains(&1160), "{selectable:?}");
+    assert!(!selectable.contains(&1101) && !selectable.contains(&7011), "隐藏/内部云顶队列不得混入：{selectable:?}");
+
+    // 2) 从峡谷单双排房间直接切云顶排位 -> 自动先 DELETE 旧房再 POST，不触发 CANNOT_CHANGE_QUEUE
+    rig.act(Intent::CreateQueue(420));
+    rig.until("进入单双排房间", |m| m.lobby.as_ref().is_some_and(|l| l.game_config.queue_id == 420)).await;
+    rig.act(Intent::CreateQueue(1100));
+    rig.until("跨模式切换到云顶排位", |m| m.lobby.as_ref().is_some_and(|l| l.game_config.queue_id == 1100)).await;
+    assert_eq!(rig.sent("DELETE /lol-lobby/v2/lobby"), 1);
+
+    // 3) 从云顶排位直接切回极地大乱斗 -> 同样先 DELETE 旧房再 POST
+    rig.act(Intent::CreateQueue(450));
+    rig.until("跨模式切回极地大乱斗", |m| m.lobby.as_ref().is_some_and(|l| l.game_config.queue_id == 450)).await;
+    assert_eq!(rig.sent("DELETE /lol-lobby/v2/lobby"), 2);
+
+    // 4) 从训练模式房间直接切云顶匹配 -> 同样先 DELETE 旧房再 POST
+    rig.act(Intent::CreatePractice);
+    rig.until("进入训练模式", |m| m.lobby.as_ref().is_some_and(|l| l.game_config.is_custom)).await;
+    rig.act(Intent::CreateQueue(1090));
+    rig.until("从训练模式切云顶匹配", |m| m.lobby.as_ref().is_some_and(|l| l.game_config.queue_id == 1090)).await;
+    assert!(rig.model.toasts.is_empty(), "跨模式与自定义切云顶不应出现拒绝提示：{:?}", rig.model.toasts);
+
+    // 5) 处于结算页时请求创建云顶排位 -> 自动先 dismiss-stats，再建云顶房
+    rig.mock.jump("eog", true);
+    rig.until("进入结算页", |m| m.phase == Phase::EndOfGame).await;
+    rig.act(Intent::CreateQueue(1100));
+    rig.until("结算页自动退结算并建云顶排位", |m| {
+        m.phase == Phase::Lobby && m.lobby.as_ref().is_some_and(|l| l.game_config.queue_id == 1100)
+    })
+    .await;
+    assert_eq!(rig.sent("/lol-end-of-game/v1/state/dismiss-stats"), 1);
+    assert!(rig.model.toasts.is_empty(), "结算页建云顶房不应弹报错：{:?}", rig.model.toasts);
+
+    // 6) 若请求已下线/未开放队列，后台返回 QUEUE_NOT_AVAILABLE，界面应显示明确中文原因而非“客户端没有接受”
+    rig.act(Intent::LeaveLobby);
+    rig.until("离开房间", |m| m.lobby.is_none()).await;
+    rig.act(Intent::CreateQueue(1700));
+    rig.until("显示明确未开放原因", |m| m.toasts.iter().any(|t| t.text.contains("暂未开放"))).await;
+    assert_eq!(rig.model.toasts.last().unwrap().text, "创建房间失败：该模式暂未开放或已下线");
+}

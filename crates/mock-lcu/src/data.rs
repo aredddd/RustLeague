@@ -49,25 +49,35 @@ fn lanes() -> Value {
 }
 
 fn queues() -> Value {
-    let q = |id: i64, name: &str, short: &str, map: i64, mode: &str, ranked: bool, pos: bool, max: i64, on: bool| {
+    let q = |id: i64, name: &str, short: &str, map: i64, mode: &str, ranked: bool, pos: bool, max: i64, vis: bool, on: bool| {
+        let group = match map {
+            11 => "kSummonersRift",
+            12 => "kARAM",
+            22 => "kTeamfightTactics",
+            _ => "kAlternativeLeagueGameModes",
+        };
         json!({
             "id": id, "name": name, "shortName": short, "description": name, "mapId": map, "gameMode": mode,
-            "category": "PvP", "isRanked": ranked, "isVisible": true, "isCustom": false,
+            "category": "PvP", "isRanked": ranked, "isVisible": vis, "isCustom": false,
             "queueAvailability": if on { "Available" } else { "PlatformDisabled" },
             "showPositionSelector": pos, "maximumParticipantListSize": max,
-            "gameSelectModeGroup": if map == 11 { "kSummonersRift" } else { "kARAM" }, "gameSelectPriority": 0
+            "gameSelectCategory": "kPvP", "gameSelectModeGroup": group, "gameSelectPriority": 0
         })
     };
     json!([
-        q(420, "排位赛 单排/双排", "单双排", 11, "CLASSIC", true, true, 2, true),
-        q(440, "排位赛 灵活排位", "灵活排位", 11, "CLASSIC", true, true, 5, true),
-        q(430, "匹配模式", "匹配", 11, "CLASSIC", false, false, 5, true),
-        q(480, "快速模式", "快速", 11, "SWIFTPLAY", false, true, 5, true),
-        q(450, "极地大乱斗", "大乱斗", 12, "ARAM", false, false, 5, true),
-        q(2400, "海克斯大乱斗", "海克斯", 12, "KIWI", false, false, 5, true),
-        q(1100, "云顶之弈 排位赛", "云顶排位", 22, "TFT", true, false, 3, true),
-        q(1090, "云顶之弈 匹配模式", "云顶之弈", 22, "TFT", false, false, 8, true),
-        q(1700, "斗魂竞技场", "斗魂", 30, "CHERRY", false, false, 8, false),
+        q(420, "排位赛 单排/双排", "单双排", 11, "CLASSIC", true, true, 2, true, true),
+        q(440, "排位赛 灵活排位", "灵活排位", 11, "CLASSIC", true, true, 5, true, true),
+        q(430, "匹配模式", "匹配", 11, "CLASSIC", false, false, 5, true, true),
+        q(480, "快速模式", "快速", 11, "SWIFTPLAY", false, true, 5, true, true),
+        q(450, "极地大乱斗", "大乱斗", 12, "ARAM", false, false, 5, true, true),
+        q(2400, "海克斯大乱斗", "海克斯", 12, "KIWI", false, false, 5, true, true),
+        q(1100, "云顶之弈 排位赛", "云顶排位", 22, "TFT", true, false, 3, true, true),
+        q(1090, "云顶之弈 匹配模式", "云顶之弈", 22, "TFT", false, false, 8, true, true),
+        q(1160, "云顶之弈 双人作战", "云顶双人", 22, "TFT", true, false, 2, true, true),
+        // 真实国服 /lol-game-queues/v1/queues 中常驻的隐藏/内部云顶队列（isVisible=false 但 queueAvailability=Available）
+        q(1101, "单人 (排位赛)", "单人 (排位赛)", 22, "TFT", true, false, 1, false, true),
+        q(7011, "《云顶之弈》个性化内容查看器", "《云顶之弈》个性化内容查看器", 22, "TFT", false, false, 1, false, true),
+        q(1700, "斗魂竞技场", "斗魂", 30, "CHERRY", false, false, 8, true, false),
     ])
 }
 
