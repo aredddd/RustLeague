@@ -66,6 +66,52 @@ impl Limiter {
     }
 }
 
+/// 窗口主窗特征（纯逻辑，全平台可单测）：区分真正的 `LeagueClientUx.exe` 主窗口与 CEF 内部隐藏渲染/工具/消息子窗，
+/// 防止切回官方界面或崩溃恢复时把几十个内部隐藏窗一起 `SW_SHOW` 导致任务栏出现打不开的幽灵窗口。
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WindowMeta {
+    pub is_rclient: bool,
+    pub width: i32,
+    pub height: i32,
+    pub iconic: bool,
+    pub has_title: bool,
+    pub tool_window: bool,
+    pub disabled: bool,
+    pub child: bool,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl WindowMeta {
+    /// 可见窗口是否应被压制隐藏并记入 `hidden_hwnds`。
+    pub(crate) fn is_suppress_target(&self) -> bool {
+        if self.child || self.disabled || self.tool_window {
+            return false;
+        }
+        let main_size = self.width >= 400 && self.height >= 300;
+        if self.is_rclient {
+            return self.iconic || main_size;
+        }
+        self.has_title && self.width >= 600 && self.height >= 400
+    }
+
+    /// 兜底恢复（仅在 `hidden_hwnds` 为空，例如独立看门狗崩溃兜底时使用）：
+    /// 必须同时具备 `RCLIENT` 类名、非工具/禁用/子窗口、有窗口标题且满足主窗口尺寸（或最小化），
+    /// 绝不把 CEF 内部无标题隐藏窗或 `Chrome_WidgetWin_*` 渲染辅助窗拉到任务栏。
+    pub(crate) fn is_restore_fallback_target(&self) -> bool {
+        !self.child
+            && !self.disabled
+            && !self.tool_window
+            && self.is_rclient
+            && self.has_title
+            && (self.iconic || (self.width >= 400 && self.height >= 300))
+    }
+
+    pub(crate) fn area(&self) -> i64 {
+        i64::from(self.width.max(0)) * i64::from(self.height.max(0))
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use std::{
@@ -89,18 +135,19 @@ mod imp {
                 Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
                 WindowsAndMessaging::{
                     CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-                    EnumWindows, GA_ROOT, GW_OWNER, GetAncestor, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindow,
-                    GetWindowRect, GetWindowThreadProcessId, HWND_BOTTOM, HWND_NOTOPMOST, IsWindow, IsWindowVisible, MSG,
-                    OBJID_WINDOW, PostThreadMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMINNOACTIVE, SWP_ASYNCWINDOWPOS,
-                    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindowAsync, TranslateMessage,
-                    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT, WM_USER,
+                    EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
+                    GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId,
+                    HWND_BOTTOM, HWND_NOTOPMOST, IsIconic, IsWindow, IsWindowVisible, MSG, OBJID_WINDOW, PostThreadMessageW,
+                    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMINNOACTIVE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                    SetForegroundWindow, SetWindowPos, ShowWindowAsync, TranslateMessage, WINEVENT_OUTOFCONTEXT,
+                    WINEVENT_SKIPOWNPROCESS, WM_QUIT, WM_USER, WS_CHILD, WS_DISABLED, WS_EX_TOOLWINDOW,
                 },
             },
         },
         core::BOOL,
     };
 
-    use super::{Limiter, RestoreMode};
+    use super::{Limiter, RestoreMode, WindowMeta};
 
     const WM_SYNC: u32 = WM_USER + 1;
     const PID_REFRESH_MIN_MS: u64 = 150;
@@ -166,30 +213,44 @@ mod imp {
         len > 0 && String::from_utf16_lossy(&buf[..len as usize]).eq_ignore_ascii_case("RCLIENT")
     }
 
+    fn read_window_meta(hwnd: HWND) -> Option<WindowMeta> {
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() {
+                return None;
+            }
+            if GetAncestor(hwnd, GA_ROOT) != hwnd {
+                return None;
+            }
+            if GetWindow(hwnd, GW_OWNER).ok().is_some_and(|owner| !owner.0.is_null()) {
+                return None;
+            }
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let mut rect = RECT::default();
+            let rect_ok = GetWindowRect(hwnd, &mut rect).is_ok();
+            let (width, height) = if rect_ok { (rect.right - rect.left, rect.bottom - rect.top) } else { (0, 0) };
+            Some(WindowMeta {
+                is_rclient: is_rclient_class(hwnd),
+                width,
+                height,
+                iconic: IsIconic(hwnd).as_bool(),
+                has_title: GetWindowTextLengthW(hwnd) > 0,
+                tool_window: (ex_style & WS_EX_TOOLWINDOW.0) != 0,
+                disabled: (style & WS_DISABLED.0) != 0,
+                child: (style & WS_CHILD.0) != 0,
+            })
+        }
+    }
+
     fn is_ux_main_window(hwnd: HWND, pid: u32, include_hidden: bool) -> bool {
         if hwnd.0.is_null() || pid == 0 || pid == std::process::id() {
             return false;
         }
-        unsafe {
-            if !IsWindow(Some(hwnd)).as_bool() {
-                return false;
-            }
-            if !include_hidden && !IsWindowVisible(hwnd).as_bool() {
-                return false;
-            }
-            if GetAncestor(hwnd, GA_ROOT) != hwnd {
-                return false;
-            }
-            if GetWindow(hwnd, GW_OWNER).ok().is_some_and(|owner| !owner.0.is_null()) {
-                return false;
-            }
+        if !include_hidden && !unsafe { IsWindowVisible(hwnd).as_bool() } {
+            return false;
         }
-        if is_rclient_class(hwnd) {
-            return true;
-        }
-        let mut rect = RECT::default();
-        let ok = unsafe { GetWindowRect(hwnd, &mut rect).is_ok() };
-        ok && rect.right - rect.left >= 400 && rect.bottom - rect.top >= 300
+        let Some(meta) = read_window_meta(hwnd) else { return false };
+        if include_hidden { meta.is_restore_fallback_target() } else { meta.is_suppress_target() }
     }
 
     fn is_known_ux_pid(pid: u32, hwnd: HWND) -> bool {
@@ -291,35 +352,50 @@ mod imp {
         if mode == RestoreMode::None {
             return;
         }
+        let pids = snapshot_ux_pids();
         let mut targets: Vec<HWND> = state()
             .lock()
             .map(|mut g| std::mem::take(&mut g.hidden_hwnds).into_iter().map(|raw| HWND(raw as *mut _)).collect())
             .unwrap_or_default();
 
-        // 兜底枚举当前所有 LeagueClientUx.exe 顶层窗口（含隐藏窗口），保证崩溃重启后看门狗也能 100% 找回
-        let pids = snapshot_ux_pids();
-        if !pids.is_empty() {
+        // 只保留仍有效且仍属于当前 LeagueClientUx.exe 的句柄，避免误触已被系统复用的 HWND
+        targets.retain(|&hwnd| unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() {
+                return false;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            pids.contains(&pid)
+        });
+
+        // 仅在没有实际隐藏记录时（例如独立看门狗进程在崩溃后兜底恢复）才扫描主窗口，
+        // 且严格限定为有标题的 RCLIENT 主窗并只取最大的一个，绝不把 CEF 内部隐藏辅助窗一起 SW_SHOW 到任务栏。
+        if targets.is_empty() && !pids.is_empty() {
             struct Find {
                 pids: Vec<u32>,
-                found: Vec<HWND>,
+                best: Option<(HWND, i64)>,
             }
             unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
                 unsafe {
                     let find = &mut *(lparam.0 as *mut Find);
                     let mut pid = 0u32;
                     GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                    if find.pids.contains(&pid) && is_ux_main_window(hwnd, pid, true) {
-                        find.found.push(hwnd);
+                    if find.pids.contains(&pid)
+                        && let Some(meta) = read_window_meta(hwnd)
+                        && meta.is_restore_fallback_target()
+                    {
+                        let area = meta.area();
+                        if find.best.is_none_or(|(_, best_area)| area > best_area) {
+                            find.best = Some((hwnd, area));
+                        }
                     }
                     true.into()
                 }
             }
-            let mut find = Find { pids, found: Vec::new() };
+            let mut find = Find { pids, best: None };
             let _ = unsafe { EnumWindows(Some(collect), LPARAM(&raw mut find as isize)) };
-            for hwnd in find.found {
-                if !targets.contains(&hwnd) {
-                    targets.push(hwnd);
-                }
+            if let Some((hwnd, _)) = find.best {
+                targets.push(hwnd);
             }
         }
 
@@ -533,5 +609,46 @@ mod tests {
         for i in 0..40 {
             assert!(lim.allow(1_000 + i * 2_000), "正常 BP 节奏第 {i} 次不应熔断");
         }
+    }
+
+    #[test]
+    fn window_meta_filters_out_cef_ghost_and_tool_windows() {
+        // 真正的 RCLIENT 主窗口（正常尺寸与最小化）均应通过
+        let main = WindowMeta { is_rclient: true, width: 1280, height: 720, has_title: true, ..Default::default() };
+        assert!(main.is_suppress_target());
+        assert!(main.is_restore_fallback_target());
+        assert_eq!(main.area(), 1280 * 720);
+
+        let iconic_main = WindowMeta { is_rclient: true, iconic: true, has_title: true, ..Default::default() };
+        assert!(iconic_main.is_suppress_target());
+        assert!(iconic_main.is_restore_fallback_target());
+
+        // CEF 内部隐藏 Chrome_WidgetWin_1 / 渲染辅助窗（非 RCLIENT，哪怕尺寸很大）绝不可在兜底恢复中被 SW_SHOW
+        let cef_hidden = WindowMeta { is_rclient: false, width: 1280, height: 720, has_title: false, ..Default::default() };
+        assert!(!cef_hidden.is_suppress_target());
+        assert!(!cef_hidden.is_restore_fallback_target());
+
+        let cef_titled = WindowMeta { is_rclient: false, width: 1280, height: 720, has_title: true, ..Default::default() };
+        assert!(!cef_titled.is_restore_fallback_target());
+
+        // 无标题的 RCLIENT 内部辅助窗、工具窗、禁用窗、子窗、极小消息窗全部排除
+        let untitled_rclient = WindowMeta { is_rclient: true, width: 1280, height: 720, has_title: false, ..Default::default() };
+        assert!(!untitled_rclient.is_restore_fallback_target());
+
+        let tiny_rclient = WindowMeta { is_rclient: true, width: 1, height: 1, has_title: true, ..Default::default() };
+        assert!(!tiny_rclient.is_suppress_target());
+        assert!(!tiny_rclient.is_restore_fallback_target());
+
+        let tool_win = WindowMeta { tool_window: true, ..main };
+        assert!(!tool_win.is_suppress_target());
+        assert!(!tool_win.is_restore_fallback_target());
+
+        let disabled_win = WindowMeta { disabled: true, ..main };
+        assert!(!disabled_win.is_suppress_target());
+        assert!(!disabled_win.is_restore_fallback_target());
+
+        let child_win = WindowMeta { child: true, ..main };
+        assert!(!child_win.is_suppress_target());
+        assert!(!child_win.is_restore_fallback_target());
     }
 }

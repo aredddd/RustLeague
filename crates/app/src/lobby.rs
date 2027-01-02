@@ -31,7 +31,7 @@ const POSITIONS: [&str; 6] = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY", "F
 /// 自定义 / 训练模式添加电脑时轮换使用的常见英雄编号
 const BOT_CHAMPIONS: [i64; 10] = [1, 22, 86, 18, 99, 11, 54, 12, 17, 21];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Realm {
     Rift,
     Aram,
@@ -41,7 +41,7 @@ enum Realm {
 
 impl Realm {
     fn of(q: &Queue) -> Self {
-        if q.map_id == 22 || q.game_mode == "TFT" || matches!(q.id, 1090 | 1100 | 1130 | 1160 | 1220) {
+        if flow::room::is_tft_queue(q) {
             Self::Tft
         } else if q.map_id == 12 || matches!(q.id, 450 | 2400) || matches!(q.game_mode.as_str(), "ARAM" | "KIWI") {
             Self::Aram
@@ -97,7 +97,7 @@ impl LobbyView {
     pub fn new(store: Entity<Store>, insight: Entity<Insight>, cx: &mut Context<Self>) -> Self {
         cx.observe(&store, |this: &mut Self, store, cx| {
             let model = &store.read(cx).model;
-            let in_tft = model.lobby.as_ref().is_some_and(|l| l.game_config.game_mode == "TFT");
+            let in_tft = model.lobby.as_ref().is_some_and(|l| flow::room::is_tft_config(&l.game_config));
             if !in_tft || model.phase == Phase::Matchmaking {
                 this.tft_picker = None;
             }
@@ -201,9 +201,8 @@ impl LobbyView {
     fn modes(&self, cx: &Context<Self>) -> AnyElement {
         let store = self.store.read(cx);
         let model = &store.model;
-        let mut all_queues: Vec<_> =
-            model.queues.iter().filter(|q| q.is_visible && !q.is_custom && q.queue_availability == "Available").collect();
-        all_queues.sort_by_key(|q| (FAVOURITES.iter().position(|&f| f == q.id).unwrap_or(99), q.id));
+        let mut all_queues: Vec<_> = model.queues.iter().filter(|q| flow::room::is_lobby_selectable_queue(q)).collect();
+        all_queues.sort_by_key(|q| (FAVOURITES.iter().position(|&f| f == q.id).unwrap_or(99), !q.is_ranked, q.id));
         let hidden_queues: Vec<_> = all_queues.iter().copied().filter(|q| self.hidden.contains(&q.id)).collect();
         let queues: Vec<_> = all_queues.iter().copied().filter(|q| !self.hidden.contains(&q.id)).collect();
         let open = |intent: Intent| Some(self.act(intent));
@@ -289,7 +288,7 @@ impl LobbyView {
                             .children(list.into_iter().map(|q| {
                                 let id = q.id;
                                 let picked = id == active.id;
-                                let kind = text::rank_queue(id);
+                                let kind = queue_rank_type(q);
                                 let rank = (!kind.is_empty())
                                     .then(|| model.ranked.queues.iter().find(|r| r.queue_type == kind))
                                     .flatten()
@@ -419,7 +418,7 @@ impl LobbyView {
         let art_paths = art::mode(active.id, &active.game_mode, active.map_id);
         let stage_paths = [art_paths[1].clone(), art_paths[0].clone()];
         let stage_look = store.poster(&stage_paths);
-        let active_kind = text::rank_queue(active.id);
+        let active_kind = queue_rank_type(active);
         let active_rank = (!active_kind.is_empty())
             .then(|| model.ranked.queues.iter().find(|r| r.queue_type == active_kind))
             .flatten()
@@ -656,7 +655,7 @@ impl LobbyView {
             .then(|| model.ranked.queues.iter().find(|r| r.queue_type == kind))
             .flatten()
             .filter(|r| !matches!(r.tier.as_str(), "" | "NONE"));
-        let tft = config.game_mode == "TFT";
+        let tft = flow::room::is_tft_config(config);
         let tft_comp = (me && tft).then(|| model.tft.equipped(TftSlot::Companion)).flatten();
         let accent = if me { gold_hi() } else { ally() };
 
@@ -1075,7 +1074,7 @@ impl LobbyView {
             };
             hex_cta("start", label, ready.then(|| self.act(intent)))
         };
-        let tft = config.game_mode == "TFT";
+        let tft = flow::room::is_tft_config(config);
         let drawer = self.tft_picker.filter(|_| tft && !searching && !entering);
 
         let deck = row()
@@ -1477,11 +1476,23 @@ fn save_hidden(hidden: &BTreeSet<i64>) {
     }
 }
 
+/// 排位队列对应的段位类型：已知队列走固定映射，新赛季云顶排位兜底映射为 `RANKED_TFT`。
+fn queue_rank_type(q: &Queue) -> &'static str {
+    let known = text::rank_queue(q.id);
+    if !known.is_empty() {
+        known
+    } else if flow::room::is_tft_queue(q) && q.is_ranked {
+        "RANKED_TFT"
+    } else {
+        ""
+    }
+}
+
 /// 后台给的名字各区不一，常见模式用固定叫法。
 fn title(q: &lcu::types::Queue) -> String {
     match text::queue(q.id) {
         "其他模式" => {
-            if q.short_name.is_empty() {
+            if q.short_name.trim().is_empty() {
                 q.name.clone()
             } else {
                 q.short_name.clone()
@@ -1524,5 +1535,30 @@ impl Render for LobbyView {
             (Hall::Party, Some(lobby)) => self.party(lobby, false, cx),
             _ => self.modes(cx),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn realm_and_rank_type_support_dynamic_tft_season_queues() {
+        let s19_ranked = Queue {
+            id: 6210,
+            name: "云顶之弈 S19 排位赛".into(),
+            short_name: "云顶S19排位".into(),
+            game_mode: "TFT".into(),
+            map_id: 22,
+            is_ranked: true,
+            is_visible: false,
+            queue_availability: "Available".into(),
+            game_select_mode_group: "kTeamfightTactics".into(),
+            ..Default::default()
+        };
+        assert_eq!(Realm::of(&s19_ranked), Realm::Tft);
+        assert_eq!(queue_rank_type(&s19_ranked), "RANKED_TFT");
+        assert_eq!(title(&s19_ranked), "云顶S19排位");
+        assert!(flow::room::is_lobby_selectable_queue(&s19_ranked));
     }
 }

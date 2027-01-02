@@ -31,7 +31,8 @@ fn folder(mode: &str, map: i64) -> &'static str {
     match (mode, map) {
         ("URF" | "ARURF", _) => "URF",
         ("CHERRY", _) | (_, 30) => "Cherry",
-        ("TFT", _) | (_, 22) => "TFT",
+        (m, _) if m.starts_with("TFT") => "TFT",
+        (_, 22) => "TFT",
         (_, 12) => "ARAM",
         _ => "Classic_SRU",
     }

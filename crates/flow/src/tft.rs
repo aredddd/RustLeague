@@ -302,7 +302,7 @@ fn parse_item_id(value: &Value) -> Option<i64> {
 impl Model {
     /// 进入云顶之弈房间时按需拉取装扮清单、拥有列表与当前装备，绝不拖累召唤师峡谷/大乱斗启动。
     pub(crate) fn ensure_tft(&mut self, fx: &mut Effects) {
-        let is_tft = self.lobby.as_ref().is_some_and(|l| l.game_config.game_mode == "TFT");
+        let is_tft = self.lobby.as_ref().is_some_and(|l| crate::room::is_tft_config(&l.game_config));
         if !is_tft || !self.connected {
             return;
         }

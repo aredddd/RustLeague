@@ -1,12 +1,60 @@
 //! 换模式时的过渡。离开和建房都要等后台一两秒，界面先走一步，真数据到了再填进去。
 
-use lcu::types::{Lobby, LobbyMember};
+use lcu::types::{GameConfig, Lobby, LobbyMember, Queue};
 
 use crate::{
     Millis,
     model::{Effects, Intent, Model, Phase},
     ops::{OpKey, OpState},
 };
+
+/// 判断一个队列是否属于云顶之弈（兼容任意新赛季排位/匹配/双人/回归队列，绝不硬编码遗漏）。
+pub fn is_tft_queue(q: &Queue) -> bool {
+    q.map_id == 22
+        || q.game_mode.eq_ignore_ascii_case("TFT")
+        || q.game_mode.to_ascii_uppercase().starts_with("TFT")
+        || q.game_select_mode_group.eq_ignore_ascii_case("kTeamfightTactics")
+        || matches!(q.id, 1090 | 1100 | 1130 | 1160 | 1220)
+        || q.name.contains("云顶")
+        || q.short_name.contains("云顶")
+        || q.name.to_ascii_lowercase().contains("teamfight tactics")
+}
+
+/// 判断当前房间配置是否属于云顶之弈。
+pub fn is_tft_config(config: &GameConfig) -> bool {
+    config.map_id == 22
+        || config.game_mode.eq_ignore_ascii_case("TFT")
+        || config.game_mode.to_ascii_uppercase().starts_with("TFT")
+}
+
+/// 过滤云顶内部测试/教学/单人空房队列（如 1v0、2v0、1v7 Bots、Simulation、Tutorial）。
+fn is_tft_internal_queue(q: &Queue) -> bool {
+    if matches!(q.id, 1110..=1112) {
+        return true;
+    }
+    let combined = format!("{} {} {}", q.name, q.short_name, q.description).to_ascii_lowercase();
+    ["1v0", "2v0", "3v0", "4v0", "1v7", "simulation", "testing", "tutorial", "bots", "教学"]
+        .iter()
+        .any(|kw| combined.contains(kw))
+}
+
+/// 判断 `/lol-game-queues/v1/queues` 返回的队列是否应展示在大厅模式目录中：
+/// - 常规模式要求 `is_visible && !is_custom && queue_availability == "Available"`；
+/// - 云顶之弈新赛季排位/匹配/双人/回归队列在国服或独立 TFT 页签下可能带有 `is_visible == false`，
+///   只要其 `queue_availability == "Available"`、非自定义、非 Alpha/人机内部测试队列且具备可读名称，同样展示在“云顶之弈”分区。
+pub fn is_lobby_selectable_queue(q: &Queue) -> bool {
+    if q.is_custom || q.queue_availability != "Available" {
+        return false;
+    }
+    if q.is_visible {
+        return true;
+    }
+    is_tft_queue(q)
+        && !q.category.eq_ignore_ascii_case("Alpha")
+        && !q.category.eq_ignore_ascii_case("VersusAi")
+        && (!q.name.trim().is_empty() || !q.short_name.trim().is_empty())
+        && !is_tft_internal_queue(q)
+}
 
 /// 后台答应了却迟迟不推新房间时，等这么久就回到真实状态。
 const GIVE_UP: Millis = 8_000;
@@ -156,5 +204,59 @@ impl Model {
             }
         }
         lobby
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn queue(id: i64, mode: &str, map: i64, group: &str, name: &str, visible: bool, avail: &str) -> Queue {
+        Queue {
+            id,
+            name: name.into(),
+            short_name: name.into(),
+            description: name.into(),
+            category: "PvP".into(),
+            game_mode: mode.into(),
+            map_id: map,
+            is_ranked: name.contains("排位") || name.contains("Ranked"),
+            is_visible: visible,
+            is_custom: false,
+            queue_availability: avail.into(),
+            game_select_mode_group: group.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tft_queues_include_new_season_ranked_even_with_unknown_id_or_hidden_flag() {
+        // 新赛季 S19 排位（未知新 queueId，例如 6210，甚至带 isVisible = false）必须被识别并展示
+        let s19_ranked = queue(6210, "TFT", 22, "kTeamfightTactics", "云顶之弈 S19 排位赛", false, "Available");
+        assert!(is_tft_queue(&s19_ranked));
+        assert!(is_lobby_selectable_queue(&s19_ranked));
+
+        // 即使 mapId 不是 22、gameMode 带后缀，只要 mode group 是 kTeamfightTactics 也应归入云顶
+        let s19_variant = queue(6299, "TFT_S19", 35, "kTeamfightTactics", "云顶之弈 S19 回归排位", true, "Available");
+        assert!(is_tft_queue(&s19_variant));
+        assert!(is_lobby_selectable_queue(&s19_variant));
+
+        // 内部测试队列（1v0 / 1v7 Bots / Simulation）且 isVisible=false 不能混进大厅
+        let dev_1v0 = queue(1101, "TFT", 22, "kTeamfightTactics", "1v0 (Ranked)", false, "Available");
+        assert!(!is_lobby_selectable_queue(&dev_1v0));
+        let dev_bots = queue(6105, "TFT", 22, "kTeamfightTactics", "1v7 Bots", false, "Available");
+        assert!(!is_lobby_selectable_queue(&dev_bots));
+
+        // 未开放或自定义队列不展示在常规模式目录
+        let disabled = queue(1100, "TFT", 22, "kTeamfightTactics", "云顶排位", true, "PlatformDisabled");
+        assert!(!is_lobby_selectable_queue(&disabled));
+        let mut custom = queue(3000, "TFT", 22, "kAlternativeLeagueGameModes", "TFT Custom", true, "Available");
+        custom.is_custom = true;
+        assert!(!is_lobby_selectable_queue(&custom));
+
+        // 普通非云顶隐藏队列仍保持隐藏
+        let hidden_sr = queue(9999, "CLASSIC", 11, "kSummonersRift", "内部测试峡谷", false, "Available");
+        assert!(!is_tft_queue(&hidden_sr));
+        assert!(!is_lobby_selectable_queue(&hidden_sr));
     }
 }
