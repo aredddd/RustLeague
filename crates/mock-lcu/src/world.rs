@@ -153,6 +153,8 @@ struct Aram {
 const BANNABLE: &str = "/lol-champ-select/v1/bannable-champion-ids";
 const CARDS: &str = "/lol-lobby-team-builder/champ-select/v1/subset-champion-list";
 const ROOM: &str = "champ-select-room@champ-select.hn10.pvp.net";
+const PARTY_ROOM: &str = "party-room@party.hn10.pvp.net";
+const POSTGAME_ROOM: &str = "postgame-room@post-game.hn10.pvp.net";
 const CHATTER: [(i64, &str); 4] =
     [(0, "大家好，我打野"), (3, "中单可以给我吗"), (1, "三楼先选吧，我看你战绩不错"), (4, "稳住能赢")];
 
@@ -206,6 +208,7 @@ impl World {
         );
         world.res.insert("/lol-chat/v1/me".into(), json!({ "id": format!("{ME}@hn10.pvp.net"), "pid": format!("{ME}@hn10.pvp.net"), "summonerId": ME, "gameName": "渡口听雨", "availability": "chat", "statusMessage": "" }));
         world.res.insert("/lol-chat/v1/friends".into(), Value::Array(data::friends()));
+        world.res.insert("/lol-chat/v1/friend-groups".into(), Value::Array(data::friend_groups()));
         world.res.insert("/lol-chat/v1/conversations".into(), json!([]));
         world.res.insert("/lol-lobby/v2/received-invitations".into(), json!([]));
         world.res.insert("/lol-ranked/v1/current-ranked-stats".into(), data::ranked(world.lp));
@@ -357,6 +360,7 @@ impl World {
             }
             "WaitingForStats" if self.due(now) => {
                 self.set("/lol-pre-end-of-game/v1/currentSequenceEvent", json!({ "name": "honor-vote", "priority": 0 }));
+                self.sync_honor_ballot(9_000_000 + self.serial + 1);
                 self.set_phase("PreEndOfGame");
                 self.until = Some(now + self.secs(12.0));
             }
@@ -1017,9 +1021,29 @@ impl World {
 
     // ------------------------------------------------------------ 结算
 
+    fn sync_honor_ballot(&mut self, game_id: i64) {
+        let allies: Vec<Value> = data::ALLIES
+            .iter()
+            .enumerate()
+            .map(|(i, (name, _))| {
+                let sid = 3001 + i as i64;
+                let champion_id = [64, 103, 222, 412][i % 4];
+                json!({
+                    "summonerId": sid,
+                    "puuid": format!("00000000-0000-4000-8000-{sid:012}"),
+                    "summonerName": name,
+                    "championId": champion_id,
+                    "botPlayer": false
+                })
+            })
+            .collect();
+        self.set("/lol-honor-v2/v1/ballot", json!({ "gameId": game_id, "eligibleAllies": allies, "eligiblePlayers": allies }));
+    }
+
     fn finish_game(&mut self) {
         self.del("/lol-pre-end-of-game/v1/currentSequenceEvent");
         self.serial += 1;
+        let game_id = 9_000_000 + self.serial;
         let game = self.games[1].clone();
         let players = |team: i64| -> Vec<Value> {
             game["participants"].as_array().into_iter().flatten().zip(game["participantIdentities"].as_array().into_iter().flatten())
@@ -1030,6 +1054,7 @@ impl World {
                     let pid = p["participantId"].as_i64().unwrap_or(1);
                     json!({
                         "championId": p["championId"], "riotIdGameName": i["player"]["gameName"], "riotIdTagLine": i["player"]["tagLine"],
+                        "puuid": i["player"]["puuid"],
                         "isLocalPlayer": pid == 1, "items": items, "spell1Id": p["spell1Id"], "spell2Id": p["spell2Id"], "level": 310 + pid * 17,
                         "leaver": false, "summonerId": i["player"]["summonerId"],
                         "stats": {
@@ -1046,9 +1071,22 @@ impl World {
         let (mine, theirs) = (players(100), players(200));
         let delta = if win { 21 } else { -18 };
         self.lp += delta;
+        self.sync_honor_ballot(game_id);
+        self.set(
+            "/lol-honor-v2/v1/latest-ack-eog-data",
+            json!({
+                "gameId": game_id,
+                "totalHonors": 2,
+                "honors": [
+                    { "honorCategory": "HEART", "voterRelationship": "PREMADE", "senderPuuid": "00000000-0000-4000-8000-000000003001" },
+                    { "honorCategory": "COOL", "voterRelationship": "STRANGER", "senderPuuid": "00000000-0000-4000-8000-000000003002" }
+                ]
+            }),
+        );
+        self.upsert_conversation(json!({ "id": POSTGAME_ROOM, "type": "postGame", "unreadMessageCount": 0 }));
         self.set("/lol-end-of-game/v1/eog-stats-block", json!({
-            "gameId": 9_000_000 + self.serial, "gameLength": game["gameDuration"], "gameMode": "CLASSIC", "queueType": "RANKED_SOLO_5x5", "ranked": true,
-            "gameEndedInEarlySurrender": false, "multiUserChatId": "", "localPlayer": mine[0],
+            "gameId": game_id, "gameLength": game["gameDuration"], "gameMode": "CLASSIC", "queueType": "RANKED_SOLO_5x5", "ranked": true,
+            "gameEndedInEarlySurrender": false, "multiUserChatId": POSTGAME_ROOM, "localPlayer": mine[0],
             "teams": [
                 { "teamId": 100, "isPlayerTeam": true, "isWinningTeam": win, "players": mine },
                 { "teamId": 200, "isPlayerTeam": false, "isWinningTeam": !win, "players": theirs }
@@ -1058,7 +1096,7 @@ impl World {
         self.set(
             "/lol-ranked/v1/current-lp-change-notification",
             json!({
-                "gameId": 9_000_000 + self.serial, "queueType": "RANKED_SOLO_5x5", "tier": "EMERALD", "division": "II",
+                "gameId": game_id, "queueType": "RANKED_SOLO_5x5", "tier": "EMERALD", "division": "II",
                 "leaguePoints": self.lp, "leaguePointsDelta": delta
             }),
         );
@@ -1071,13 +1109,14 @@ impl World {
     fn say(&mut self, room: &str, from: i64, text: &str) {
         self.serial += 1;
         let id = format!("m{}", self.serial);
+        let is_room = matches!(room, ROOM | PARTY_ROOM | POSTGAME_ROOM);
         let message = json!({
             "id": id, "body": text, "fromId": format!("{from}@hn10.pvp.net"), "fromPid": "", "fromSummonerId": from,
-            "type": if room == ROOM { "groupchat" } else { "chat" }, "timestamp": "", "isHistorical": false
+            "type": if is_room { "groupchat" } else { "chat" }, "timestamp": "", "isHistorical": false
         });
         let key = format!("/lol-chat/v1/conversations/{room}/messages");
         self.res.entry(key).or_insert_with(|| json!([])).as_array_mut().expect("一直是数组").push(message.clone());
-        if room != ROOM {
+        if !is_room {
             self.upsert_conversation(json!({ "id": room, "type": "chat", "unreadMessageCount": 1, "lastMessage": message }));
         }
         self.out.push(Push(format!("/lol-chat/v1/conversations/{}/messages/{id}", room.replace('@', "%40")), "Create", message));
@@ -1173,7 +1212,7 @@ impl World {
         }
         let me = Self::member(ME, true);
         let lobby = json!({
-            "partyId": "party-1", "partyType": "open", "canStartActivity": true, "multiUserChatId": "", "invitations": [], "restrictions": null, "warnings": null,
+            "partyId": "party-1", "partyType": "open", "canStartActivity": true, "multiUserChatId": PARTY_ROOM, "invitations": [], "restrictions": null, "warnings": null,
             "localMember": me, "members": [me],
             "gameConfig": {
                 "queueId": queue, "gameMode": game_mode, "mapId": map_id, "isCustom": custom,
@@ -1182,6 +1221,9 @@ impl World {
                 "customTeam100": if custom { json!([me]) } else { json!([]) }, "customTeam200": []
             }
         });
+        self.upsert_conversation(
+            json!({ "id": PARTY_ROOM, "type": if custom { "customGame" } else { "party" }, "unreadMessageCount": 0 }),
+        );
         self.set("/lol-lobby/v2/lobby", lobby);
         self.set_phase("Lobby");
         (200, self.res["/lol-lobby/v2/lobby"].clone())
@@ -1355,6 +1397,50 @@ impl World {
                     self.set("/lol-lobby/v2/lobby", lobby);
                 }
                 NO_CONTENT
+            }
+            ("POST", ["lol-lobby", "v2", "lobby", "members", id, "promote"]) => {
+                let target: i64 = id.parse().unwrap_or(0);
+                let Some(mut lobby) = self.res.get("/lol-lobby/v2/lobby").cloned() else { return fail(404, "LOBBY_NOT_FOUND") };
+                if lobby["localMember"]["isLeader"] != true {
+                    return fail(403, "NOT_LEADER");
+                }
+                let found = lobby["members"]
+                    .as_array()
+                    .is_some_and(|m| m.iter().any(|x| x["summonerId"] == target && x["isBot"] != true));
+                if !found {
+                    return fail(404, "MEMBER_NOT_FOUND");
+                }
+                if let Some(members) = lobby["members"].as_array_mut() {
+                    for m in members.iter_mut() {
+                        let is_new = m["summonerId"] == target;
+                        m["isLeader"] = json!(is_new);
+                        m["allowedKickOthers"] = json!(is_new);
+                        m["allowedStartActivity"] = json!(is_new);
+                    }
+                }
+                lobby["localMember"]["isLeader"] = json!(target == ME);
+                lobby["localMember"]["allowedKickOthers"] = json!(target == ME);
+                lobby["localMember"]["allowedStartActivity"] = json!(target == ME);
+                self.set("/lol-lobby/v2/lobby", lobby);
+                NO_CONTENT
+            }
+            ("POST", ["lol-honor-v2", "v1", "honor-player"]) => {
+                if body["summonerId"].as_i64().unwrap_or(0) <= 0 && body["puuid"].as_str().unwrap_or("").is_empty() {
+                    return fail(400, "INVALID_PLAYER");
+                }
+                NO_CONTENT
+            }
+            ("POST", ["lol-chat", "v1", "friend-requests"]) => {
+                if body["gameName"].as_str().unwrap_or("").is_empty() && body["puuid"].as_str().unwrap_or("").is_empty() {
+                    return fail(400, "INVALID_FRIEND_REQUEST");
+                }
+                (201, Value::Null)
+            }
+            ("POST", ["lol-player-report-sender", "v1", "end-of-game-reports"]) => {
+                if body["categories"].as_array().is_none_or(Vec::is_empty) {
+                    return fail(400, "MISSING_REPORT_CATEGORIES");
+                }
+                (201, Value::Null)
             }
             ("POST", ["lol-lobby", "v2", "received-invitations", _, verb]) => {
                 self.set("/lol-lobby/v2/received-invitations", json!([]));
@@ -1545,7 +1631,7 @@ impl World {
                 let room = room.replace("%40", "@");
                 let text = body["body"].as_str().unwrap_or_default().to_string();
                 self.say(&room, ME, &text);
-                if room != ROOM {
+                if !matches!(room.as_str(), ROOM | PARTY_ROOM | POSTGAME_ROOM) {
                     self.replies.push((now + self.secs(2.5), room, "好嘞，等我两分钟".into()));
                 }
                 (200, Value::Null)

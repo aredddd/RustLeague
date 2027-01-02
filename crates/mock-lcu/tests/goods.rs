@@ -205,3 +205,22 @@ async fn failed_warming_stays_quiet() {
     rig.act(Intent::Load(Section::Store));
     assert_eq!(asked(&rig), 2, "点进去会重新读");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batch_and_auto_claim_only_takes_unambiguous_rewards_and_preserves_choices() {
+    let mut rig = open("auto-claim", Section::Missions).await;
+    rig.until("活动就绪", |m| m.goods.grants.len() == 1 && m.goods.events.len() == 1).await;
+    let event = rig.model.goods.events[0].event_id.clone();
+    rig.act(Intent::LoadTrack(event.clone()));
+    let e = event.clone();
+    rig.until("通行证未领 2 项", move |m| m.track_ready(&e).len() == 2).await;
+
+    // 开启自动领取：只领通行证等无歧义奖励，绝不动二选一任务与三选一待选奖励
+    rig.act(Intent::SetAutoClaimRewards(true));
+    let e2 = event.clone();
+    rig.until("通行证奖励自动领完", move |m| m.track_ready(&e2).is_empty()).await;
+    assert_eq!(rig.sent("/claim-all"), 1);
+    assert_eq!(rig.sent("/lol-missions/v1/player/"), 0, "多选一任务不得自动领取");
+    assert_eq!(rig.sent("/select"), 0, "多选一待选奖励不得自动领取");
+    assert_eq!(rig.model.goods.grants.len(), 1, "多选一待选奖励仍保留给用户手选");
+}

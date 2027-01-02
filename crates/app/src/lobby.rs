@@ -16,6 +16,7 @@ use lcu::types::{Lobby, LobbyMember, Queue};
 
 use crate::{
     art,
+    chat::ChatBox,
     icons::{Icon, icon, named},
     insight::{Insight, Switch},
     store::{Look, Store},
@@ -89,6 +90,10 @@ pub struct LobbyView {
     show_hidden: bool,
     /// 云顶之弈房间正在切换的装扮分类
     tft_picker: Option<TftSlot>,
+    /// 组队大厅队内聊天框
+    lobby_chat: Entity<ChatBox>,
+    /// 是否展开大厅队内聊天抽屉
+    chat_open: bool,
     timer: Entity<Ticker>,
     penalty: Entity<Ticker>,
 }
@@ -100,6 +105,9 @@ impl LobbyView {
             let in_tft = model.lobby.as_ref().is_some_and(|l| flow::room::is_tft_config(&l.game_config));
             if !in_tft || model.phase == Phase::Matchmaking {
                 this.tft_picker = None;
+            }
+            if model.lobby.is_none() {
+                this.chat_open = false;
             }
             cx.notify();
         })
@@ -134,6 +142,7 @@ impl LobbyView {
             })
         });
         let hidden = load_hidden();
+        let lobby_chat = cx.new(|cx| ChatBox::lobby(store.clone(), cx));
         Self {
             store,
             insight,
@@ -142,6 +151,8 @@ impl LobbyView {
             hidden,
             show_hidden: false,
             tft_picker: None,
+            lobby_chat,
+            chat_open: false,
             timer,
             penalty,
         }
@@ -632,10 +643,11 @@ impl LobbyView {
             .filter(|p| !text::position(p).is_empty())
             .cloned()
             .collect::<Vec<_>>();
+        let id = m.summoner_id;
         let kick = lobby.local_member.is_leader && !me && !m.is_bot;
+        let promote = kick && id > 0;
         let remove_bot = lobby.local_member.is_leader && m.is_bot && !m.summoner_internal_name.is_empty();
         let bot_name = m.summoner_internal_name.clone();
-        let id = m.summoner_id;
         let label = if m.is_bot {
             match model.champion_name(m.bot_champion_id) {
                 "" => name.clone(),
@@ -791,13 +803,34 @@ impl LobbyView {
                 )
             })
             .when(kick, |d| {
+                let busy_promote = model.ops.busy(OpKey::Promote(id));
                 d.child(
-                    div().absolute().top(px(8.)).right(px(8.)).invisible().group_hover("member", |s| s.visible()).child(
-                        hex_outline(("kick", id as u64), "移出", Some(self.act(Intent::Kick(id))))
-                            .h(px(24.))
-                            .px(px(8.))
-                            .text_size(px(11.)),
-                    ),
+                    row()
+                        .absolute()
+                        .top(px(8.))
+                        .right(px(8.))
+                        .gap(px(4.))
+                        .invisible()
+                        .group_hover("member", |s| s.visible())
+                        .when(promote, |r| {
+                            r.child(
+                                hex_outline(
+                                    ("promote", id as u64),
+                                    "转房主",
+                                    (!busy_promote).then(|| self.act(Intent::Promote(id))),
+                                )
+                                .h(px(24.))
+                                .px(px(8.))
+                                .text_size(px(11.))
+                                .text_color(gold_hi()),
+                            )
+                        })
+                        .child(
+                            hex_outline(("kick", id as u64), "移出", Some(self.act(Intent::Kick(id))))
+                                .h(px(24.))
+                                .px(px(8.))
+                                .text_size(px(11.)),
+                        ),
                 )
             })
             .when(remove_bot, |d| {
@@ -1240,7 +1273,21 @@ impl LobbyView {
                                         )
                                     })
                                     .when(kick, |d| {
-                                        d.child(
+                                        let busy_promote = model.ops.busy(OpKey::Promote(sid));
+                                        d.when(sid > 0, |d| {
+                                            d.child(
+                                                hex_outline(
+                                                    ("promote-c", sid as u64),
+                                                    "转房主",
+                                                    (!busy_promote).then(|| self.act(Intent::Promote(sid))),
+                                                )
+                                                .h(px(24.))
+                                                .px(px(8.))
+                                                .text_size(px(11.))
+                                                .text_color(gold_hi()),
+                                            )
+                                        })
+                                        .child(
                                             hex_outline(("kick-c", sid as u64), "移出", Some(self.act(Intent::Kick(sid))))
                                                 .h(px(24.))
                                                 .px(px(8.))
@@ -1311,6 +1358,49 @@ impl LobbyView {
                 .into_any_element()
         };
 
+        let chat_room = (!entering).then(|| model.lobby_chat_id()).flatten();
+        let chat_count = chat_room.and_then(|id| model.messages.get(id)).map_or(0, |list| {
+            list.iter().filter(|m| matches!(m.kind.as_str(), "chat" | "groupchat") && !m.body.is_empty()).count()
+        });
+        let chat_drawer = (self.chat_open && chat_room.is_some()).then(|| {
+            col()
+                .id("lobby-chat-drawer")
+                .occlude()
+                .absolute()
+                .left(EDGE)
+                .bottom(px(88.))
+                .w(px(340.))
+                .h(px(240.))
+                .p(px(12.))
+                .gap(px(8.))
+                .rounded(RADIUS)
+                .bg(alpha(ink1(), 0.96))
+                .border_1()
+                .border_color(brass_line_mid())
+                .shadow_lg()
+                .child(top_gold_trim(px(20.)))
+                .child(
+                    row()
+                        .flex_none()
+                        .gap(px(8.))
+                        .child(diamond(px(4.), alpha(gold(), 0.9)))
+                        .child(bold("队内聊天", px(13.)).text_color(snow_hi()).flex_1())
+                        .child(
+                            hex_outline(
+                                "lobby-chat-close",
+                                "×",
+                                Some(Box::new(cx.listener(|this, _, _, cx| {
+                                    this.chat_open = false;
+                                    cx.notify();
+                                }))),
+                            )
+                            .h(px(24.))
+                            .px(px(8.)),
+                        ),
+                )
+                .child(div().flex_1().min_h_0().child(self.lobby_chat.clone()))
+        });
+
         // 顶部 64px 单行集成大厅顶栏（消灭半空漂浮胶囊）
         let header = row()
             .flex_none()
@@ -1340,6 +1430,15 @@ impl LobbyView {
                 )
             })
             .child(div().flex_1())
+            .when(chat_room.is_some(), |d| {
+                let label = if chat_count > 0 { format!("队聊 {chat_count}") } else { "队聊".into() };
+                let click = cx.listener(|this: &mut Self, _: &gpui::ClickEvent, _, cx| {
+                    crate::sound::play(crate::sound::Sound::Click);
+                    this.chat_open = !this.chat_open;
+                    cx.notify();
+                });
+                d.child(hex_pill("lobby-chat-toggle", label, self.chat_open, Box::new(click)).h(px(30.)))
+            })
             .child(self.toggles())
             .child(hex_outline("leave", "换模式", (!searching && !entering).then(|| self.act(Intent::LeaveLobby))));
 
@@ -1355,6 +1454,7 @@ impl LobbyView {
             })
             .child(rise("deck", 0, deck))
             .children(drawer.map(|slot| self.tft_drawer(store, slot, cx)))
+            .children(chat_drawer)
             .into_any_element()
     }
 }

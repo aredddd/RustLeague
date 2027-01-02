@@ -118,8 +118,12 @@ impl Store {
                 }
             }
         });
+        let mut model = Model::default();
+        if !cfg!(test) && !cfg!(feature = "shots") {
+            model.auto_claim_rewards = diag::path().with_file_name(diag::AUTO_CLAIM).exists();
+        }
         Self {
-            model: Model::default(),
+            model,
             engine,
             start: Instant::now(),
             seeking: false,
@@ -173,16 +177,27 @@ impl Store {
                     let (phase, ux, yielded) = (self.model.phase, self.model.ux.mode, self.model.ux.yielded);
                     let was_ready = self.model.ready.as_ref().is_some_and(|r| r.state == "InProgress");
                     let was_stage = self.model.board.as_ref().map(|b| b.stage);
+                    let was_swaps = received_swap_count(&self.model);
                     let was_invites = self.model.invites.len();
+                    let was_dm = incoming_direct_count(&self.model);
+                    let live_push = matches!(event, EngineEvent::Pushed(_));
                     let effects = self.model.on_event(event, self.now(), Self::epoch_ms());
                     let now_ready = self.model.ready.as_ref().is_some_and(|r| r.state == "InProgress");
                     let now_stage = self.model.board.as_ref().map(|b| b.stage);
-                    if now_ready && !was_ready {
-                        sound::play(Sound::Ready);
-                    } else if now_stage != was_stage && matches!(now_stage, Some(Stage::MyBan | Stage::MyPick)) {
-                        sound::play(Sound::Turn);
-                    } else if self.model.invites.len() > was_invites {
-                        sound::play(Sound::Invite);
+                    let now_swaps = received_swap_count(&self.model);
+                    let now_dm = incoming_direct_count(&self.model);
+                    if let Some(cue) = event_sound(
+                        was_ready,
+                        now_ready,
+                        was_stage,
+                        now_stage,
+                        was_swaps,
+                        now_swaps,
+                        was_invites,
+                        self.model.invites.len(),
+                        live_push && !self.model.phase.in_game() && now_dm > was_dm,
+                    ) {
+                        sound::play(cue);
                     }
                     if self.model.phase != phase {
                         let span = frames::take_span();
@@ -632,6 +647,52 @@ fn brief(e: &HttpError) -> String {
     }
 }
 
+fn received_swap_count(model: &Model) -> usize {
+    model
+        .board
+        .as_ref()
+        .map_or(0, |b| b.allies.iter().flat_map(|s| &s.swaps).filter(|s| s.state == flow::champ::SwapState::Received).count())
+}
+
+fn incoming_direct_count(model: &Model) -> usize {
+    let direct_ids: std::collections::HashSet<&str> =
+        model.conversations.iter().filter(|c| c.kind == "chat").map(|c| c.id.as_str()).collect();
+    model
+        .messages
+        .iter()
+        .filter(|(id, _)| direct_ids.contains(id.as_str()) || model.friends.iter().any(|f| f.id == **id))
+        .flat_map(|(_, list)| list)
+        .filter(|m| m.kind == "chat" && !model.is_mine(m))
+        .count()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn event_sound(
+    was_ready: bool,
+    now_ready: bool,
+    was_stage: Option<Stage>,
+    now_stage: Option<Stage>,
+    was_swaps: usize,
+    now_swaps: usize,
+    was_invites: usize,
+    now_invites: usize,
+    new_direct_message: bool,
+) -> Option<Sound> {
+    if now_ready && !was_ready {
+        Some(Sound::Ready)
+    } else if now_stage != was_stage && matches!(now_stage, Some(Stage::MyBan | Stage::MyPick)) {
+        Some(Sound::Turn)
+    } else if now_swaps > was_swaps {
+        Some(Sound::Swap)
+    } else if now_invites > was_invites {
+        Some(Sound::Invite)
+    } else if new_direct_message {
+        Some(Sound::Message)
+    } else {
+        None
+    }
+}
+
 fn action_sound(intent: &Intent) -> Option<Sound> {
     match intent {
         Intent::Lock | Intent::Take(_) | Intent::Accept => Some(Sound::Lock),
@@ -672,5 +733,15 @@ mod tests {
         assert_eq!(should_play_action_sound(action_sound(&Intent::Bench(2)), &send, false), Some(Sound::Click));
         assert_eq!(should_play_action_sound(action_sound(&Intent::Hover(3)), &[], true), Some(Sound::Click));
         assert_eq!(should_play_action_sound(action_sound(&Intent::Hover(3)), &[], false), None);
+    }
+
+    #[test]
+    fn event_sound_covers_ready_turn_swap_invite_and_direct_message() {
+        assert_eq!(event_sound(false, true, None, None, 0, 0, 0, 0, false), Some(Sound::Ready));
+        assert_eq!(event_sound(false, false, Some(Stage::WaitPick), Some(Stage::MyPick), 0, 0, 0, 0, false), Some(Sound::Turn));
+        assert_eq!(event_sound(false, false, Some(Stage::WaitPick), Some(Stage::WaitPick), 0, 1, 0, 0, false), Some(Sound::Swap));
+        assert_eq!(event_sound(false, false, None, None, 0, 0, 0, 1, false), Some(Sound::Invite));
+        assert_eq!(event_sound(false, false, None, None, 0, 0, 0, 0, true), Some(Sound::Message));
+        assert_eq!(event_sound(true, true, Some(Stage::MyPick), Some(Stage::MyPick), 1, 1, 1, 1, false), None);
     }
 }

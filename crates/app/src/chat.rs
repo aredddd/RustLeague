@@ -10,11 +10,18 @@ use crate::{
     widgets::*,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ChatTarget {
+    Direct(String),
+    ChampSelect,
+    Lobby,
+    PostGame,
+}
+
 pub struct ChatBox {
     store: Entity<Store>,
     pub input: Entity<TextInput>,
-    /// 空表示当前选人房间
-    target: Option<String>,
+    target: ChatTarget,
     scroll: ScrollHandle,
     seen: usize,
     lines: Vec<(bool, SharedString, SharedString)>,
@@ -25,14 +32,22 @@ pub struct ChatBox {
 
 impl ChatBox {
     pub fn room(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
-        Self::new(store, None, "发消息", cx)
+        Self::new(store, ChatTarget::ChampSelect, "发消息", cx)
+    }
+
+    pub fn lobby(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
+        Self::new(store, ChatTarget::Lobby, "队内发言", cx)
+    }
+
+    pub fn postgame(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
+        Self::new(store, ChatTarget::PostGame, "赛后发言", cx)
     }
 
     pub fn direct(store: Entity<Store>, target: String, cx: &mut Context<Self>) -> Self {
-        Self::new(store, Some(target), "发消息", cx)
+        Self::new(store, ChatTarget::Direct(target), "发消息", cx)
     }
 
-    fn new(store: Entity<Store>, target: Option<String>, hint: &'static str, cx: &mut Context<Self>) -> Self {
+    fn new(store: Entity<Store>, target: ChatTarget, hint: &'static str, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| TextInput::new(hint, cx));
         let watch = [
             // 选人时后台每秒都有消息，对话没变就不用重画
@@ -68,13 +83,34 @@ impl ChatBox {
                 .flat_map(|b| &b.allies)
                 .zip(model.session.iter().flat_map(|s| &s.my_team))
                 .find(|(_, m)| m.summoner_id == id && id != 0);
-            match ally {
-                Some((seat, _)) if seat.name.is_empty() => format!("{} 楼", seat.floor),
-                Some((seat, _)) => seat.name.clone(),
-                None => {
-                    model.friends.iter().find(|f| f.summoner_id == id).map_or("队友".into(), |f| f.display_name().to_string())
-                }
+            if let Some((seat, _)) = ally {
+                return if seat.name.is_empty() { format!("{} 楼", seat.floor) } else { seat.name.clone() };
             }
+            if id > 0
+                && let Some(s) = model.summoners.get(&id).map(|s| s.name()).filter(|n| !n.is_empty())
+            {
+                return s.to_string();
+            }
+            if id > 0
+                && let Some(m) = model
+                    .lobby
+                    .iter()
+                    .flat_map(|l| l.members.iter().chain(&l.game_config.custom_team100).chain(&l.game_config.custom_team200))
+                    .find(|m| m.summoner_id == id && !m.summoner_name.is_empty())
+            {
+                return m.summoner_name.clone();
+            }
+            if id > 0
+                && let Some(p) = model
+                    .eog
+                    .iter()
+                    .flat_map(|e| &e.teams)
+                    .flat_map(|t| &t.players)
+                    .find(|p| p.summoner_id == id && !p.display_name().is_empty())
+            {
+                return p.display_name().to_string();
+            }
+            model.friends.iter().find(|f| f.summoner_id == id).map_or("队友".into(), |f| f.display_name().to_string())
         };
         messages
             .iter()
@@ -87,7 +123,13 @@ impl ChatBox {
     }
 
     fn conversation(&self, cx: &Context<Self>) -> Option<String> {
-        self.target.clone().or_else(|| self.store.read(cx).model.room_id().cloned())
+        let model = &self.store.read(cx).model;
+        match &self.target {
+            ChatTarget::Direct(id) => Some(id.clone()),
+            ChatTarget::ChampSelect => model.room_id().cloned(),
+            ChatTarget::Lobby => model.lobby_chat_id().cloned(),
+            ChatTarget::PostGame => model.postgame_chat_id().cloned(),
+        }
     }
 
     pub fn send(&mut self, cx: &mut Context<Self>) {
@@ -120,7 +162,7 @@ fn after_sent<'a>(sent: &str, now: &'a str) -> Option<&'a str> {
 
 impl Render for ChatBox {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let room = self.target.is_none();
+        let room = self.target == ChatTarget::ChampSelect;
         let lines: Vec<_> = self
             .lines
             .iter()

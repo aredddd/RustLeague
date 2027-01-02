@@ -344,6 +344,14 @@ lcu_types! {
         /// 除了字符串还可能混入别的类型，按需取。
         lol: HashMap<String, Value>,
     }
+    FriendGroup {
+        id: i64,
+        name: String,
+        priority: i64,
+        collapsed: bool,
+        is_meta_group: bool,
+        is_localized: bool,
+    }
     ChatMe { availability: String, game_name: String, status_message: String, id: String, pid: String, summoner_id: i64 }
     Conversation {
         id: String,
@@ -458,6 +466,28 @@ lcu_types! {
 
     /// 结算前的一步（通常是点赞），`name` 为空表示没有
     PreEndOfGameStep { name: String, priority: i64 }
+    HonorBallot {
+        game_id: i64,
+        eligible_allies: Vec<HonorPlayer>,
+        eligible_players: Vec<HonorPlayer>,
+    }
+    HonorPlayer {
+        summoner_id: i64,
+        puuid: String,
+        summoner_name: String,
+        champion_id: i64,
+        bot_player: bool,
+    }
+    HonorEogData {
+        game_id: i64,
+        honors: Vec<HonorReceived>,
+        total_honors: i64,
+    }
+    HonorReceived {
+        honor_category: String,
+        voter_relationship: String,
+        sender_puuid: String,
+    }
 
     // ---- 静态数据 ----
     Champion { id: i64, name: String, alias: String, description: String, square_portrait_path: String, roles: Vec<String> }
@@ -684,5 +714,11 @@ impl ChildSkin {
 impl Summoner {
     pub fn name(&self) -> &str {
         if self.game_name.is_empty() { &self.display_name } else { &self.game_name }
+    }
+}
+
+impl HonorBallot {
+    pub fn candidates(&self) -> &[HonorPlayer] {
+        if !self.eligible_allies.is_empty() { &self.eligible_allies } else { &self.eligible_players }
     }
 }

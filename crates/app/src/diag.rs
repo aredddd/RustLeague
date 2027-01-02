@@ -25,6 +25,8 @@ fn home() -> PathBuf {
 pub const KEEP: &str = "keep-official-ui";
 /// 用户关闭提示音的标记文件。
 pub const MUTE: &str = "mute-sound";
+/// 用户开启“自动领取无多选歧义的任务与活动奖励”的标记文件。
+pub const AUTO_CLAIM: &str = "auto-claim-rewards";
 /// 大厅隐藏模式清单。
 pub const HIDDEN_MODES: &str = "hidden-modes.json";
 /// 上次检测到的客户端目录，用于免 WeGame 直接启动。

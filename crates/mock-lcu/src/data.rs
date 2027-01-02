@@ -166,6 +166,13 @@ const FRIENDS: [(i64, &str, &str, &str, &str, &str, &str); 14] = [
     (2014, "山外小楼", "12306", "offline", "", "", "一般"),
 ];
 
+pub fn friend_groups() -> Vec<Value> {
+    vec![
+        json!({ "id": 1, "name": "开黑", "priority": 100, "collapsed": false, "isMetaGroup": false, "isLocalized": false }),
+        json!({ "id": 0, "name": "一般", "priority": 0, "collapsed": false, "isMetaGroup": false, "isLocalized": true }),
+    ]
+}
+
 pub fn friends() -> Vec<Value> {
     let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
     FRIENDS
@@ -177,6 +184,12 @@ pub fn friends() -> Vec<Value> {
             } else {
                 String::new()
             };
+            let queue_type = match *id {
+                2003 | 2007 => "RANKED_SOLO_5x5",
+                _ => "",
+            };
+            let game_id = if matches!(*id, 2003 | 2007) { "99001" } else { "" };
+            let party_id = if matches!(*id, 2001 | 2002) { "party-duo-1" } else { "" };
             json!({
                 "id": format!("{id}@hn10.pvp.net"), "pid": format!("{id}@hn10.pvp.net"), "summonerId": id,
                 "puuid": format!("00000000-0000-4000-8000-{id:012}"),
@@ -186,7 +199,7 @@ pub fn friends() -> Vec<Value> {
                 "lastSeenOnlineTimestamp": null,
                 "lol": {
                     "gameStatus": game, "championId": (id % 150).to_string(), "level": (30 + id % 400).to_string(),
-                    "timeStamp": started,
+                    "timeStamp": started, "gameQueueType": queue_type, "gameId": game_id, "partyId": party_id,
                     "rankedLeagueTier": (["GOLD", "PLATINUM", "EMERALD", "DIAMOND"][*id as usize % 4]),
                     "rankedLeagueDivision": (["I", "II", "III", "IV"][*id as usize % 4])
                 }

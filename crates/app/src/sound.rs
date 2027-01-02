@@ -17,6 +17,10 @@ pub enum Sound {
     Lock,
     /// 收到组队邀请
     Invite,
+    /// 收到换楼层 / 换英雄 / 换位置交换请求
+    Swap,
+    /// 收到好友私聊消息
+    Message,
     /// 轻点击反馈
     Click,
 }
@@ -31,6 +35,8 @@ struct Clips {
     turn: Vec<u16>,
     lock: Vec<u16>,
     invite: Vec<u16>,
+    swap: Vec<u16>,
+    message: Vec<u16>,
     click: Vec<u16>,
 }
 
@@ -42,6 +48,8 @@ impl Clips {
             turn: wav(&synth_turn()),
             lock: wav(&synth_lock()),
             invite: wav(&synth_invite()),
+            swap: wav(&synth_swap()),
+            message: wav(&synth_message()),
             click: wav(&synth_click()),
         }
     }
@@ -52,6 +60,8 @@ impl Clips {
             Sound::Turn => &self.turn,
             Sound::Lock => &self.lock,
             Sound::Invite => &self.invite,
+            Sound::Swap => &self.swap,
+            Sound::Message => &self.message,
             Sound::Click => &self.click,
         }
     }
@@ -184,6 +194,18 @@ fn synth_invite() -> Vec<i16> {
     mix(250, &[(0.0, 110.0, 783.99, 16.0, 0.24), (95.0, 155.0, 1046.5, 14.0, 0.24)])
 }
 
+/// 收到换楼层 / 换英雄 / 换位置请求：明快柔和的上升三度双音。
+#[cfg(any(target_os = "windows", test))]
+fn synth_swap() -> Vec<i16> {
+    mix(220, &[(0.0, 100.0, 659.25, 18.0, 0.22), (80.0, 140.0, 830.61, 15.0, 0.24)])
+}
+
+/// 收到好友私聊消息：温润克制的单点短音。
+#[cfg(any(target_os = "windows", test))]
+fn synth_message() -> Vec<i16> {
+    mix(160, &[(0.0, 150.0, 739.99, 20.0, 0.20), (25.0, 130.0, 987.77, 22.0, 0.12)])
+}
+
 /// 界面轻点击：极短低音量木质轻响，不吵耳。
 #[cfg(any(target_os = "windows", test))]
 fn synth_click() -> Vec<i16> {
@@ -206,7 +228,7 @@ mod tests {
     #[test]
     fn every_sound_generates_a_valid_wav_header() {
         let clips = Clips::init();
-        for sound in [Sound::Ready, Sound::Turn, Sound::Lock, Sound::Invite, Sound::Click] {
+        for sound in [Sound::Ready, Sound::Turn, Sound::Lock, Sound::Invite, Sound::Swap, Sound::Message, Sound::Click] {
             let words = clips.get(sound);
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             assert!(bytes.len() > 44);

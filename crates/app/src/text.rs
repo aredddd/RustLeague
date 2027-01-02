@@ -126,6 +126,38 @@ pub fn role(r: &str) -> &'static str {
     }
 }
 
+/// 好友正在进行的对局模式短名（用于好友列表「模式 · 时长」，不展示英雄名）。
+pub fn friend_game_mode(queue_type: &str, queue_id: i64) -> &'static str {
+    let upper = queue_type.to_ascii_uppercase();
+    match upper.as_str() {
+        "RANKED_SOLO_5X5" => "单双排",
+        "RANKED_FLEX_SR" => "灵活排位",
+        "NORMAL" | "NORMAL_DRAFT" | "NORMAL_BLIND" => "匹配",
+        "SWIFTPLAY" | "QUICKPLAY" => "快速",
+        "ARAM" | "ARAM_UNRANKED_5X5" => "大乱斗",
+        "KIWI" => "海克斯大乱斗",
+        "CHERRY" | "ARENA" => "斗魂竞技场",
+        "URF" | "ARURF" => "无限火力",
+        "RANKED_TFT" => "云顶排位",
+        "RANKED_TFT_TURBO" => "狂暴模式",
+        "RANKED_TFT_DOUBLE_UP" => "云顶双人",
+        "NORMAL_TFT" | "TFT" => "云顶之弈",
+        "PRACTICETOOL" => "训练模式",
+        "CUSTOM" => "自定义",
+        "BOT" | "INTRO" | "BEGINNER" | "INTERMEDIATE" => "人机",
+        _ if upper.contains("TFT") && upper.contains("DOUBLE") => "云顶双人",
+        _ if upper.contains("TFT") && upper.contains("RANKED") => "云顶排位",
+        _ if upper.contains("TFT") => "云顶之弈",
+        _ if upper.contains("RANKED") => "排位",
+        _ if upper.contains("ARAM") => "大乱斗",
+        _ if queue_id > 0 => match queue(queue_id) {
+            "其他模式" => "游戏中",
+            known => known,
+        },
+        _ => "游戏中",
+    }
+}
+
 /// 好友当前在做什么：(说明, 是否空闲可邀请)
 pub fn presence(availability: &str, game: &str) -> (&'static str, bool) {
     match (availability, game) {
@@ -190,6 +222,11 @@ mod tests {
         assert_eq!(elapsed_minutes(0, 9 * 3_600_000), None);
         assert_eq!(rank_queue(1100), "RANKED_TFT");
         assert_eq!(queue(1100), "云顶排位");
+        assert_eq!(friend_game_mode("RANKED_SOLO_5x5", 420), "单双排");
+        assert_eq!(friend_game_mode("ARAM_UNRANKED_5x5", 450), "大乱斗");
+        assert_eq!(friend_game_mode("RANKED_TFT", 1100), "云顶排位");
+        assert_eq!(friend_game_mode("", 2400), "海克斯大乱斗");
+        assert_eq!(friend_game_mode("", 0), "游戏中");
     }
 }
 

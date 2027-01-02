@@ -1,6 +1,6 @@
 //! 对局双方数据表，战绩详情和结算页共用。
 
-use gpui::{IntoElement, Rgba, SharedString, div, prelude::*, px, relative};
+use gpui::{AnyElement, IntoElement, Rgba, SharedString, div, prelude::*, px, relative};
 use insights::{GameRecord, Outcome};
 use lcu::types::{EndOfGame, Game, Summoner};
 
@@ -12,8 +12,11 @@ pub struct Line {
     pub level: i64,
     pub name: String,
     pub me: bool,
-    /// 点名字查他的战绩用，不显示。不知道就空着
+    /// 点名字查他的战绩或赛后互动用，不显示。不知道就空着
     pub puuid: String,
+    pub summoner_id: i64,
+    pub game_name: String,
+    pub tag_line: String,
     pub kda: [i64; 3],
     pub damage: i64,
     pub gold: i64,
@@ -46,6 +49,9 @@ pub fn from_game(game: &Game, me: &Summoner) -> Vec<Side> {
                     let line = Line {
                         champion: p.champion_id,
                         puuid: who.map_or(String::new(), |w| w.puuid.clone()),
+                        summoner_id: who.map_or(0, |w| w.summoner_id),
+                        game_name: who.map_or(String::new(), |w| w.game_name.clone()),
+                        tag_line: who.map_or(String::new(), |w| w.tag_line.clone()),
                         level: s.champ_level,
                         name: who.map_or(String::new(), |w| w.display_name().to_string()),
                         me: who.is_some_and(|w| {
@@ -92,7 +98,10 @@ pub fn from_eog(eog: &EndOfGame) -> Vec<Side> {
                 .iter()
                 .map(|p| Line {
                     champion: p.champion_id,
-                    puuid: String::new(),
+                    puuid: p.puuid.clone(),
+                    summoner_id: p.summoner_id,
+                    game_name: if p.riot_id_game_name.is_empty() { p.summoner_name.clone() } else { p.riot_id_game_name.clone() },
+                    tag_line: p.riot_id_tag_line.clone(),
                     level: eog_champion_level(p),
                     name: p.display_name().to_string(),
                     me: p.is_local_player || (p.summoner_id != 0 && p.summoner_id == eog.local_player.summoner_id),
@@ -130,6 +139,9 @@ pub fn from_record(game: &GameRecord, puuid: &str) -> Vec<Side> {
                         name: p.name.clone(),
                         me: p.puuid == puuid,
                         puuid: p.puuid.clone(),
+                        summoner_id: 0,
+                        game_name: String::new(),
+                        tag_line: String::new(),
                         kda: [p.kills, p.deaths, p.assists],
                         damage: p.damage,
                         gold: p.gold,
@@ -156,6 +168,19 @@ pub fn thousands(n: i64) -> String {
 
 /// `compact`：窄处使用，各列收窄但仍逐列对齐。`open` 给了就能点名字去看那个人的战绩。
 pub fn table(store: &Store, sides: &[Side], compact: bool, open: Option<&dyn Fn(&Line) -> Click>) -> impl IntoElement {
+    table_with_actions(store, sides, compact, open, None)
+}
+
+pub type RowActions<'a> = dyn Fn(&Line, bool) -> Option<AnyElement> + 'a;
+
+/// 同 [`table`]，额外支持在每一行右侧挂载紧凑操作按钮（如结算页的点赞 / 加好友 / 举报）。
+pub fn table_with_actions(
+    store: &Store,
+    sides: &[Side],
+    compact: bool,
+    open: Option<&dyn Fn(&Line) -> Click>,
+    actions: Option<&RowActions<'_>>,
+) -> impl IntoElement {
     let top = sides.iter().flat_map(|s| &s.lines).map(|l| l.damage).max().unwrap_or(1).max(1);
     col().max_w(px(1360.)).gap(px(18.)).children(sides.iter().map(|side| {
         let total = side.lines.iter().fold([0; 3], |t, l| [t[0] + l.kda[0], t[1] + l.kda[1], t[2] + l.kda[2]]);
@@ -172,13 +197,24 @@ pub fn table(store: &Store, sides: &[Side], compact: bool, open: Option<&dyn Fn(
                     .child(div().flex_1())
                     .child(note(format!("{} 击杀，{} 经济", total[0], thousands(gold)))),
             )
-            .children(side.lines.iter().map(|l| line(store, l, tint, top, compact, open)))
+            .children(side.lines.iter().map(|l| line(store, l, side.ours, tint, top, compact, open, actions)))
     }))
 }
 
-fn line(store: &Store, l: &Line, tint: Rgba, top: i64, compact: bool, open: Option<&dyn Fn(&Line) -> Click>) -> impl IntoElement {
+#[allow(clippy::too_many_arguments)]
+fn line(
+    store: &Store,
+    l: &Line,
+    ours: bool,
+    tint: Rgba,
+    top: i64,
+    compact: bool,
+    open: Option<&dyn Fn(&Line) -> Click>,
+    actions: Option<&RowActions<'_>>,
+) -> impl IntoElement {
     let pick = |narrow: f32, wide: f32| px(if compact { narrow } else { wide });
     let bar = l.damage as f32 / top as f32;
+    let extra = actions.and_then(|f| f(l, ours));
     row()
         .h(px(46.))
         .px(px(10.))
@@ -207,7 +243,7 @@ fn line(store: &Store, l: &Line, tint: Rgba, top: i64, compact: bool, open: Opti
                 .max_w(px(340.))
                 .child(
                     div()
-                        .id(SharedString::from(format!("who-{}-{}", l.champion, l.puuid)))
+                        .id(SharedString::from(format!("who-{}-{}-{}", l.champion, l.summoner_id, l.puuid)))
                         .truncate()
                         .text_size(px(13.))
                         .text_color(if l.me { snow_hi() } else { snow() })
@@ -259,6 +295,7 @@ fn line(store: &Store, l: &Line, tint: Rgba, top: i64, compact: bool, open: Opti
                 .gap(pick(2., 3.))
                 .children((0..7).map(|i| item(store, l.items.get(i).copied().unwrap_or(0), pick(20., 26.)))),
         )
+        .children(extra)
 }
 
 #[cfg(test)]

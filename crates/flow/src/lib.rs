@@ -13,7 +13,7 @@ pub mod ux;
 
 pub use champ::{Board, Form, Seat, Stage, SwapKind};
 pub use deal::{Deal, DealKind, Step};
-pub use goods::{Goods, Section};
+pub use goods::{ClaimJob, Goods, Section};
 pub use model::{Effect, Intent, Model, Phase, Toast, ToastKind, wanted};
 pub use ops::{OpKey, OpState, Ops};
 pub use room::Hall;

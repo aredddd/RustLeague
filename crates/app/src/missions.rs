@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use flow::{
-    DealKind, Intent, Section,
+    DealKind, Intent, OpKey, Section,
     goods::{Load, clean, moment},
 };
 use gpui::{
@@ -400,7 +400,46 @@ fn left(end_ms: f64) -> String {
 impl Render for MissionsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let narrow = window.viewport_size().width < px(1400.);
-        let goods = &self.store.read(cx).model.goods;
+        let model = &self.store.read(cx).model;
+        let goods = &model.goods;
+        let claimable_auto = model.unambiguous_claims().len();
+        let claiming = model.ops.busy(OpKey::ClaimReward);
+        let auto_on = model.auto_claim_rewards;
+        let store_for_switch = self.store.clone();
+        let toolbar = row()
+            .flex_none()
+            .h(px(44.))
+            .mb(px(12.))
+            .px(px(14.))
+            .gap(px(14.))
+            .rounded(RADIUS_S)
+            .bg(alpha(ink2(), 0.84))
+            .border_1()
+            .border_color(brass_line())
+            .child(diamond(px(4.), alpha(gold(), 0.9)))
+            .child(bold("任务与奖励", px(14.)).text_color(snow_hi()))
+            .child(div().flex_1())
+            .child(hex_switch(
+                "auto-claim-rewards",
+                "自动领取",
+                auto_on,
+                Box::new(move |_, _, cx| {
+                    let next = !store_for_switch.read(cx).model.auto_claim_rewards;
+                    if !cfg!(test) && !cfg!(feature = "shots") {
+                        let file = crate::diag::path().with_file_name(crate::diag::AUTO_CLAIM);
+                        let _ = if next { std::fs::write(file, "") } else { std::fs::remove_file(file) };
+                    }
+                    store_for_switch.update(cx, |s, cx| s.act(Intent::SetAutoClaimRewards(next), cx));
+                }),
+            ))
+            .child(if claimable_auto > 0 && !claiming {
+                hex_cta_sm("claim-all-rewards", format!("一键全部领取 {claimable_auto}"), Some(self.act(Intent::ClaimAllRewards)))
+                    .into_any_element()
+            } else {
+                hex_outline("claim-all-rewards", if claiming { "领取中…" } else { "一键全部领取" }, None)
+                    .h(px(30.))
+                    .into_any_element()
+            });
         let sec_head = |label: &'static str, count: Option<usize>| {
             row()
                 .gap(px(8.))
@@ -428,6 +467,7 @@ impl Render for MissionsView {
                 let done: Vec<&Mission> = goods.missions.iter().filter(|m| m.status == "COMPLETED").take(10).collect();
                 col()
                     .gap(px(8.))
+                    .child(toolbar)
                     .when(!claims.is_empty(), |d| d.child(sec_head("待领取", Some(claims.len()))).children(claims))
                     .child(div().pt(px(4.)).child(sec_head("进行中", Some(open.len()))))
                     .children(open.iter().map(|m| self.mission(m, narrow, cx)))

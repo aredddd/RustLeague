@@ -46,6 +46,23 @@ pub(crate) const WARM_AFTER: Millis = 3_000;
 const WARM_AGAIN: Millis = 20_000;
 pub(crate) const WARM_TRIES: u8 = 3;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClaimJob {
+    Mission { id: String, groups: Vec<String> },
+    Grant { id: String, reward_group_id: String, picks: Vec<String> },
+    Track { event: String },
+}
+
+impl ClaimJob {
+    pub fn key(&self) -> String {
+        match self {
+            ClaimJob::Mission { id, .. } => format!("mission:{id}"),
+            ClaimJob::Grant { id, .. } => format!("grant:{id}"),
+            ClaimJob::Track { event } => format!("track:{event}"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Section {
     Loot,
@@ -442,6 +459,43 @@ impl Model {
             }
         }
     }
+
+    /// 列出全部已达成且无多选歧义的可直接领取项（固定任务奖励、固定待选奖励、通行证已解锁奖励）。
+    /// 多选一奖励（可选项数量超过上限）绝不自动选中，留给用户手动挑选。
+    pub fn unambiguous_claims(&self) -> Vec<ClaimJob> {
+        let mut jobs = Vec::new();
+        for g in &self.goods.grants {
+            if g.info.status != "PENDING_SELECTION" || g.reward_group.id.is_empty() {
+                continue;
+            }
+            let max = g.reward_group.selection_strategy_config.max_selections_allowed.max(1) as usize;
+            let picks: Vec<String> = g.reward_group.rewards.iter().map(|r| r.id.clone()).filter(|id| !id.is_empty()).collect();
+            if !picks.is_empty() && picks.len() <= max {
+                jobs.push(ClaimJob::Grant { id: g.info.id.clone(), reward_group_id: g.reward_group.id.clone(), picks });
+            }
+        }
+        for m in &self.goods.missions {
+            if m.status != "SELECT_REWARDS" {
+                continue;
+            }
+            let max = m.reward_strategy.select_max_group_count.max(1) as usize;
+            let mut groups: Vec<String> = Vec::new();
+            for r in &m.rewards {
+                if !r.reward_group.is_empty() && !groups.contains(&r.reward_group) {
+                    groups.push(r.reward_group.clone());
+                }
+            }
+            if !groups.is_empty() && groups.len() <= max {
+                jobs.push(ClaimJob::Mission { id: m.id.clone(), groups });
+            }
+        }
+        for e in &self.goods.events {
+            if !self.track_ready(&e.event_id).is_empty() || e.event_info.unclaimed_reward_count > 0 {
+                jobs.push(ClaimJob::Track { event: e.event_id.clone() });
+            }
+        }
+        jobs
+    }
 }
 
 #[cfg(test)]
@@ -495,5 +549,66 @@ mod tests {
     #[test]
     fn strips_markup() {
         assert_eq!(clean("完成<b>3</b>局(DNT)"), "完成3局");
+    }
+
+    #[test]
+    fn unambiguous_claims_skips_multi_choice_and_keeps_fixed_rewards() {
+        let mut m = Model::default();
+        // 固定单组任务 -> 自动纳入一键领取
+        m.goods.missions.push(Mission {
+            id: "m-fixed".into(),
+            status: "SELECT_REWARDS".into(),
+            reward_strategy: MissionStrategy { select_max_group_count: 1, ..Default::default() },
+            rewards: vec![MissionReward { reward_group: "g1".into(), ..Default::default() }],
+            ..Default::default()
+        });
+        // 二选一任务 -> 有歧义，绝不自动领取
+        m.goods.missions.push(Mission {
+            id: "m-choice".into(),
+            status: "SELECT_REWARDS".into(),
+            reward_strategy: MissionStrategy { select_max_group_count: 1, ..Default::default() },
+            rewards: vec![
+                MissionReward { reward_group: "g1".into(), ..Default::default() },
+                MissionReward { reward_group: "g2".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        });
+        // 固定单奖 grant -> 自动纳入
+        m.goods.grants.push(Grant {
+            info: GrantInfo { id: "grant-fixed".into(), status: "PENDING_SELECTION".into(), ..Default::default() },
+            reward_group: GrantGroup {
+                id: "rg-fixed".into(),
+                selection_strategy_config: GrantLimit { max_selections_allowed: 1, min_selections_allowed: 1 },
+                rewards: vec![GrantReward { id: "r1".into(), ..Default::default() }],
+                ..Default::default()
+            },
+        });
+        // 三选一 grant -> 有歧义，绝不自动领取
+        m.goods.grants.push(Grant {
+            info: GrantInfo { id: "grant-choice".into(), status: "PENDING_SELECTION".into(), ..Default::default() },
+            reward_group: GrantGroup {
+                id: "rg-choice".into(),
+                selection_strategy_config: GrantLimit { max_selections_allowed: 1, min_selections_allowed: 1 },
+                rewards: vec![
+                    GrantReward { id: "a".into(), ..Default::default() },
+                    GrantReward { id: "b".into(), ..Default::default() },
+                ],
+                ..Default::default()
+            },
+        });
+        // 通行证活动有未领奖励 -> 自动纳入
+        m.goods.events.push(EventEntry {
+            event_id: "ev-1".into(),
+            event_info: EventInfo { unclaimed_reward_count: 2, ..Default::default() },
+        });
+        let jobs = m.unambiguous_claims();
+        assert_eq!(
+            jobs,
+            vec![
+                ClaimJob::Grant { id: "grant-fixed".into(), reward_group_id: "rg-fixed".into(), picks: vec!["r1".into()] },
+                ClaimJob::Mission { id: "m-fixed".into(), groups: vec!["g1".into()] },
+                ClaimJob::Track { event: "ev-1".into() },
+            ]
+        );
     }
 }

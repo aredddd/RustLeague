@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use lcu::{
     EngineEvent, HttpError, Method,
@@ -13,7 +13,7 @@ use crate::{
     Millis,
     champ::{Board, Form, Stage, SwapKind, deadline},
     deal::{DEAL_BIT, Deal, DealKind},
-    goods::{self, Goods, Section},
+    goods::{self, ClaimJob, Goods, Section},
     ops::{OpKey, OpState, Ops},
     runes::RuneDraft,
     tft::{self, TftLoadout, TftSlot},
@@ -38,6 +38,8 @@ pub mod uri {
     /// 后台要求官方界面露面时会推送，只用来写日志
     pub const UX_REQUEST: &str = "/riotclient/ux-state/request";
     pub const FRIENDS: &str = "/lol-chat/v1/friends";
+    pub const FRIEND_GROUPS: &str = "/lol-chat/v1/friend-groups";
+    pub const FRIEND_REQUESTS: &str = "/lol-chat/v1/friend-requests";
     pub const CONVERSATIONS: &str = "/lol-chat/v1/conversations";
     pub const CHAT_ME: &str = "/lol-chat/v1/me";
     pub const RANKED: &str = "/lol-ranked/v1/current-ranked-stats";
@@ -51,6 +53,12 @@ pub mod uri {
     pub const CUSTOM_QUEUES_NON_DEFAULT: &str = "/lol-game-queues/v1/custom-non-default";
     pub const EOG: &str = "/lol-end-of-game/v1/eog-stats-block";
     pub const HONOR_STEP: &str = "/lol-pre-end-of-game/v1/currentSequenceEvent";
+    pub const HONOR_PREFIX: &str = "/lol-honor-v2/v1/";
+    pub const HONOR_BALLOT: &str = "/lol-honor-v2/v1/ballot";
+    pub const HONOR_ACK: &str = "/lol-honor-v2/v1/latest-ack-eog-data";
+    pub const HONOR_RECOGNITION: &str = "/lol-honor-v2/v1/recognition";
+    pub const HONOR_PLAYER: &str = "/lol-honor-v2/v1/honor-player";
+    pub const EOG_REPORTS: &str = "/lol-player-report-sender/v1/end-of-game-reports";
     pub const HISTORY: &str = "/lol-match-history/v1/products/lol/current-summoner/matches?begIndex=0&endIndex=19";
     pub const CHAMPIONS: &str = "/lol-game-data/assets/v1/champion-summary.json";
     pub const SPELLS: &str = "/lol-game-data/assets/v1/summoner-spells.json";
@@ -63,7 +71,7 @@ pub mod uri {
 
 /// 事件流里只解析这些前缀，其余直接丢弃。
 pub fn wanted(u: &str) -> bool {
-    const PREFIXES: [&str; 15] = [
+    const PREFIXES: [&str; 17] = [
         uri::PHASE,
         uri::ME,
         uri::LOBBY,
@@ -71,12 +79,14 @@ pub fn wanted(u: &str) -> bool {
         uri::SEARCH,
         uri::READY,
         uri::FRIENDS,
+        uri::FRIEND_GROUPS,
         uri::CONVERSATIONS,
         uri::CHAT_ME,
         uri::RANKED,
         uri::LP_CHANGE,
         uri::EOG,
         uri::HONOR_STEP,
+        uri::HONOR_PREFIX,
         tft::uri::LOADOUTS_PREFIX,
         tft::uri::SELECTION_PREFIX,
     ];
@@ -227,7 +237,30 @@ pub enum Intent {
         accept: bool,
     },
     Kick(i64),
+    /// 转移房主给房间内其他成员
+    Promote(i64),
     SkipHonor,
+    /// 赛后给队友点赞
+    HonorPlayer {
+        game_id: i64,
+        summoner_id: i64,
+        puuid: String,
+        category: String,
+    },
+    /// 赛后加好友
+    AddFriend {
+        summoner_id: i64,
+        puuid: String,
+        game_name: String,
+        tag_line: String,
+    },
+    /// 赛后举报玩家
+    ReportPlayer {
+        game_id: i64,
+        summoner_id: i64,
+        puuid: String,
+        categories: Vec<String>,
+    },
     PlayAgain,
     /// 从结算 / 等待结算 / 点赞页安全退回大厅或主页（走 dismiss-stats / skip-pre-end-of-game，不发 DELETE lobby）
     ExitPostgame,
@@ -239,6 +272,10 @@ pub enum Intent {
     Load(Section),
     LoadRecipes(String),
     LoadTrack(String),
+    /// 一键领取全部无多选歧义的已达成任务/通行证奖励
+    ClaimAllRewards,
+    /// 开关“自动领取无多选歧义的任务与活动奖励”
+    SetAutoClaimRewards(bool),
     /// 准备一笔不可撤销的操作，先出确认单
     Prepare(DealKind),
     /// 在确认单上点了确认
@@ -338,6 +375,7 @@ pub struct Model {
     hover_next: Option<(i64, i64)>,
 
     pub friends: Vec<Friend>,
+    pub friend_groups: Vec<FriendGroup>,
     pub conversations: Vec<Conversation>,
     pub messages: HashMap<String, Vec<ChatMessage>>,
     pub unread: HashMap<String, usize>,
@@ -355,6 +393,18 @@ pub struct Model {
     pending_postgame: Option<(u64, PostgameStep)>,
     pub eog: Option<EndOfGame>,
     pub honor_step: Option<String>,
+    pub honor_ballot: Option<HonorBallot>,
+    pub honors_received: usize,
+    pub honored_players: HashSet<i64>,
+    pub added_friends: HashSet<i64>,
+    pub reported_players: HashSet<i64>,
+    pending_honor: Option<i64>,
+    pub auto_claim_rewards: bool,
+    claim_queue: VecDeque<ClaimJob>,
+    claim_active: Option<ClaimJob>,
+    claim_claimed: usize,
+    claim_failed: HashSet<String>,
+    claim_auto_booted: bool,
     pub history: Option<Vec<Game>>,
     pub history_error: Option<String>,
     pub games: HashMap<i64, Game>,
@@ -437,6 +487,7 @@ impl Model {
                     uri::READY,
                     uri::SESSION,
                     uri::FRIENDS,
+                    uri::FRIEND_GROUPS,
                     uri::CONVERSATIONS,
                     uri::CHAT_ME,
                     uri::RANKED,
@@ -581,6 +632,9 @@ impl Model {
             return;
         }
         if self.goods_resource(u, &mut data, fetched, now, fx) {
+            if matches!(u, goods::uri::MISSIONS | goods::uri::GRANTS | goods::uri::EVENTS) || u.contains("/reward-track/") {
+                self.maybe_auto_claim(now, fx);
+            }
             return;
         }
         match u {
@@ -602,6 +656,10 @@ impl Model {
                     self.ux.begin();
                     self.guard_ux(now, fx);
                 }
+                if self.me.is_some() && self.auto_claim_rewards && !self.claim_auto_booted {
+                    self.claim_auto_booted = true;
+                    self.load_section(Section::Missions, fx);
+                }
             }
             uri::PROFILE => {
                 self.backdrop = data.and_then(|d| d["backgroundSkinId"].as_i64()).unwrap_or(0);
@@ -619,6 +677,7 @@ impl Model {
                 let ids: Vec<i64> = ids.filter(|m| !m.is_bot).map(|m| m.summoner_id).collect();
                 self.need_summoners(&ids, fx);
                 self.ensure_tft(fx);
+                self.fetch_room(fx);
             }
             uri::INVITES => {
                 let had = self.invites.len();
@@ -661,6 +720,10 @@ impl Model {
             }
             uri::SKINS => self.skins = parse_list(data.unwrap_or_default()),
             uri::FRIENDS => self.friends = parse_list(data.unwrap_or_default()),
+            uri::FRIEND_GROUPS => {
+                self.friend_groups = parse_list(data.unwrap_or_default());
+                self.friend_groups.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
+            }
             uri::CONVERSATIONS => {
                 self.conversations = parse_list(data.unwrap_or_default());
                 self.fetch_room(fx);
@@ -675,9 +738,23 @@ impl Model {
             uri::PERK_INVENTORY => {
                 self.can_add_page = self.take::<PerkInventory>(data, now).is_some_and(|i| i.can_add_custom_page)
             }
-            uri::EOG => self.eog = self.take::<EndOfGame>(data, now).filter(|e| e.game_id > 0),
+            uri::EOG => {
+                self.eog = self.take::<EndOfGame>(data, now).filter(|e| e.game_id > 0);
+                self.fetch_room(fx);
+            }
             uri::HONOR_STEP => {
                 self.honor_step = self.take::<PreEndOfGameStep>(data, now).map(|s| s.name).filter(|n| !n.is_empty())
+            }
+            uri::HONOR_BALLOT => {
+                self.honor_ballot = data.and_then(|d| parse::<HonorBallot>(d).ok()).filter(|b| !b.candidates().is_empty());
+            }
+            uri::HONOR_ACK | uri::HONOR_RECOGNITION => {
+                if let Some(d) = data {
+                    let count = parse_honors_received(&d);
+                    if count > self.honors_received {
+                        self.honors_received = count;
+                    }
+                }
             }
             uri::HISTORY => {
                 self.history_error = None;
@@ -714,6 +791,17 @@ impl Model {
     fn child_resource(&mut self, u: &str, data: Option<Value>, now: Millis, fx: &mut Effects) {
         if let Some(rest) = child(u, uri::FRIENDS) {
             upsert(&mut self.friends, &unescape(rest), data, |f: &Friend| &f.id);
+        } else if let Some(rest) = child(u, uri::FRIEND_GROUPS) {
+            if let Ok(id) = rest.parse::<i64>() {
+                match data.and_then(|d| parse::<FriendGroup>(d).ok()) {
+                    Some(group) => match self.friend_groups.iter_mut().find(|g| g.id == id) {
+                        Some(slot) => *slot = group,
+                        None => self.friend_groups.push(group),
+                    },
+                    None => self.friend_groups.retain(|g| g.id != id),
+                }
+                self.friend_groups.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
+            }
         } else if let Some(rest) = child(u, uri::CONVERSATIONS) {
             match rest.split_once('/') {
                 None if rest != "active" && rest != "notify" => {
@@ -750,7 +838,10 @@ impl Model {
         }
         let countable = matches!(message.kind.as_str(), "chat" | "groupchat") && !mine;
         list.push(message);
-        let watching = self.open_chat.as_deref() == Some(&conversation) || self.room_id() == Some(&conversation);
+        let watching = self.open_chat.as_deref() == Some(&conversation)
+            || self.room_id() == Some(&conversation)
+            || self.lobby_chat_id() == Some(&conversation)
+            || self.postgame_chat_id() == Some(&conversation);
         if countable && !watching {
             *self.unread.entry(conversation).or_default() += 1;
         }
@@ -773,9 +864,33 @@ impl Model {
         self.conversations.iter().find(|c| c.kind == "championSelect").map(|c| &c.id)
     }
 
+    /// 组队大厅（party / customGame）的队内聊天会话。
+    pub fn lobby_chat_id(&self) -> Option<&String> {
+        let lobby = self.lobby.as_ref()?;
+        if !lobby.multi_user_chat_id.is_empty() {
+            return Some(&lobby.multi_user_chat_id);
+        }
+        self.conversations.iter().find(|c| matches!(c.kind.as_str(), "party" | "customGame")).map(|c| &c.id)
+    }
+
+    /// 赛后结算页的聊天会话。
+    pub fn postgame_chat_id(&self) -> Option<&String> {
+        if self.eog.is_none() && !matches!(self.phase, Phase::PreEndOfGame | Phase::EndOfGame) {
+            return None;
+        }
+        if let Some(eog) = &self.eog
+            && !eog.multi_user_chat_id.is_empty()
+        {
+            return Some(&eog.multi_user_chat_id);
+        }
+        self.conversations.iter().find(|c| c.kind == "postGame").map(|c| &c.id)
+    }
+
     fn fetch_room(&self, fx: &mut Effects) {
-        if let Some(id) = self.room_id().filter(|id| !self.messages.contains_key(*id)) {
-            self.fetch(&format!("{}/{id}/messages", uri::CONVERSATIONS), fx);
+        for id in [self.room_id(), self.lobby_chat_id(), self.postgame_chat_id()].into_iter().flatten() {
+            if !self.messages.contains_key(id) {
+                self.fetch(&format!("{}/{id}/messages", uri::CONVERSATIONS), fx);
+            }
         }
     }
 
@@ -810,7 +925,23 @@ impl Model {
         if !after(phase) {
             self.exiting_postgame = false;
             self.pending_postgame = None;
-            self.ops.forget(|k| matches!(k, OpKey::ExitPostgame | OpKey::PlayAgain | OpKey::SkipHonor));
+            self.honor_ballot = None;
+            self.honors_received = 0;
+            self.honored_players.clear();
+            self.added_friends.clear();
+            self.reported_players.clear();
+            self.pending_honor = None;
+            self.ops.forget(|k| {
+                matches!(
+                    k,
+                    OpKey::ExitPostgame
+                        | OpKey::PlayAgain
+                        | OpKey::SkipHonor
+                        | OpKey::Honor
+                        | OpKey::AddFriend(_)
+                        | OpKey::Report(_)
+                )
+            });
         }
         if !(after(old) && after(phase)) {
             self.stretch += 1;
@@ -822,6 +953,12 @@ impl Model {
                 self.eog = None;
                 self.lp_change = None;
                 self.honor_step = None;
+                self.honor_ballot = None;
+                self.honors_received = 0;
+                self.honored_players.clear();
+                self.added_friends.clear();
+                self.reported_players.clear();
+                self.pending_honor = None;
                 fx.push(Effect::Poll(5_000));
                 fx.push(Effect::Hide);
                 if phase == Phase::InGame {
@@ -865,7 +1002,10 @@ impl Model {
                     self.fetch(uri::LANES, fx);
                 }
             }
-            Phase::PreEndOfGame => self.fetch(uri::HONOR_STEP, fx),
+            Phase::PreEndOfGame => {
+                self.fetch(uri::HONOR_STEP, fx);
+                self.fetch(uri::HONOR_BALLOT, fx);
+            }
             Phase::EndOfGame => {
                 if self.exiting_postgame {
                     if !self.ops.busy(OpKey::ExitPostgame) {
@@ -873,7 +1013,15 @@ impl Model {
                         self.send_postgame(PostgameStep::DismissStats, "/lol-end-of-game/v1/state/dismiss-stats", now, fx);
                     }
                 } else {
-                    for u in [uri::EOG, uri::RANKED, uri::LP_CHANGE] {
+                    for u in [
+                        uri::EOG,
+                        uri::RANKED,
+                        uri::LP_CHANGE,
+                        uri::HONOR_BALLOT,
+                        uri::HONOR_ACK,
+                        uri::HONOR_RECOGNITION,
+                        uri::CONVERSATIONS,
+                    ] {
                         self.fetch(u, fx);
                     }
                 }
@@ -1042,9 +1190,21 @@ impl Model {
         self.ready = None;
         self.invites.clear();
         self.friends.clear();
+        self.friend_groups.clear();
         self.conversations.clear();
         self.eog = None;
         self.honor_step = None;
+        self.honor_ballot = None;
+        self.honors_received = 0;
+        self.honored_players.clear();
+        self.added_friends.clear();
+        self.reported_players.clear();
+        self.pending_honor = None;
+        self.claim_queue.clear();
+        self.claim_active = None;
+        self.claim_claimed = 0;
+        self.claim_failed.clear();
+        self.claim_auto_booted = false;
         self.ops = Ops::default();
         self.revs.clear();
         self.ux.offline();
@@ -1309,11 +1469,44 @@ impl Model {
                 self.post(OpKey::AnswerInvite, &format!("{}/{id}/{verb}", uri::INVITES), None, now, f);
             }
             Intent::Kick(id) => self.post(OpKey::Kick(id), &format!("{}/members/{id}/kick", uri::LOBBY), None, now, f),
+            Intent::Promote(id) => self.post(OpKey::Promote(id), &format!("{}/members/{id}/promote", uri::LOBBY), None, now, f),
             Intent::SkipHonor => {
                 if let Some(step) = self.honor_step.clone() {
                     self.post(OpKey::SkipHonor, &format!("/lol-pre-end-of-game/v1/complete/{step}"), None, now, f);
                 } else if self.phase == Phase::PreEndOfGame {
                     self.post(OpKey::SkipHonor, "/lol-pre-end-of-game/v1/skip-pre-end-of-game", None, now, f);
+                }
+            }
+            Intent::HonorPlayer { game_id, summoner_id, puuid, category } => {
+                let category = if category.is_empty() { "HEART".into() } else { category };
+                let body = json!({
+                    "gameId": game_id,
+                    "honorCategory": category,
+                    "summonerId": summoner_id,
+                    "puuid": puuid
+                });
+                self.pending_honor = Some(summoner_id);
+                self.post(OpKey::Honor, uri::HONOR_PLAYER, Some(body), now, f);
+            }
+            Intent::AddFriend { summoner_id, puuid, game_name, tag_line } => {
+                let body = json!({
+                    "gameName": game_name,
+                    "tagLine": tag_line,
+                    "puuid": puuid,
+                    "summonerId": summoner_id
+                });
+                self.post(OpKey::AddFriend(summoner_id), uri::FRIEND_REQUESTS, Some(body), now, f);
+            }
+            Intent::ReportPlayer { game_id, summoner_id, puuid, categories } => {
+                if !categories.is_empty() {
+                    let body = json!({
+                        "gameId": game_id,
+                        "offenderSummonerId": summoner_id,
+                        "offenderPuuid": puuid,
+                        "categories": categories,
+                        "comment": ""
+                    });
+                    self.post(OpKey::Report(summoner_id), uri::EOG_REPORTS, Some(body), now, f);
                 }
             }
             Intent::PlayAgain => self.post(OpKey::PlayAgain, "/lol-lobby/v2/play-again", None, now, f),
@@ -1334,6 +1527,21 @@ impl Model {
             Intent::LoadTrack(event) => {
                 for part in ["items", "bonus-items", "xp"] {
                     self.fetch(&goods::uri::track(&event, part), f);
+                }
+            }
+            Intent::ClaimAllRewards => self.start_batch_claim(false, now, f),
+            Intent::SetAutoClaimRewards(on) => {
+                self.auto_claim_rewards = on;
+                if on {
+                    self.claim_failed.clear();
+                    if self.connected && self.me.is_some() {
+                        if *self.goods.load(Section::Missions) == goods::Load::Idle {
+                            self.claim_auto_booted = true;
+                            self.load_section(Section::Missions, f);
+                        } else {
+                            self.maybe_auto_claim(now, f);
+                        }
+                    }
                 }
             }
             Intent::Prepare(kind) => self.deal_open(kind, now, f),
@@ -1838,11 +2046,41 @@ impl Model {
                     self.fetch(uri::PHASE, fx);
                     self.fetch(uri::LOBBY, fx);
                 }
+                if key == OpKey::Honor {
+                    self.pending_honor = None;
+                }
+                if key == OpKey::ClaimReward {
+                    if let Some(job) = self.claim_active.take() {
+                        self.claim_failed.insert(job.key());
+                    }
+                    self.pump_claim_queue(now, fx);
+                }
             }
             OpState::Done => match key {
                 OpKey::SavePage | OpKey::DeletePage | OpKey::SelectPage => self.fetch(uri::PAGES, fx),
                 OpKey::CompleteAction(id) => self.verify = Some((id, now + VERIFY_MS)),
                 OpKey::Invite(_) => self.toast(ToastKind::Info, "邀请已发出".into(), now),
+                OpKey::Promote(_) => self.toast(ToastKind::Info, "已转移房主".into(), now),
+                OpKey::Honor => {
+                    if let Some(sid) = self.pending_honor.take() {
+                        self.honored_players.insert(sid);
+                    }
+                    self.toast(ToastKind::Info, "已点赞".into(), now);
+                    self.fetch(uri::HONOR_ACK, fx);
+                }
+                OpKey::AddFriend(sid) => {
+                    self.added_friends.insert(sid);
+                    self.toast(ToastKind::Info, "好友申请已发送".into(), now);
+                }
+                OpKey::Report(sid) => {
+                    self.reported_players.insert(sid);
+                    self.toast(ToastKind::Info, "已提交举报".into(), now);
+                }
+                OpKey::ClaimReward => {
+                    self.claim_active = None;
+                    self.claim_claimed += 1;
+                    self.pump_claim_queue(now, fx);
+                }
                 OpKey::TftCosmetic(_) => {
                     self.tft_sent(op, true, now, fx);
                 }
@@ -1887,6 +2125,73 @@ impl Model {
                 true
             }
             PostgameStep::DeclinePlayAgain => false,
+        }
+    }
+
+    fn maybe_auto_claim(&mut self, now: Millis, fx: &mut Effects) {
+        if !self.auto_claim_rewards || !self.connected || self.phase.in_game() {
+            return;
+        }
+        self.start_batch_claim(true, now, fx);
+    }
+
+    fn start_batch_claim(&mut self, auto: bool, now: Millis, fx: &mut Effects) {
+        if !self.connected {
+            if !auto {
+                self.error(format!("{}失败：没有连上客户端", OpKey::ClaimReward.label()), now);
+            }
+            return;
+        }
+        if !auto {
+            self.claim_failed.clear();
+        }
+        for job in self.unambiguous_claims() {
+            let key = job.key();
+            if auto && self.claim_failed.contains(&key) {
+                continue;
+            }
+            if self.claim_active.as_ref().is_some_and(|a| a.key() == key) || self.claim_queue.iter().any(|q| q.key() == key) {
+                continue;
+            }
+            self.claim_queue.push_back(job);
+        }
+        if !self.ops.busy(OpKey::ClaimReward) && !self.claim_queue.is_empty() {
+            self.claim_claimed = 0;
+            self.pump_claim_queue(now, fx);
+        }
+    }
+
+    fn pump_claim_queue(&mut self, now: Millis, fx: &mut Effects) {
+        if self.ops.busy(OpKey::ClaimReward) {
+            return;
+        }
+        if let Some(job) = self.claim_queue.pop_front() {
+            let (method, path, body) = match &job {
+                ClaimJob::Mission { id, groups } => {
+                    (Method::Put, format!("/lol-missions/v1/player/{id}"), Some(json!({ "rewardGroups": groups })))
+                }
+                ClaimJob::Grant { id, reward_group_id, picks } => (
+                    Method::Post,
+                    format!("/lol-rewards/v1/grants/{id}/select"),
+                    Some(json!({ "grantId": id, "rewardGroupId": reward_group_id, "selections": picks })),
+                ),
+                ClaimJob::Track { event } => (Method::Post, goods::uri::track(event, "claim-all"), None),
+            };
+            self.claim_active = Some(job);
+            self.request(OpKey::ClaimReward, method, &path, body, now, fx);
+            return;
+        }
+        if self.claim_claimed > 0 {
+            let count = self.claim_claimed;
+            self.claim_claimed = 0;
+            self.toast(ToastKind::Info, format!("已领取 {count} 项奖励"), now);
+            self.fetch(goods::uri::MISSIONS, fx);
+            self.fetch(goods::uri::GRANTS, fx);
+            self.fetch(goods::uri::EVENTS, fx);
+            for event in self.goods.events.iter().map(|e| e.event_id.clone()).collect::<Vec<_>>() {
+                self.fetch(&goods::uri::track(&event, "items"), fx);
+                self.fetch(&goods::uri::track(&event, "bonus-items"), fx);
+            }
         }
     }
 
@@ -2016,6 +2321,23 @@ fn sanitize_lobby_owner(name: &str) -> String {
 
 /// 正式英雄的编号都在一千以内，更大的是特殊模式里的变体，不能禁。
 const ORDINARY: std::ops::Range<i64> = 1..1000;
+
+fn parse_honors_received(data: &Value) -> usize {
+    if let Some(arr) = data.as_array() {
+        return arr.len();
+    }
+    if let Ok(ack) = parse::<HonorEogData>(data.clone()) {
+        let len = ack.honors.len();
+        let total = ack.total_honors.max(0) as usize;
+        if len > 0 || total > 0 {
+            return len.max(total);
+        }
+    }
+    if data.get("honorCategory").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+        return 1;
+    }
+    0
+}
 
 fn child<'a>(u: &'a str, parent: &str) -> Option<&'a str> {
     u.strip_prefix(parent)?.strip_prefix('/')

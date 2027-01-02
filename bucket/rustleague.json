@@ -1,0 +1,23 @@
+{
+    "version": "0.6.0",
+    "description": "Native Rust League of Legends client UI for Windows without a browser engine",
+    "homepage": "https://github.com/aredddd/RustLeague",
+    "license": "MIT",
+    "url": "https://github.com/aredddd/RustLeague/releases/download/v0.6.0/RustLeague-0.6.0.zip",
+    "hash": "5d97655402c3ae20847ca856b67f6300875fb564ea09bebabfa5c48c730a6f11",
+    "extract_dir": "RustLeague-0.6.0",
+    "bin": "RustLeague.exe",
+    "shortcuts": [
+        [
+            "RustLeague.exe",
+            "RustLeague"
+        ]
+    ],
+    "checkver": {
+        "github": "https://github.com/aredddd/RustLeague"
+    },
+    "autoupdate": {
+        "url": "https://github.com/aredddd/RustLeague/releases/download/v$version/RustLeague-$version.zip",
+        "extract_dir": "RustLeague-$version"
+    }
+}

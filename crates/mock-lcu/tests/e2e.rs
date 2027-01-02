@@ -818,3 +818,72 @@ async fn tft_lobby_filters_hidden_queues_handles_cross_mode_and_postgame_and_exp
     rig.until("显示明确未开放原因", |m| m.toasts.iter().any(|t| t.text.contains("暂未开放"))).await;
     assert_eq!(rig.model.toasts.last().unwrap().text, "创建房间失败：该模式暂未开放或已下线");
 }
+
+/// 回归 Item 355：转移房主、好友官方分组与同局/同房数据、房间队内聊天、赛后点赞/收到点赞/赛后聊天/加好友/举报。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn party_promote_lobby_chat_friend_groups_and_postgame_social_actions() {
+    let mut rig = Rig::new("social-postgame", fast(6.0)).await;
+    rig.reach_lobby().await;
+
+    // 1) 官方好友分组自动拉取并按优先级排序
+    rig.until("好友分组就绪", |m| m.friend_groups.len() == 2).await;
+    assert_eq!(rig.model.friend_groups[0].name, "开黑");
+    assert_eq!(rig.model.friend_groups[1].name, "一般");
+
+    // 2) 大厅队内聊天室（party）自动关联并可发消息
+    rig.until("大厅队内聊天室就绪", |m| m.lobby_chat_id().is_some()).await;
+    let party_room = rig.model.lobby_chat_id().unwrap().clone();
+    rig.act(chat(&party_room, "这把走下路"));
+    rig.until("大厅队内聊天发出", |m| heard(m, &party_room, "这把走下路")).await;
+
+    // 3) 邀请好友进队后执行「转移房主」
+    rig.act(Intent::InviteFriend(2001));
+    rig.until("好友进队", |m| m.lobby.as_ref().is_some_and(|l| l.members.len() == 2)).await;
+    assert!(rig.model.lobby.as_ref().unwrap().local_member.is_leader);
+    rig.act(Intent::Promote(2001));
+    rig.until("房主已转移给队友", |m| {
+        m.lobby
+            .as_ref()
+            .is_some_and(|l| !l.local_member.is_leader && l.members.iter().any(|x| x.summoner_id == 2001 && x.is_leader))
+    })
+    .await;
+    assert_eq!(rig.sent("/lol-lobby/v2/lobby/members/2001/promote"), 1);
+
+    // 4) 进入结算页：验证收到点赞数、给队友点赞、赛后聊天、加好友、举报全链路
+    rig.mock.jump("eog", true);
+    rig.until("结算与点赞数据就绪", |m| {
+        m.phase == Phase::EndOfGame
+            && m.eog.is_some()
+            && m.honors_received == 2
+            && m.honor_ballot.is_some()
+            && m.postgame_chat_id().is_some()
+    })
+    .await;
+    let game_id = rig.model.eog.as_ref().unwrap().game_id;
+    let post_room = rig.model.postgame_chat_id().unwrap().clone();
+
+    rig.act(chat(&post_room, "GG 打得好"));
+    rig.until("赛后聊天发出", |m| heard(m, &post_room, "GG 打得好")).await;
+
+    rig.act(Intent::HonorPlayer {
+        game_id,
+        summoner_id: 3001,
+        puuid: "00000000-0000-4000-8000-000000003001".into(),
+        category: "HEART".into(),
+    });
+    rig.until("给队友点赞成功", |m| m.honored_players.contains(&3001)).await;
+    assert_eq!(rig.sent("/lol-honor-v2/v1/honor-player"), 1);
+
+    rig.act(Intent::AddFriend {
+        summoner_id: 3002,
+        puuid: "00000000-0000-4000-8000-000000003002".into(),
+        game_name: "别追我没闪".into(),
+        tag_line: "8848".into(),
+    });
+    rig.until("赛后加好友成功", |m| m.added_friends.contains(&3002)).await;
+    assert_eq!(rig.sent("/lol-chat/v1/friend-requests"), 1);
+
+    rig.act(Intent::ReportPlayer { game_id, summoner_id: 9006, puuid: "p6".into(), categories: vec!["VERBAL_ABUSE".into()] });
+    rig.until("赛后举报成功", |m| m.reported_players.contains(&9006)).await;
+    assert_eq!(rig.sent("/lol-player-report-sender/v1/end-of-game-reports"), 1);
+}

@@ -110,6 +110,15 @@ const PURCHASE: Shape = Object(&[(
 const GROUPS: Shape = Object(&[("rewardGroups", List(&Text))]);
 const GRANT: Shape = Object(&[("grantId", Text), ("rewardGroupId", Text), ("selections", List(&Text))]);
 const BOT: Shape = Object(&[("botDifficulty", Text), ("championId", I32), ("teamId", Text)]);
+const HONOR: Shape = Object(&[("gameId", U64), ("honorCategory", Text), ("summonerId", U64), ("puuid", Text)]);
+const FRIEND_REQUEST: Shape = Object(&[("gameName", Text), ("tagLine", Text), ("puuid", Text), ("summonerId", U64)]);
+const EOG_REPORT: Shape = Object(&[
+    ("gameId", U64),
+    ("offenderSummonerId", U64),
+    ("offenderPuuid", Text),
+    ("categories", List(&Text)),
+    ("comment", Text),
+]);
 const LOADOUT_SLOT: Shape = Object(&[("itemId", I32), ("inventoryType", Text), ("contentId", Text)]);
 const TFT_LOADOUT: Shape = Object(&[
     ("id", Text),
@@ -124,6 +133,9 @@ fn expected(method: &str, path: &str) -> Option<Shape> {
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     Some(match (method, &parts[..]) {
         ("POST", ["lol-chat", "v1", "conversations", _, "messages"]) => CHAT,
+        ("POST", ["lol-chat", "v1", "friend-requests"]) => FRIEND_REQUEST,
+        ("POST", ["lol-honor-v2", "v1", "honor-player"]) => HONOR,
+        ("POST", ["lol-player-report-sender", "v1", "end-of-game-reports"]) => EOG_REPORT,
         ("POST", ["lol-lobby", "v2", "lobby"]) => LOBBY,
         ("POST", ["lol-lobby", "v1", "lobby", "custom", "bots"]) => BOT,
         ("PUT", ["lol-lobby", "v2", "lobby", "members", "localMember", "position-preferences"]) => POSITIONS,

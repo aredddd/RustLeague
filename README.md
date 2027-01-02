@@ -26,6 +26,13 @@
 - 视觉规范：[docs/design.md](docs/design.md)
 - 截图：[docs/screenshots](docs/screenshots)，其中 compare 是新旧并排，before 是 0.2.1 的原图，directions 是设计时的两个方向
 
+## Windows 安装（Scoop）
+
+```sh
+scoop bucket add rustleague https://github.com/aredddd/RustLeague
+scoop install rustleague/rustleague
+```
+
 ## Windows 启动方式（免 WeGame 说明）
 
 RustLeague 本身**不依赖 WeGame**，也不修改任何客户端文件，只要本机官方后台进程（`LeagueClient.exe`）登录运行即可接管：
